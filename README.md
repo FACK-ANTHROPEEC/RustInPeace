@@ -79,7 +79,7 @@ python -m rustinpeace check <file.rs>    # type-check + borrow-check, build noth
 python -m rustinpeace build <file.rs>    # "compile" to target/debug/<name>.py
 python -m rustinpeace run   <file.rs>    # build, then run with CPython
 python -m rustinpeace explain E0382     # explain an error code
-python -m rustinpeace --version          # rustinpeace 0.1.0 (blazingly slow)
+python -m rustinpeace --version          # rustinpeace 0.2.0 (blazingly slow)
 ```
 
 ## The borrow checker (yes, really)

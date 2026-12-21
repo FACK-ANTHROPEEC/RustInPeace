@@ -4,9 +4,9 @@ This is the developer-facing document: how the toy is put together, how to add a
 language feature to it, what it deliberately does *not* do yet, and the ordered
 plan for making it less of a toy.
 
-Status line: `rustinpeace 0.1.0` — Rust subset → Python source → CPython.
-Everything here is stdlib-only Python. The v0.2.0 (P0) roadmap items are implemented;
-the version number is bumped when the release checklist in §8 runs.
+Status line: `rustinpeace 0.2.0` — Rust subset → Python source → CPython.
+Everything here is stdlib-only Python. The v0.2.0 (P0) roadmap items are implemented
+and CI runs the suite on every push.
 
 ---
 
