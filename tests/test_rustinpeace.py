@@ -116,6 +116,22 @@ class ExamplesRunTest(unittest.TestCase):
         ])
 
 
+    def test_slicing(self):
+        self.assertRun("slicing.rs", [
+            "mid = [20, 30, 40]",
+            "head = [10, 20], tail = [40, 50], all = [10, 20, 30, 40, 50]",
+            "incl = [20, 30, 40], first only = [10]",
+            "plain = [20, 30]",
+            "part = In, prefix = Rust, suffix = InPeace",
+            "v = [10, 20, 30, 40, 50], copy = [10, 20, 99]",
+            "sum of middle = 90",
+            "0 -> 30",
+            "2 -> 50",
+            "nums[0] = 1",
+            "w = [1, 20, 3]",
+        ])
+
+
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
         r = run_cli("check", "examples/ownership_fail.rs")
@@ -381,6 +397,64 @@ class ErrorsTest(unittest.TestCase):
         self.inline_error(
             "fn main() { let v: Vec<i64> = vec![1]; for (a, b) in v.iter() { } }",
             "E0308")
+
+    def run_source(self, src):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False,
+                                         encoding="utf-8") as f:
+            f.write(src)
+            path = f.name
+        try:
+            return run_cli("run", path)
+        finally:
+            Path(path).unlink()
+
+    def test_slicing_non_sliceable_type(self):
+        self.inline_error("fn main() { let x = 1; let r = x[0..1]; }", "E0277")
+
+    def test_slice_bound_must_be_i64(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = vec![1]; let r = v[true..2]; }",
+            "E0308")
+
+    def test_open_ended_range_outside_slicing(self):
+        self.inline_error("fn main() { for i in 0.. { } }", "open-ended")
+        self.inline_error("fn main() { let n = 3; let r = ..n; }", "open-ended")
+
+    def test_slice_out_of_bounds_panics(self):
+        cases = [
+            ("let v: Vec<i64> = vec![1, 2, 3]; let r = v[1..9];",
+             "range end index 9 out of range for slice of length 3"),
+            ("let v: Vec<i64> = vec![1, 2, 3]; let r = v[2..1];",
+             "slice index starts at 2 but ends at 1"),
+            ("let v: Vec<i64> = vec![1, 2, 3]; let r = v[5..];",
+             "range start index 5 out of range for slice of length 3"),
+            ("let v: Vec<i64> = vec![1, 2, 3]; let r = &v[..=3];",
+             "range end index 3 out of range for slice of length 3"),
+            ('let s = String::from("abc"); let r = &s[1..9];',
+             "char index 9 is out of bounds of `abc`"),
+        ]
+        for body, msg in cases:
+            with self.subTest(msg=msg):
+                r = self.run_source("fn main() { " + body + " }")
+                self.assertEqual(r.returncode, 101, msg=r.stdout + r.stderr)
+                self.assertIn("panicked", r.stderr)
+                self.assertIn(msg, r.stderr)
+
+    def test_index_out_of_bounds_panics(self):
+        cases = [
+            ("let v: Vec<i64> = vec![1, 2, 3]; let x = v[3];",
+             "index out of bounds: the len is 3 but the index is 3"),
+            ("let v: Vec<i64> = vec![1, 2, 3]; let x = v[-1];",
+             "index out of bounds: the len is 3 but the index is -1"),
+            ("let mut v: Vec<i64> = vec![1, 2, 3]; v[5] = 0;",
+             "index out of bounds: the len is 3 but the index is 5"),
+        ]
+        for body, msg in cases:
+            with self.subTest(msg=msg):
+                r = self.run_source("fn main() { " + body + " }")
+                self.assertEqual(r.returncode, 101, msg=r.stdout + r.stderr)
+                self.assertIn(msg, r.stderr)
 
     def test_closure_type_inferred_from_function_param(self):
         from rustinpeace.cli import _compile

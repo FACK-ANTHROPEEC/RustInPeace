@@ -229,4 +229,58 @@ def _rp_skip(it, n):
 
 def _rp_rev(it):
     return list(reversed(list(it)))
+
+
+# indexing + slicing. slices are copies (a new list / str): this toy has no
+# unsized types and no views.
+def _rp_index(v, i):
+    n = len(v)
+    if i < 0 or i >= n:
+        _rp_panic("index out of bounds: the len is " + str(n) + " but the index is " + str(i))
+    return v[i]
+
+
+def _rp_set_index(v, i, val):
+    n = len(v)
+    if i < 0 or i >= n:
+        _rp_panic("index out of bounds: the len is " + str(n) + " but the index is " + str(i))
+    v[i] = val
+
+
+def _rp_slice(v, start, end, incl):
+    n = len(v)
+    if start is None:
+        start = 0
+    if start > n:
+        _rp_panic("range start index " + str(start) + " out of range for slice of length " + str(n))
+    if end is None:
+        end = n
+    elif incl:
+        if end >= n:
+            _rp_panic("range end index " + str(end) + " out of range for slice of length " + str(n))
+        end = end + 1
+    if start > end:
+        _rp_panic("slice index starts at " + str(start) + " but ends at " + str(end))
+    if end > n:
+        _rp_panic("range end index " + str(end) + " out of range for slice of length " + str(n))
+    return list(v[start:end])
+
+
+def _rp_slice_str(s, start, end, incl):
+    n = len(s)
+    if start is None:
+        start = 0
+    if start > n:
+        _rp_panic("char index " + str(start) + " is out of bounds of `" + s + "`")
+    if end is None:
+        end = n
+    elif incl:
+        if end >= n:
+            _rp_panic("char index " + str(end) + " is out of bounds of `" + s + "`")
+        end = end + 1
+    if start > end:
+        _rp_panic("slice index starts at " + str(start) + " but ends at " + str(end))
+    if end > n:
+        _rp_panic("char index " + str(end) + " is out of bounds of `" + s + "`")
+    return s[start:end]
 '''

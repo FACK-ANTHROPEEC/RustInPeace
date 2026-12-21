@@ -1480,6 +1480,26 @@ class Checker:
 
     def _check_index(self, e):
         rt = base(self.check_expr(e.recv))
+        if isinstance(e.index, A.Range):
+            rng = e.index
+            if rng.start is not None:
+                st = base(self.check_expr(rng.start))
+                if st != "i64":
+                    self.type_mismatch("i64", st, rng.start.span)
+            if rng.end is not None:
+                et = base(self.check_expr(rng.end))
+                if et != "i64":
+                    self.type_mismatch("i64", et, rng.end.span)
+            if rt.startswith("Vec<") and rt.endswith(">"):
+                e.slice_kind = "vec"
+                return rt
+            if rt in ("str", "String"):
+                e.slice_kind = "str"
+                return "str"
+            raise CompileError(
+                f"cannot slice a value of type `{rt}` in this toy (only `Vec<T>` and strings can be sliced)",
+                code="E0277", span=e.span,
+                labels=[Label(e.span, f"`{rt}` cannot be sliced", True)])
         it = base(self.check_expr(e.index))
         if not (rt.startswith("Vec<") and rt.endswith(">")):
             raise CompileError(

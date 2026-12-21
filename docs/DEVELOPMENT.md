@@ -19,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 68 tests, ~25 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 74 tests, ~35 s (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32): rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -40,7 +40,7 @@ rustinpeace/
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
-                     iterators, bench_fib)
+                     iterators, slicing, bench_fib)
                      plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
@@ -153,6 +153,11 @@ Worked recipe — the same order every time:
 
 Language / checker:
 
+- Slicing is by value: `v[a..b]` / `&v[..]` return a new `Vec<T>` and
+  `&s[a..b]` returns a `str` (no `&[T]` / `str` views, no lifetimes). String
+  slice indices count characters, not UTF-8 bytes. `vec[i]` reads/writes and
+  slices go through `_rp_index` / `_rp_set_index` / `_rp_slice` /
+  `_rp_slice_str` and panic with Rust-ish messages when out of bounds.
 - Borrow checking is NLL-lite, not full NLL: liveness is approximated per
   block by the last statement that mentions the holder's name (shadowing or a
   macro/closure reference over-approximates; a borrow hidden in a struct field
@@ -189,7 +194,7 @@ Language / checker:
   stored in struct fields or returned from functions, and nothing tracks
   borrows captured by a closure.
 - No generics (beyond built-in `Vec`/`Option`/`Result`), no traits, no lifetimes,
-  no `use`/`mod`, no arrays/slices, no `as`, no `assert!`.
+  no `use`/`mod`, no fixed-size arrays or slice views (see the slicing bullet), no `as`, no `assert!`.
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
@@ -219,7 +224,7 @@ All six items are done: examples `if_let.rs`, `question_mark.rs`, `match_enhance
 | 5 ✅ | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
 | 6 ✅ | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
 
-### v0.3.0 — Rust-y features (P1) — items 9, 10 and 12 done
+### v0.3.0 — Rust-y features (P1) — items 9, 10, 11 and 12 done
 
 Item 9: `examples/nll.rs`; tests cover last-use acceptance, unused-borrow acceptance,
 `borrow_fail.rs` still rejected, and `let s = r;` carrying the borrow.
@@ -228,6 +233,10 @@ Item 10: closures (`|x| x * 2`, typed, pattern params, block bodies, `|| ...`,
 `fn(...)->...` types) and eager iterator adapters (`map`, `filter`, `enumerate`,
 `sum`, `collect`, `count`, `take`, `skip`, `rev`) on `Iter<T>` / `Chars`, plus
 `for (i, x) in ...` destructuring. `examples/iterators.rs`.
+
+Item 11: slicing — `v[1..3]`, `&v[..]`, open-ended/inclusive ranges inside
+`[...]`, `&s[1..3]` (character indices), bounds-checked single indexing and
+assignment. `examples/slicing.rs`; out-of-bounds cases panic with exit code 101.
 
 Item 12: `char` literals/types, String methods (`trim`, `to_uppercase`, `to_lowercase`,
 `contains`, `starts_with`, `ends_with`, `split`, `replace`, `push(char)`, `parse`), and
@@ -241,7 +250,7 @@ inline format captures. `examples/strings.rs`; format parsing lives in
 | 8 | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
 | 9 ✅ | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
 | 10 ✅ | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |
-| 11 | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
+| 11 ✅ | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
 | 12 ✅ | `char` + String methods | `'a'` literals, `trim/split/contains/starts_with/parse/to_uppercase`, inline format captures `{x}` | char + string-method examples pass |
 
 ### v0.4.0 — Diagnostics & polish (P2)

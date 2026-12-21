@@ -67,7 +67,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 68 tests, all passing (slowly)
+python -m unittest discover -s tests           # 74 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -120,7 +120,7 @@ error: could not compile `borrow_fail` (bin "borrow_fail") due to 1 previous err
 Error codes implemented (each with rustc-flavoured diagnostics):
 
 `E0004` non-exhaustive patterns · `E0023` pattern field count · `E0061` wrong argument count ·
-`E0062` duplicate field · `E0063` missing field · `E0277` `?` misuse / not an iterator ·
+`E0062` duplicate field · `E0063` missing field · `E0277` `?` misuse / not an iterator / cannot be sliced ·
 `E0282` type annotations needed · `E0308` mismatched types · `E0317` `if` may be missing an `else` clause ·
 `E0382` use/borrow of moved value · `E0384` cannot assign twice to immutable variable ·
 `E0412` unknown type · `E0422` unknown struct · `E0424` `self` outside a method ·
@@ -173,6 +173,8 @@ tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
 `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`) ·
 `Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `clone`, indexing) ·
+slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` and `&s[1..3]` on strings
+(slices are copies; single-index reads/writes and slices panic with Rust-ish messages when out of bounds) ·
 `String` (`String::from`, `push_str`, `push(char)`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`,
 `trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `parse`) ·
 `char` literals (`'a'`, `'\n'`, `'\''` …), `chars()` yields `char`, pattern literals like `'0' | '1'` ·
@@ -186,7 +188,8 @@ inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) �
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
 Not supported (a non-exhaustive list, ironically): generics beyond `Vec`/`Option`/`Result`,
-traits, lifetimes, `use`, `mod`, arrays/slices, `let-else`, refutable `let`
+traits, lifetimes, `use`, `mod`, fixed-size arrays, slice *views* (slicing copies
+into a new `Vec`/`str`, and string indices count chars, not UTF-8 bytes), `let-else`, refutable `let`
 patterns, struct update syntax, `as`, `assert!`, `std::*`, positional index arguments
 (`{0}`), and any macro that isn't one of the five above. `?` only keeps compatible error
 types (no `From`). Iterator adapters are eager Python lists (not lazy), and

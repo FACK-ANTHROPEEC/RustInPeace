@@ -24,6 +24,7 @@ class Parser:
     def __init__(self, tokens):
         self.toks = tokens
         self.i = 0
+        self.in_index = 0
 
     # ------------------------------------------------------------- utilities
     def peek(self, k=0):
@@ -405,12 +406,26 @@ class Parser:
         return left
 
     def parse_range(self, allow_struct):
+        if self.at("..") or self.at("..="):
+            start_tok = self.peek()
+            incl = self.at("..=")
+            if not self.in_index:
+                self.error("open-ended ranges are only supported inside `[...]` slices; write both ends (`0..n`)", start_tok)
+            self.eat("..=" if incl else "..")
+            if self.at("]") or self.at(","):
+                if incl:
+                    self.error("`..=` needs an end (`v[..=n]`)", start_tok)
+                return A.Range(None, None, False, span=_span(start_tok))
+            right = self.parse_or(allow_struct)
+            return A.Range(None, right, incl, span=_span(start_tok))
         left = self.parse_or(allow_struct)
         if self.at("..") or self.at("..="):
             incl = self.at("..=")
             op = self.eat()
-            if self.at("}") or self.at(";") or self.at("{") or self.at(",") or self.at(")"):
-                self.error("open-ended ranges are not supported; write both ends (`0..n`)")
+            if self.at("}") or self.at(";") or self.at("{") or self.at(",") or self.at(")") or self.at("]"):
+                if not self.in_index:
+                    self.error("open-ended ranges are not supported; write both ends (`0..n`)")
+                return A.Range(left, None, False, span=left.span)
             right = self.parse_or(allow_struct)
             return A.Range(left, right, incl, span=left.span)
         return left
@@ -541,7 +556,11 @@ class Parser:
                     e = A.Field(e, name_tok.text, span=e.span)
             elif t.kind == "[":
                 self.eat("[")
-                idx = self.parse_expr()
+                self.in_index += 1
+                try:
+                    idx = self.parse_expr()
+                finally:
+                    self.in_index -= 1
                 self.expect("]")
                 e = A.Index(e, idx, span=e.span)
             elif t.kind == "?":

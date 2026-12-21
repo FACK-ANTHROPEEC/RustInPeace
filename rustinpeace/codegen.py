@@ -367,8 +367,14 @@ class CodeGen:
 
     def gen_expr_stmt(self, e):
         if isinstance(e, A.Assign):
-            place = self.gen_place(e.place)
-            self.emit(f"{place} = {self.gen_expr(e.value)}")
+            val = self.gen_expr(e.value)
+            if isinstance(e.place, A.Index):
+                recv = self.gen_expr(e.place.recv)
+                idx = self.gen_expr(e.place.index)
+                self.emit(f"_rp_set_index({recv}, {idx}, {val})")
+            else:
+                place = self.gen_place(e.place)
+                self.emit(f"{place} = {val}")
         elif isinstance(e, (A.IfExpr, A.IfLetExpr)):
             self.gen_if_into(e, None)
         elif isinstance(e, A.MatchExpr):
@@ -626,7 +632,9 @@ class CodeGen:
         if isinstance(e, A.Field):
             return f"{self.gen_expr(e.recv)}.{sanitize(e.name)}"
         if isinstance(e, A.Index):
-            return f"{self.gen_expr(e.recv)}[{self.gen_expr(e.index)}]"
+            if isinstance(e.index, A.Range):
+                return self.gen_slice(e)
+            return f"_rp_index({self.gen_expr(e.recv)}, {self.gen_expr(e.index)})"
         if isinstance(e, A.Macro):
             return self.gen_macro(e)
         if isinstance(e, A.StructLit):
@@ -701,6 +709,15 @@ class CodeGen:
         finally:
             self.pop_scope()
         return name
+
+    def gen_slice(self, e):
+        rng = e.index
+        recv = self.gen_expr(e.recv)
+        start = self.gen_expr(rng.start) if rng.start is not None else "None"
+        end = self.gen_expr(rng.end) if rng.end is not None else "None"
+        incl = "True" if rng.inclusive else "False"
+        helper = "_rp_slice_str" if getattr(e, "slice_kind", "vec") == "str" else "_rp_slice"
+        return f"{helper}({recv}, {start}, {end}, {incl})"
 
     def gen_try(self, e):
         tmp = self.fresh("try")
