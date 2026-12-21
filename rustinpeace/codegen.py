@@ -8,7 +8,7 @@ import builtins
 import keyword
 
 from . import ast_nodes as A
-from .checker import base
+from .checker import base, parse_format
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
 
@@ -16,6 +16,7 @@ _PY_TYPES = {
     "i64": "int",
     "f64": "float",
     "bool": "bool",
+    "char": "str",
     "String": "str",
     "str": "str",
     "()": "None",
@@ -375,7 +376,7 @@ class CodeGen:
         elif isinstance(e, A.BlockExpr):
             self.gen_block(e.block, "void")
         elif (isinstance(e, A.MethodCall) and getattr(e, "call_kind", None) != "method"
-              and e.name == "push_str"):
+              and (e.name == "push_str" or getattr(e, "call_kind", None) == "str_push")):
             self.gen_push_str_stmt(e)
         else:
             text = self.gen_expr(e)
@@ -564,7 +565,7 @@ class CodeGen:
     def _lit(pat):
         if pat.kind == "int":
             return str(pat.value)
-        if pat.kind == "str":
+        if pat.kind in ("str", "char"):
             return repr(pat.value)
         return "True" if pat.value else "False"
 
@@ -575,6 +576,8 @@ class CodeGen:
         if isinstance(e, A.FloatLit):
             return repr(e.value)
         if isinstance(e, A.StrLit):
+            return repr(e.value)
+        if isinstance(e, A.CharLit):
             return repr(e.value)
         if isinstance(e, A.BoolLit):
             return "True" if e.value else "False"
@@ -735,28 +738,60 @@ class CodeGen:
             return f"isinstance({rcv()}, _RpOk)"
         if name == "is_err":
             return f"isinstance({rcv()}, _RpErr)"
-        if name == "push_str":
+        if name == "push_str" or getattr(e, "call_kind", None) == "str_push":
             target = self.gen_place(e.recv)
             return f"({target} + {args})"
+        if name == "trim":
+            return f"{rcv()}.strip()"
+        if name == "to_uppercase":
+            return f"{rcv()}.upper()"
+        if name == "to_lowercase":
+            return f"{rcv()}.lower()"
+        if name == "contains":
+            return f"_rp_contains({rcv()}, {args})"
+        if name == "starts_with":
+            return f"{rcv()}.startswith({args})"
+        if name == "ends_with":
+            return f"{rcv()}.endswith({args})"
+        if name == "split":
+            return f"_rp_split({rcv()}, {args})"
+        if name == "replace":
+            return f"{rcv()}.replace({args})"
+        if name == "parse":
+            return f"_rp_parse_i64({rcv()})"
         raise CompileError(f"internal codegen error: unhandled method `{name}`",
                            span=getattr(e, "span", None))
 
     def gen_macro(self, e):
         n = e.name
-        if n == "println":
-            if e.fmt is None:
-                return "_rp_println_raw()"
-            args = "".join(", " + self.gen_expr(a) for a in e.args)
-            return f"_rp_println({e.fmt!r}{args})"
-        if n == "print":
-            args = "".join(", " + self.gen_expr(a) for a in e.args)
-            return f"_rp_print({(e.fmt or '')!r}{args})"
-        if n == "format":
-            args = "".join(", " + self.gen_expr(a) for a in e.args)
-            return f"_rp_format({(e.fmt or '')!r}{args})"
-        if n in ("panic", "unreachable"):
-            args = "".join(", " + self.gen_expr(a) for a in e.args)
-            return f"_rp_panic(_rp_format({(e.fmt or '')!r}{args}))"
+        if n in ("println", "print", "format", "panic", "unreachable"):
+            parts = parse_format(e.fmt or "")
+            explicit = [self.gen_expr(a) for a in e.args]
+            out_fmt = []
+            arg_list = []
+            ei = 0
+            for p in parts:
+                if p[0] == "lit":
+                    out_fmt.append(p[1])
+                else:
+                    _, name, spec = p
+                    out_fmt.append("{" + spec + "}")
+                    if name:
+                        arg_list.append(self.lookup(name))
+                    else:
+                        arg_list.append(explicit[ei])
+                        ei += 1
+            new_fmt = "".join(out_fmt)
+            arg_suffix = "".join(", " + a for a in arg_list)
+            if n == "println":
+                if e.fmt is None:
+                    return "_rp_println_raw()"
+                return f"_rp_println({new_fmt!r}{arg_suffix})"
+            if n == "print":
+                return f"_rp_print({new_fmt!r}{arg_suffix})"
+            if n == "format":
+                return f"_rp_format({new_fmt!r}{arg_suffix})"
+            return f"_rp_panic(_rp_format({new_fmt!r}{arg_suffix}))"
         if n == "vec":
             if e.repeat:
                 v = self.gen_expr(e.args[0])

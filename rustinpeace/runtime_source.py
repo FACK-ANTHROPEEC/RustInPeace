@@ -170,4 +170,26 @@ def _rp_imod(a, b):
     if b == 0:
         _rp_panic("attempt to calculate the remainder with a divisor of zero")
     return a - _rp_idiv(a, b) * b
+
+
+def _rp_contains(haystack, needle):
+    return _rp_to_string(needle) in haystack
+
+
+def _rp_split(s, sep):
+    sep = _rp_to_string(sep)
+    if sep == "":
+        _rp_panic("cannot split by an empty separator in this toy")
+    return s.split(sep)
+
+
+def _rp_parse_i64(s):
+    t = _rp_to_string(s)
+    body = t[1:] if t[:1] in "+-" else t
+    if body == "" or not body.isdigit():
+        return _RpErr("invalid digit found in string")
+    try:
+        return _RpOk(int(t))
+    except ValueError:
+        return _RpErr("number too large to fit in target type")
 '''

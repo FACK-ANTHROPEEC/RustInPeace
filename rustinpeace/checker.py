@@ -20,7 +20,7 @@ from .diagnostics import CompileError, Label
 
 # ------------------------------------------------------------- type helpers
 
-COPY_PRIMS = ("i64", "f64", "bool", "str", "()")
+COPY_PRIMS = ("i64", "f64", "bool", "char", "str", "()")
 
 
 def base(t):
@@ -40,12 +40,12 @@ def split_args(s):
         elif ch in ">)":
             depth -= 1
         if ch == "," and depth == 0:
-            out.append("".join(cur))
+            out.append("".join(cur).strip())
             cur = []
         else:
             cur.append(ch)
     if cur:
-        out.append("".join(cur))
+        out.append("".join(cur).strip())
     return out
 
 
@@ -103,6 +103,63 @@ def norm_unknown(t, hint):
     if unknown(t) and hint and not unknown(hint) and compat(hint, t):
         return hint
     return t
+
+
+def parse_format(fmt):
+    """Parse a Rust format string into parts.
+
+    Returns a list of ('lit', raw_text) and ('slot', name, spec):
+      - `{}`                -> ('slot', '', '')        positional
+      - `{x}` / `{x:?}`     -> ('slot', 'x', ':?')     inline capture
+      - `{:.2}`             -> ('slot', '', ':.2')     positional with spec
+    Literal chunks keep escaped braces (`{{`, `}}`) verbatim so the runtime
+    formatter can handle them. Raises ValueError on malformed input.
+    """
+    parts = []
+    buf = []
+    i, n = 0, len(fmt)
+
+    def flush():
+        if buf:
+            parts.append(("lit", "".join(buf)))
+            buf.clear()
+
+    while i < n:
+        c = fmt[i]
+        if c == "{":
+            if i + 1 < n and fmt[i + 1] == "{":
+                buf.append("{{")
+                i += 2
+                continue
+            j = fmt.find("}", i)
+            if j == -1:
+                raise ValueError("invalid format string: unmatched `{`")
+            content = fmt[i + 1:j]
+            if ":" in content:
+                name, spec = content.split(":", 1)
+                spec = ":" + spec
+            else:
+                name, spec = content, ""
+            if name.isdigit():
+                raise ValueError("positional index arguments like `{0}` are not supported in this toy")
+            if name and (not (name[0].isalpha() or name[0] == "_")
+                         or any(not (ch.isalnum() or ch == "_") for ch in name)):
+                raise ValueError(f"invalid format placeholder `{{{content}}}`")
+            flush()
+            parts.append(("slot", name, spec))
+            i = j + 1
+        elif c == "}":
+            if i + 1 < n and fmt[i + 1] == "}":
+                buf.append("}}")
+                i += 2
+                continue
+            buf.append("}")
+            i += 1
+        else:
+            buf.append(c)
+            i += 1
+    flush()
+    return parts
 
 
 def count_placeholders(fmt):
@@ -761,7 +818,7 @@ class Checker:
         if bt.startswith("Iter<") and bt.endswith(">"):
             return bt[5:-1]
         if bt == "Chars":
-            return "str"
+            return "char"
         raise CompileError(
             f"`{bt}` is not an iterator", code="E0277", span=span,
             note="this toy iterates over ranges, Vec<T>, strings, &v, v.iter() and v.chars()")
@@ -779,6 +836,8 @@ class Checker:
             return "f64"
         if isinstance(e, A.StrLit):
             return "str"
+        if isinstance(e, A.CharLit):
+            return "char"
         if isinstance(e, A.BoolLit):
             return "bool"
         if isinstance(e, A.Ident):
@@ -914,7 +973,7 @@ class Checker:
                 return "bool"
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("<", ">", "<=", ">="):
-            if (lt == rt and lt in ("i64", "f64")) or (lt in ("str", "String") and rt in ("str", "String")):
+            if (lt == rt and lt in ("i64", "f64", "char")) or (lt in ("str", "String") and rt in ("str", "String")):
                 return "bool"
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("&&", "||"):
@@ -1116,6 +1175,61 @@ class Checker:
                 if t not in ("str", "String"):
                     self.type_mismatch("&str", t, args[0].span)
                 return "()"
+            if name == "push" and rt == "String":
+                self._arity(1, args, e, "method `push`")
+                self.require_mut_borrow(recv)
+                t = base(self.check_expr(args[0]))
+                if t != "char":
+                    self.type_mismatch("char", t, args[0].span)
+                e.call_kind = "str_push"
+                return "()"
+            if name == "trim":
+                self._arity(0, args, e, "method `trim`")
+                e.call_kind = "builtin"
+                return "str"
+            if name in ("to_uppercase", "to_lowercase"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return "String"
+            if name in ("contains", "starts_with", "ends_with"):
+                self._arity(1, args, e, f"method `{name}`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "split":
+                self._arity(1, args, e, "method `split`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
+                return "Vec<str>"
+            if name == "replace":
+                self._arity(2, args, e, "method `replace`")
+                t0 = base(self.check_expr(args[0]))
+                if t0 not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t0, args[0].span)
+                t1 = base(self.check_expr(args[1]))
+                if t1 not in ("str", "String"):
+                    self.type_mismatch("&str", t1, args[1].span)
+                e.call_kind = "builtin"
+                return "String"
+            if name == "parse":
+                self._arity(0, args, e, "method `parse`")
+                e.call_kind = "builtin"
+                return "Result<i64, String>"
+            self.no_method(name, rt, e.span)
+
+        if rt == "char":
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return "char"
             self.no_method(name, rt, e.span)
 
         if rt in ("i64", "f64", "bool"):
@@ -1214,13 +1328,27 @@ class Checker:
             fmt = e.fmt or ""
             for a in e.args:
                 self.check_expr(a)      # no moves: formatting borrows its args
-            slots = count_placeholders(fmt)
+            try:
+                parts = parse_format(fmt)
+            except ValueError as ex:
+                raise CompileError(str(ex), span=e.span)
+            slots = sum(1 for p in parts if p[0] == "slot" and p[1] == "")
+            captures = [p[1] for p in parts if p[0] == "slot" and p[1]]
             if slots != len(e.args):
                 was = "was" if len(e.args) == 1 else "were"
                 raise CompileError(
                     f"{slots} positional argument{'s' if slots != 1 else ''} in format string, "
                     f"but there {was} {len(e.args)} argument{'s' if len(e.args) != 1 else ''}",
                     span=e.span)
+            for cname in captures:
+                var = self.lookup(cname)
+                if var is None:
+                    raise CompileError(
+                        f"cannot find value `{cname}` in this scope", code="E0425", span=e.span,
+                        labels=[Label(e.span, "not found in this scope", True)],
+                        help=f"inline format captures only see local variables; declare `{cname}` or pass it as an argument")
+                if var.moved and not self.unsafe_depth:
+                    self.moved_use_error(cname, var, e.span)
             if name == "format":
                 return "String"
             if name in ("panic", "unreachable"):
@@ -1532,7 +1660,7 @@ class Checker:
                 keys.extend(k)
             return refut, keys
         if isinstance(pat, A.PatLit):
-            exp = {"int": "i64", "str": "str", "bool": "bool"}[pat.kind]
+            exp = {"int": "i64", "str": "str", "char": "char", "bool": "bool"}[pat.kind]
             if not compat(exp, st):
                 self.type_mismatch(exp, base(st), pat.span)
             if pat.kind == "bool":

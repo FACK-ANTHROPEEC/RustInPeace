@@ -67,7 +67,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 50 tests, all passing (slowly)
+python -m unittest discover -s tests           # 57 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -172,17 +172,21 @@ tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
 `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`) ·
 `Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `clone`, indexing) ·
-`String` (`String::from`, `push_str`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`) ·
-`i64`, `f64`, `bool`, `str`, `clone()` on everything ·
-`println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision) ·
+`String` (`String::from`, `push_str`, `push(char)`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`,
+`trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `parse`) ·
+`char` literals (`'a'`, `'\n'`, `'\''` …), `chars()` yields `char`, pattern literals like `'0' | '1'` ·
+`i64`, `f64`, `bool`, `char`, `str`, `clone()` on everything ·
+`println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
+inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
 Not supported (a non-exhaustive list, ironically): generics beyond `Vec`/`Option`/`Result`,
-traits, lifetimes, `use`, `mod`, closures, `char` literals, arrays/slices, `let-else`,
-refutable `let` patterns, struct update syntax, `as`, `assert!`, `std::*`, inline format
-captures (`println!("{x}")` — use positional args), and any macro that isn't one of the five
-above. `?` only keeps compatible error types (no `From`). There is no stdlib. There are no
-imports. There is only vibes.
+traits, lifetimes, `use`, `mod`, closures, arrays/slices, `let-else`, refutable `let`
+patterns, struct update syntax, `as`, `assert!`, `std::*`, positional index arguments
+(`{0}`), and any macro that isn't one of the five above. `?` only keeps compatible error
+types (no `From`). `split` returns a `Vec<str>` directly (no iterator adapters yet),
+`parse()` only targets `i64`, and `{:?}` prints a `char` like a short string. There is no
+stdlib. There are no imports. There is only vibes.
 
 ## How it works
 

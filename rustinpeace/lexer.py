@@ -137,11 +137,39 @@ def lex(src: str):
             add("STR", src_slice(src, i, sl, sc), "".join(buf), sl, sc, line, col)
             continue
 
-        # char literal -> not supported, tell the user why
+        # char literal
         if c == "'":
-            raise CompileError(
-                "character literals are not supported (this toy's `char` type is on vacation; use a string)",
-                span=Span(sl, sc, sl, sc + 1))
+            advance()
+            if i >= n:
+                raise CompileError("unterminated character literal",
+                                   span=Span(sl, sc, sl, sc + 1))
+            ch = src[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    raise CompileError("unterminated character literal",
+                                       span=Span(sl, sc, sl, sc + 1))
+                esc = src[i + 1]
+                mapping = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\",
+                           "'": "'", '"': '"', "0": "\0"}
+                if esc not in mapping:
+                    raise CompileError(
+                        f"unknown character escape: `\\{esc}`",
+                        span=Span(line, col, line, col + 2))
+                val = mapping[esc]
+                advance(2)
+            elif ch == "'":
+                raise CompileError("empty character literal",
+                                   span=Span(sl, sc, sl, sc + 2))
+            else:
+                val = ch
+                advance()
+            if i >= n or src[i] != "'":
+                raise CompileError(
+                    "character literal may only contain one codepoint",
+                    span=Span(sl, sc, line, col))
+            advance()
+            add("CHAR", "'" + val + "'", val, sl, sc, line, col)
+            continue
 
         # number
         if c.isdigit():

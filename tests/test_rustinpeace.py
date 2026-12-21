@@ -184,6 +184,52 @@ class ErrorsTest(unittest.TestCase):
             "fn main() { let mut v: Vec<i64> = Vec::new(); v.push(1); "
             "let r = &v; let s = r; v.push(2); println!(\"{:?}\", s); }", "E0502")
 
+    def test_char_and_string_methods(self):
+        r = run_cli("run", "examples/strings.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        for needle in [
+            "trimmed = `RustInPeace`",
+            "upper = RUSTINPEACE, lower = rustinpeace",
+            "contains Peace: true",
+            "starts with Rust: true",
+            "ends with Peace: true",
+            "line = a,b,c!, len = 6",
+            "parts = [\"a\", \"b\", \"c!\"]",
+            "hello rust",
+            "parsed + 1 = 43",
+            "parse error: invalid digit found in string",
+            "vowels in RustInPeace = 4",
+            "char x is digit? false",
+            "'3' is digit? true",
+            "3.14 true [1, 2, 3] 99",
+        ]:
+            self.assertIn(needle, r.stdout)
+
+    def test_inline_capture_unknown_variable(self):
+        self.inline_error('fn main() { println!("{nope}"); }', "E0425")
+
+    def test_inline_capture_moved_value(self):
+        self.inline_error(
+            'fn main() { let s = String::from("a"); let t = s; println!("{s}"); }',
+            "E0382")
+
+    def test_format_indexed_args_unsupported(self):
+        self.inline_error('fn main() { println!("{0}", 1); }', "positional index")
+
+    def test_char_literal_errors(self):
+        self.inline_error("fn main() { let c = ''; }", "empty character literal")
+        self.inline_error("fn main() { let c = 'ab'; }", "one codepoint")
+
+    def test_char_type_mismatch(self):
+        self.inline_error('fn main() { let c: char = "a"; }', "E0308")
+
+    def test_parse_question_mark(self):
+        from rustinpeace.cli import _compile
+        src = ('fn f(s: &str) -> Result<i64, String> { let n = s.parse()?; Ok(n * 2) }\n'
+               'fn main() { println!("{:?}", f("21")); }\n')
+        py = _compile(src)
+        self.assertIn("_rp_parse_i64", py)
+
     def test_wrong_arity(self):
         self.inline_error("fn f(x: i64) -> i64 { x }\nfn main() { f(1, 2); }", "E0061")
 

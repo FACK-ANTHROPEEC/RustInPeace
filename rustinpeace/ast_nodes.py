@@ -45,6 +45,12 @@ class BoolLit:
 
 
 @dataclass
+class CharLit:
+    value: str
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class Ident:
     name: str
     span: Span = field(default_factory=_default_span)

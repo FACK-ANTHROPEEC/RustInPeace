@@ -502,6 +502,9 @@ class Parser:
         if t.kind == "STR":
             self.eat()
             return A.StrLit(t.value, span=_span(t))
+        if t.kind == "CHAR":
+            self.eat()
+            return A.CharLit(t.value, span=_span(t))
         if t.kind in ("TRUE", "FALSE"):
             self.eat()
             return A.BoolLit(t.kind == "TRUE", span=_span(t))
@@ -678,6 +681,9 @@ class Parser:
         if t.kind == "STR":
             self.eat()
             return A.PatLit("str", t.value, span=_span(t))
+        if t.kind == "CHAR":
+            self.eat()
+            return A.PatLit("char", t.value, span=_span(t))
         if t.kind in ("TRUE", "FALSE"):
             self.eat()
             return A.PatLit("bool", t.kind == "TRUE", span=_span(t))
