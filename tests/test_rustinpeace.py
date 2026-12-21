@@ -93,6 +93,29 @@ class ExamplesRunTest(unittest.TestCase):
         ])
 
 
+    def test_iterators(self):
+        self.assertRun("iterators.rs", [
+            "doubled = [2, 4, 6, 8, 10, 12]",
+            "evens = [2, 4, 6]",
+            "sum of squares = 91",
+            "sum = 21",
+            "0: 1",
+            "5: 6",
+            "indexed = [(0, 10), (2, 30), (4, 50)]",
+            "weighted sum = 70",
+            "over 3 = [4, 5, 6]",
+            "signs = [-1, 2, -3, 4, -5, 6]",
+            "triple(4) = 12",
+            "apply = 11",
+            "odd count = 3",
+            "take 3 = [1, 2, 3], skip 3 = [4, 5, 6], rev = [6, 5, 4, 3, 2, 1]",
+            "bill = 14.00",
+            "vowels = 5",
+            "char 0 = h",
+            "char 1 = i",
+        ])
+
+
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
         r = run_cli("check", "examples/ownership_fail.rs")
@@ -317,6 +340,56 @@ class ErrorsTest(unittest.TestCase):
         )
         py = _compile(src)
         self.assertIn("def main", py)
+
+
+    def test_closure_needs_annotation_without_context(self):
+        self.inline_error("fn main() { let f = |x| x + 1; }", "E0282")
+
+    def test_map_requires_a_closure(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = vec![1]; let r = v.iter().map(2); }",
+            "E0277")
+
+    def test_filter_must_return_bool(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = vec![1]; let r = v.iter().filter(|x| x + 1); }",
+            "E0308")
+
+    def test_sum_requires_numeric_elements(self):
+        self.inline_error(
+            'fn main() { let v: Vec<String> = vec![String::from("a")]; let s = v.iter().sum(); }',
+            "E0277")
+
+    def test_closure_arity_mismatch_with_adapter(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = vec![1]; let r = v.iter().map(|a, b| a + b); }",
+            "E0593")
+
+    def test_closure_call_arity(self):
+        self.inline_error(
+            "fn main() { let f = |x: i64| x; let y = f(1, 2); }", "E0061")
+
+    def test_closure_argument_type_mismatch(self):
+        self.inline_error(
+            "fn main() { let f = |x: i64| x; let y = f(true); }", "E0308")
+
+    def test_adapters_need_an_iterator(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = vec![1]; let r = v.map(|x| x); }", "E0599")
+
+    def test_for_pattern_must_match_element_type(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = vec![1]; for (a, b) in v.iter() { } }",
+            "E0308")
+
+    def test_closure_type_inferred_from_function_param(self):
+        from rustinpeace.cli import _compile
+        src = (
+            "fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }\n"
+            "fn main() { let y = apply(|x| x * 2 + 1, 5); println!(\"{}\", y); }\n"
+        )
+        py = _compile(src)
+        self.assertIn("def _rp_closure", py)
 
 
 class CliTest(unittest.TestCase):

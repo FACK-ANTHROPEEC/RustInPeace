@@ -163,9 +163,19 @@ Two common ways to hit this here:
    no `From` conversions). In a function returning `i64`, `?` is a hard error.
    It also only works on `Option`/`Result` values, not plain ones.
 2. A `for` loop needs an iterable: a range, `Vec<T>`, `&v`, `v.iter()`, a
-   string or `s.chars()`.
+   string, `s.chars()`, or an iterator adapter chain (`.map` / `.filter` / ...).
+3. An iterator adapter expects a closure: `.map` / `.filter` take `|x| ...`
+   (not a plain value), and `.sum()` only works on `i64` / `f64` elements.
 
 rustc checks real trait impls here; we check a hard-coded list and call it a day.
+""",
+    "E0593": """\
+error[E0593]: closure is expected to take N arguments, but it takes M
+
+An adapter such as `.map` / `.filter` calls your closure once per element, so it
+must take exactly one argument. Pattern parameters count as one argument too:
+`.enumerate().map(|(i, x)| ...)` is fine. Give the closure the arity the
+adapter expects.
 """,
     "E0408": """\
 error[E0408]: variable bindings differ between alternatives of an or-pattern
@@ -184,6 +194,6 @@ def explain(code: str) -> str:
     return (
         f"error: no explanation for `{code}`\n"
         "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596, E0004,\n"
-        "      E0277 and E0408. rustc knows all of them, and also every other one.\n"
+        "      E0277, E0408 and E0593. rustc knows all of them, and also every other one.\n"
         "      Try `rustc --explain`."
     )

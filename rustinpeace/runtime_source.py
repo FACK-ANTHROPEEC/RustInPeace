@@ -192,4 +192,41 @@ def _rp_parse_i64(s):
         return _RpOk(int(t))
     except ValueError:
         return _RpErr("number too large to fit in target type")
+
+
+# iterator adapters: eager lists, because laziness is an optimization
+def _rp_map(it, f):
+    return [f(x) for x in it]
+
+
+def _rp_filter(it, f):
+    return [x for x in it if f(x)]
+
+
+def _rp_enumerate(it):
+    return list(enumerate(it))
+
+
+def _rp_sum(it):
+    return sum(it)
+
+
+def _rp_collect(it):
+    return list(it)
+
+
+def _rp_count(it):
+    return len(it)
+
+
+def _rp_take(it, n):
+    return list(it)[:n]
+
+
+def _rp_skip(it, n):
+    return list(it)[n:]
+
+
+def _rp_rev(it):
+    return list(reversed(list(it)))
 '''

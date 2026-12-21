@@ -181,6 +181,21 @@ class TupleLit:
 
 
 @dataclass
+class ClosureParam:
+    name: Optional[str] = None      # simple identifier parameter
+    ty: Optional[str] = None        # explicit annotation, if any
+    pat: Optional[object] = None    # pattern parameter, e.g. `|(i, x)|`
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Closure:
+    params: list                    # list[ClosureParam]
+    body: object                    # expression or BlockExpr
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class Assign:
     place: object
     value: object
@@ -295,10 +310,11 @@ class Loop:
 
 @dataclass
 class For:
-    var: str
+    var: Optional[str]
     iter: object
     body: Block
     span: Span = field(default_factory=_default_span)
+    pat: Optional[object] = None    # pattern form: `for (i, x) in ...`
 
 
 @dataclass

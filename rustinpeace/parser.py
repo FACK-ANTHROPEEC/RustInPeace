@@ -101,6 +101,23 @@ class Parser:
                 self.error("expected `,`, found `)` (a single-element tuple type is written `(T,)`)")
             self.expect(")")
             return "(" + ",".join(items) + ")"
+        if self.at("FN"):
+            self.eat("FN")
+            self.expect("(")
+            args = []
+            if not self.at(")"):
+                args.append(self.parse_type())
+                while self.at(","):
+                    self.eat(",")
+                    if self.at(")"):
+                        break
+                    args.append(self.parse_type())
+            self.expect(")")
+            ret = "()"
+            if self.at("->"):
+                self.eat("->")
+                ret = self.parse_type()
+            return f"fn({','.join(args)})->{ret}"
         name = self.expect("IDENT").text
         if self.at("::"):
             self.error("paths in type positions are not supported (write `Vec<i64>`, not `std::vec::Vec<i64>`)")
@@ -359,11 +376,21 @@ class Parser:
 
     def parse_for(self):
         start = self.expect("FOR")
-        var = self.expect("IDENT").text
+        if self.at("("):
+            pat = self.parse_pat_single()
+            if not isinstance(pat, (A.PatTuple, A.PatIdent, A.PatWild)):
+                self.error("this `for` pattern is not supported in this toy (use `x`, `_` or `(a, b)`)", start)
+            var = None
+        else:
+            var_tok = self.expect("IDENT")
+            var = var_tok.text
+            pat = A.PatWild(span=_span(var_tok)) if var == "_" else A.PatIdent(var, span=_span(var_tok))
         self.expect("IN")
         it = self.parse_expr(allow_struct=False)
         body = self.parse_block()
-        return A.For(var, it, body, span=_span(start))
+        if var is not None and isinstance(pat, A.PatIdent):
+            return A.For(var, it, body, span=_span(start))
+        return A.For(None, it, body, span=_span(start), pat=pat)
 
     # ------------------------------------------------------------ expressions
     def parse_expr(self, allow_struct=True):
@@ -445,11 +472,57 @@ class Parser:
                 self.eat("MUT")
                 return A.Unary("&mut", self.parse_unary(allow_struct), span=_span(t))
             return A.Unary("&", self.parse_unary(allow_struct), span=_span(t))
-        if t.kind == "||":
-            self.error("closures are not supported in this toy")
+        if t.kind in ("|", "||"):
+            return self.parse_closure()
         if t.kind == "AS":
             self.error("`as` casts are not supported in this toy")
         return self.parse_postfix(allow_struct)
+
+    def parse_closure(self):
+        start = self.peek()
+        params = []
+        if self.at("||"):
+            self.eat("||")
+        else:
+            self.expect("|")
+            if not self.at("|"):
+                while True:
+                    params.append(self.parse_closure_param())
+                    if self.at(","):
+                        self.eat(",")
+                        if self.at("|"):
+                            break
+                        continue
+                    break
+            self.expect("|")
+        body = self.parse_expr()
+        return A.Closure(params, body, span=_span(start))
+
+    def parse_closure_param(self):
+        t = self.peek()
+        if t.kind == "(":
+            pat = self.parse_pat_single()
+            ty = None
+            if self.at(":"):
+                self.eat(":")
+                ty = self.parse_type()
+            return A.ClosureParam(ty=ty, pat=pat, span=_span(t))
+        if t.kind == "MUT":
+            self.eat("MUT")
+            name_tok = self.expect("IDENT")
+            ty = None
+            if self.at(":"):
+                self.eat(":")
+                ty = self.parse_type()
+            return A.ClosureParam(name=name_tok.text, ty=ty, span=_span(t))
+        name_tok = self.expect("IDENT")
+        ty = None
+        if self.at(":"):
+            self.eat(":")
+            ty = self.parse_type()
+        if name_tok.text == "_":
+            return A.ClosureParam(ty=ty, pat=A.PatWild(span=_span(name_tok)), span=_span(name_tok))
+        return A.ClosureParam(name=name_tok.text, ty=ty, span=_span(name_tok))
 
     def parse_postfix(self, allow_struct):
         e = self.parse_primary(allow_struct)

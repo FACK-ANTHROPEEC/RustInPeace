@@ -417,12 +417,30 @@ class CodeGen:
             rng = self.gen_expr(it.recv)
         else:
             rng = self.gen_expr(it)
-        pyn = self.declare(s.var)
-        self.emit(f"for {pyn} in {rng}:")
+        if s.pat is not None:
+            target = self.py_target(s.pat, declare=True)
+        else:
+            target = self.declare(s.var)
+        self.emit(f"for {target} in {rng}:")
         self.ind += 1
         self.gen_block(s.body, "void")
         self.ind -= 1
         self.pop_scope()
+
+    def py_target(self, pat, declare=False):
+        """Python target/unpacking expression for a simple pattern."""
+        if isinstance(pat, A.PatWild):
+            return self.fresh("discard")
+        if isinstance(pat, (A.PatIdent, A.PatAt)):
+            return self.declare(pat.name) if declare else self.lookup(pat.name)
+        if isinstance(pat, A.PatTuple):
+            parts = [self.py_target(p, declare) for p in pat.items]
+            if len(parts) == 1:
+                return f"({parts[0]},)"
+            return "(" + ", ".join(parts) + ")"
+        raise CompileError(
+            "this pattern is not supported in a binding position in this toy",
+            span=getattr(pat, "span", None))
 
     # ------------------------------------------------------- if / if let
     def gen_if_into(self, e, target):
@@ -643,8 +661,46 @@ class CodeGen:
             return "(" + ", ".join(parts) + ")"
         if isinstance(e, A.Assign):
             raise CompileError("assignment is not an expression here (it's a statement, like Rust)", span=e.span)
+        if isinstance(e, A.Closure):
+            return self.gen_closure(e)
         raise CompileError(f"internal codegen error: unhandled expression {type(e).__name__}",
                            span=getattr(e, "span", None))
+
+    def gen_closure(self, e):
+        """Lower a closure to a nested Python `def` emitted before the current
+        statement and return its name. Captures are plain Python closure reads."""
+        name = self.fresh("closure")
+        self.push_scope()
+        params = []
+        binds = []
+        try:
+            for i, p in enumerate(e.params):
+                if p.pat is not None:
+                    pyn = self.fresh(f"arg{i}")
+                    params.append(pyn)
+                    binds.append((p.pat, pyn))
+                else:
+                    params.append(self.declare(p.name))
+            self.emit(f"def {name}({', '.join(params)}):")
+            self.ind += 1
+            for pat, pyn in binds:
+                target = self.py_target(pat, declare=True)
+                self.emit(f"{target} = {pyn}")
+            ret_ty = getattr(e, "ret_ty", "()")
+            self.ret_stack.append(ret_ty)
+            try:
+                if isinstance(e.body, A.BlockExpr):
+                    self.gen_block(e.body.block, "return")
+                elif ret_ty == "()":
+                    self.gen_expr_stmt(e.body)
+                else:
+                    self.emit(f"return {self.gen_expr(e.body)}")
+            finally:
+                self.ret_stack.pop()
+            self.ind -= 1
+        finally:
+            self.pop_scope()
+        return name
 
     def gen_try(self, e):
         tmp = self.fresh("try")
@@ -698,6 +754,8 @@ class CodeGen:
         if kind == "assoc":
             parts = e.callee.parts
             return f"{self.assoc_py[(parts[0], parts[1])]}({args})"
+        if kind == "closure_call":
+            return f"{self.lookup(e.callee.name)}({args})"
         raise CompileError(f"internal codegen error: unknown call kind {kind!r}",
                            span=getattr(e, "span", None))
 
@@ -759,6 +817,14 @@ class CodeGen:
             return f"{rcv()}.replace({args})"
         if name == "parse":
             return f"_rp_parse_i64({rcv()})"
+        adapters = {
+            "map": "_rp_map", "filter": "_rp_filter", "enumerate": "_rp_enumerate",
+            "sum": "_rp_sum", "collect": "_rp_collect", "count": "_rp_count",
+            "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
+        }
+        if name in adapters:
+            suffix = f", {args}" if args else ""
+            return f"{adapters[name]}({rcv()}{suffix})"
         raise CompileError(f"internal codegen error: unhandled method `{name}`",
                            span=getattr(e, "span", None))
 

@@ -62,6 +62,8 @@ def is_copy(t):
         return True
     if t in COPY_PRIMS:
         return True
+    if is_fn_type(t):
+        return True
     if is_tuple(t):
         return all(is_copy(x) for x in tuple_elems(t))
     if t.startswith("Option<") and t.endswith(">"):
@@ -69,6 +71,28 @@ def is_copy(t):
     if t.startswith("Result<") and t.endswith(">"):
         return all(is_copy(x) for x in split_args(t[7:-1]))
     return False
+
+
+def is_fn_type(t):
+    return t.startswith("fn(")
+
+
+def fn_type_parts(t):
+    """Split `fn(A,B)->R` into ([A, B], R); None if `t` is not a fn type."""
+    if not t.startswith("fn("):
+        return None
+    depth = 0
+    for j in range(2, len(t)):
+        if t[j] == "(":
+            depth += 1
+        elif t[j] == ")":
+            depth -= 1
+            if depth == 0:
+                inner = t[3:j]
+                rest = t[j + 1:]
+                ret = rest[2:] if rest.startswith("->") else "()"
+                return (split_args(inner) if inner else []), ret
+    return None
 
 
 def compat(expected, actual):
@@ -229,6 +253,7 @@ class Checker:
         self.loop_second_pass = False
         self.borrow_target = None
         self._uses_cache = {}
+        self.closure_outer = []     # stack of id(var) sets for outer captures
 
     # ---------------------------------------------------------- entrypoint
     def check(self):
@@ -289,6 +314,7 @@ class Checker:
         self.unsafe_depth = 0
         self.loop_second_pass = False
         self.borrow_target = None
+        self.closure_outer = []
         if fn.self_kind is not None:
             self.scopes[0]["self"] = Var(
                 fn.target, mutable=fn.self_kind in ("mut", "value"))
@@ -420,6 +446,14 @@ class Checker:
         var = self.lookup(e.name)
         if var is None or is_copy(var.type):
             return
+        if self.closure_outer:
+            vid = id(var)
+            if any(vid in s for s in self.closure_outer):
+                # captured by a closure: the closure reads it later, so reading
+                # it here must not count as a move out of the outer binding
+                if var.moved and not self.unsafe_depth:
+                    self.moved_use_error(e.name, var, e.span)
+                return
         if var.moved and not self.unsafe_depth:
             self.moved_use_error(e.name, var, e.span)
         if self.unsafe_depth:
@@ -801,8 +835,12 @@ class Checker:
             if bt.startswith("Vec<") or bt == "String":
                 self.move_if_needed(it)
         entry = self.snapshot_moved()
-        self.scopes.append({s.var: Var(elem, False)})
+        self.scopes.append({})
         try:
+            if s.pat is not None:
+                self._check_pattern(s.pat, elem)
+            else:
+                self.scopes[-1][s.var] = Var(elem, False)
             entry, after = self._loop_two_passes(
                 lambda: self.check_block(s.body), entry=entry)
         finally:
@@ -821,7 +859,7 @@ class Checker:
             return "char"
         raise CompileError(
             f"`{bt}` is not an iterator", code="E0277", span=span,
-            note="this toy iterates over ranges, Vec<T>, strings, &v, v.iter() and v.chars()")
+            note="this toy iterates over ranges, Vec<T>, strings, &v, v.iter(), v.chars() and iterator adapters")
 
     # ---------------------------------------------------------- expressions
     def check_expr(self, e, hint=None):
@@ -872,6 +910,8 @@ class Checker:
             return self._check_tuple(e)
         if isinstance(e, A.MatchExpr):
             return self._check_match(e)
+        if isinstance(e, A.Closure):
+            return self._check_closure(e, hint=hint)
         if isinstance(e, A.Assign):
             return self._check_assign(e)
         if isinstance(e, A.Range):
@@ -996,6 +1036,20 @@ class Checker:
         callee, args = e.callee, e.args
         if isinstance(callee, A.Ident):
             name = callee.name
+            cvar = self.lookup(name)
+            if cvar is not None and is_fn_type(cvar.type):
+                if cvar.moved and not self.unsafe_depth:
+                    self.moved_use_error(name, cvar, callee.span)
+                ptys, rty = fn_type_parts(cvar.type)
+                if len(args) != len(ptys):
+                    self._arity(len(ptys), args, e, f"closure `{name}`")
+                for pt, a in zip(ptys, args):
+                    t = self.check_expr(a)
+                    if not compat(pt, t):
+                        self.type_mismatch(pt, base(t), a.span)
+                    self.move_if_needed(a)
+                e.call_kind = "closure_call"
+                return rty
             if name == "Some":
                 self._arity(1, args, e, "this function")
                 t = self.check_expr(args[0])
@@ -1080,7 +1134,7 @@ class Checker:
         if len(args) != len(fn.params):
             self._arity(len(fn.params), args, e, f"function `{fn.name}`")
         for p, a in zip(fn.params, args):
-            t = self.check_expr(a)
+            t = self.check_expr(a, hint=p.ty)
             if not compat(p.ty, t):
                 self.type_mismatch(p.ty, base(t), a.span)
             if not p.ty.startswith("&"):
@@ -1146,6 +1200,12 @@ class Checker:
                 e.call_kind = "builtin"
                 return f"Iter<{elem}>"
             self.no_method(name, rt, e.span)
+
+        if (rt.startswith("Iter<") and rt.endswith(">")) or rt == "Chars":
+            elem = rt[5:-1] if rt.startswith("Iter<") else "char"
+            adapted = self._check_adapter(e, elem)
+            if adapted is not None:
+                return adapted
 
         if rt in ("String", "str"):
             if name == "len":
@@ -1289,6 +1349,120 @@ class Checker:
             self.no_method(name, rt, e.span)
 
         self.no_method(name, rt, e.span)
+
+    def _check_closure(self, e, hint=None, params=None):
+        """Check a closure literal. Parameter types come from the annotation,
+        from an expected function type (`hint`), or from an adapter's element
+        type (`params`). Returns the closure's `fn(...)->...` type."""
+        expected = params
+        if expected is None and hint is not None and is_fn_type(hint):
+            expected = fn_type_parts(hint)[0]
+        if expected is not None and len(e.params) != len(expected):
+            n = len(expected)
+            raise CompileError(
+                f"closure is expected to take {n} argument{'s' if n != 1 else ''}, "
+                f"but it takes {len(e.params)}",
+                code="E0593", span=e.span,
+                labels=[Label(e.span, f"expected a closure that takes {n} argument{'s' if n != 1 else ''}", True)])
+        ptys = []
+        for i, p in enumerate(e.params):
+            pty = p.ty
+            if pty is None and expected is not None:
+                cand = expected[i]
+                if cand and not unknown(cand):
+                    pty = cand
+            if pty is None or unknown(pty):
+                shown = p.name if p.name else "_"
+                raise CompileError(
+                    "type annotations needed", code="E0282", span=p.span,
+                    labels=[Label(p.span, "cannot infer type", True)],
+                    help=f"consider giving this closure parameter an explicit type: `|{shown}: i64|`")
+            ptys.append(pty)
+        marker = len(self.borrows)
+        outer = {id(v) for scope in self.scopes for v in scope.values()}
+        self.closure_outer.append(outer)
+        self.scopes.append({})
+        try:
+            for p, pty in zip(e.params, ptys):
+                if p.pat is not None:
+                    self._check_pattern(p.pat, pty)
+                else:
+                    self.scopes[-1][p.name] = Var(pty, False)
+            if isinstance(e.body, A.BlockExpr):
+                rt = self.check_block(e.body.block)
+            else:
+                rt = self.check_expr(e.body)
+        finally:
+            self.scopes.pop()
+            self.closure_outer.pop()
+            del self.borrows[marker:]
+        e.param_types = ptys
+        e.ret_ty = rt
+        return f"fn({','.join(ptys)})->{rt}"
+
+    def _check_adapter(self, e, elem):
+        """Eager iterator adapters on `Iter<T>` / `Chars`. Returns the result
+        type, or None when `e.name` is not an adapter."""
+        name, args = e.name, e.args
+        it_t = f"Iter<{elem}>"
+
+        def closure_arg(what):
+            self._arity(1, args, e, f"method `{what}`")
+            cl = args[0]
+            if not isinstance(cl, A.Closure):
+                t = base(self.check_expr(cl))
+                raise CompileError(
+                    f"the method `{what}` expects a closure here, found `{t}`",
+                    code="E0277", span=cl.span,
+                    labels=[Label(cl.span, f"`{t}` is not a closure", True)],
+                    help="write a closure like `|x| x * 2`")
+            t = self._check_closure(cl, params=[elem])
+            cl.ty = t
+            return cl, fn_type_parts(t)[1]
+
+        if name == "map":
+            cl, ret = closure_arg("map")
+            e.call_kind = "builtin"
+            return f"Iter<{ret}>"
+        if name == "filter":
+            cl, ret = closure_arg("filter")
+            if ret != "bool":
+                self.type_mismatch("bool", base(ret), cl.body.span)
+            e.call_kind = "builtin"
+            return it_t
+        if name == "enumerate":
+            self._arity(0, args, e, "method `enumerate`")
+            e.call_kind = "builtin"
+            return f"Iter<(i64,{elem})>"
+        if name == "sum":
+            self._arity(0, args, e, "method `sum`")
+            if elem not in ("i64", "f64"):
+                raise CompileError(
+                    f"the trait `Sum` is not implemented for `{elem}`",
+                    code="E0277", span=e.span,
+                    labels=[Label(e.span, f"`{elem}` values cannot be summed in this toy", True)])
+            e.call_kind = "builtin"
+            return elem
+        if name == "collect":
+            self._arity(0, args, e, "method `collect`")
+            e.call_kind = "builtin"
+            return f"Vec<{elem}>"
+        if name == "count":
+            self._arity(0, args, e, "method `count`")
+            e.call_kind = "builtin"
+            return "i64"
+        if name in ("take", "skip"):
+            self._arity(1, args, e, f"method `{name}`")
+            n = base(self.check_expr(args[0]))
+            if n != "i64":
+                self.type_mismatch("i64", n, args[0].span)
+            e.call_kind = "builtin"
+            return it_t
+        if name == "rev":
+            self._arity(0, args, e, "method `rev`")
+            e.call_kind = "builtin"
+            return it_t
+        return None
 
     def _check_field(self, e):
         rt = base(self.check_expr(e.recv))

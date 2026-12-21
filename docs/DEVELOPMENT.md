@@ -19,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 57 tests, ~25 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 68 tests, ~25 s (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32): rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -39,7 +39,8 @@ rustinpeace/
   runtime_source.py  the runtime shim embedded at the top of every generated .py
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
-                     if_let, question_mark, match_enhance, tuples, value_positions, nll, strings, bench_fib)
+                     if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
+                     iterators, bench_fib)
                      plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
@@ -71,8 +72,8 @@ Rules that keep it simple:
 
 - Types are plain strings: `i64`, `f64`, `bool`, `char`, `str`, `String`, `()`,
   `(T,U)` tuples (normalised, no spaces), `Vec<T>`, `Option<T>`, `Result<T,E>`,
-  `&T`, `&mut T`, `Iter<T>`, `Chars`, struct/enum names, `?` for "unknown,
-  needs a hint", and `!` for "never / diverges" (coerces to anything).
+  `&T`, `&mut T`, `Iter<T>`, `Chars`, `fn(T,U)->R` closures, struct/enum names,
+  `?` for "unknown, needs a hint", and `!` for "never / diverges" (coerces to anything).
 - `is_copy(t)` decides move semantics (refs, primitives, all-Copy tuples are
   Copy; structs, enums, `Vec`, `String`, non-Copy `Option`/`Result` are not).
 - `compat(expected, actual)` is deliberately loose: auto-deref refs, `str` ↔
@@ -102,6 +103,19 @@ Rules that keep it simple:
   pattern bindings and do not count towards exhaustiveness.
 - Checker annotations consumed by codegen: `expr.ty`, `call.call_kind`,
   `try_expr.try_kind` (`option` / `result`), `expr.call_kind` for builtins.
+  Closures carry `param_types` and `ret_ty`; `call_kind` may also be
+  `closure_call` (calling a variable of type `fn(...)->...`).
+- Closures: parameter types come from an explicit annotation, a `fn(...)->...`
+  hint (let annotation or function parameter), or the adapter element type
+  (`map`/`filter`). No context and no annotation → E0282. Captured outer
+  variables are read-only from inside the closure (`move_if_needed` skips
+  moving outer bindings while `closure_outer` is non-empty); closures are
+  lowered to nested Python `def`s emitted before the enclosing statement, so
+  block bodies and value-position `if`/`match` work inside them.
+- Iterator adapters (`map`, `filter`, `enumerate`, `sum`, `collect`, `count`,
+  `take`, `skip`, `rev`) live in `_check_adapter` / `gen_method` and are
+  **eager** Python lists; `Iter<T>` / `Chars` / adapters are all lists at
+  runtime. `for (i, x) in ...` uses `For.pat` + `codegen.py_target`.
 
 ## 4. How to add a language feature
 
@@ -168,11 +182,14 @@ Language / checker:
   function/loop (matching Rust), not a helper.
 - Or-pattern codegen binds from the first alternative; alternatives that bind
   the same name at different payload positions are not supported.
+- Closures + iterators are simplified: adapters are eager (no lazy pipelines,
+  no infinite iterators), closures capture by Python late-binding reference
+  (reassigning a captured variable is visible to an existing closure; `move`
+  closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures cannot be
+  stored in struct fields or returned from functions, and nothing tracks
+  borrows captured by a closure.
 - No generics (beyond built-in `Vec`/`Option`/`Result`), no traits, no lifetimes,
-  no `use`/`mod`, no closures, no `char` literals, no arrays/slices, no `as`,
-  no `assert!`.
-- Format strings: positional `{}`, `{:?}`, `{:.N}` only; no inline captures
-  (`println!("{x}")` must be `println!("{}", x)`).
+  no `use`/`mod`, no arrays/slices, no `as`, no `assert!`.
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
@@ -202,10 +219,15 @@ All six items are done: examples `if_let.rs`, `question_mark.rs`, `match_enhance
 | 5 ✅ | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
 | 6 ✅ | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
 
-### v0.3.0 — Rust-y features (P1) — items 9 and 12 done
+### v0.3.0 — Rust-y features (P1) — items 9, 10 and 12 done
 
 Item 9: `examples/nll.rs`; tests cover last-use acceptance, unused-borrow acceptance,
 `borrow_fail.rs` still rejected, and `let s = r;` carrying the borrow.
+
+Item 10: closures (`|x| x * 2`, typed, pattern params, block bodies, `|| ...`,
+`fn(...)->...` types) and eager iterator adapters (`map`, `filter`, `enumerate`,
+`sum`, `collect`, `count`, `take`, `skip`, `rev`) on `Iter<T>` / `Chars`, plus
+`for (i, x) in ...` destructuring. `examples/iterators.rs`.
 
 Item 12: `char` literals/types, String methods (`trim`, `to_uppercase`, `to_lowercase`,
 `contains`, `starts_with`, `ends_with`, `split`, `replace`, `push(char)`, `parse`), and
@@ -218,7 +240,7 @@ inline format captures. `examples/strings.rs`; format parsing lives in
 | 7 | Generics | generic fns, `struct Pair<T>`, payload-carrying enums with type params, simple bounds (`T: Copy`) via type variables in the checker | `examples/generics.rs` runs; mismatches report E0308 |
 | 8 | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
 | 9 ✅ | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
-| 10 | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |
+| 10 ✅ | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |
 | 11 | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
 | 12 ✅ | `char` + String methods | `'a'` literals, `trim/split/contains/starts_with/parse/to_uppercase`, inline format captures `{x}` | char + string-method examples pass |
 
