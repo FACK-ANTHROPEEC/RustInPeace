@@ -193,6 +193,12 @@ the top, so `python target/debug/fib.py` runs with nothing installed.
 Try it: `python -m rustinpeace build examples/fib.rs && head -50 target/debug/fib.py`
 — yes, it's Python. We know.
 
+## Development
+
+See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for architecture notes, how to
+add a language feature, the honest list of limitations, and the roadmap
+(v0.2.0 → v0.5.0).
+
 ## FAQ
 
 **Is this fast?** No.

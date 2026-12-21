@@ -1,0 +1,207 @@
+# RustInPeace — Development Guide & Roadmap
+
+This is the developer-facing document: how the toy is put together, how to add a
+language feature to it, what it deliberately does *not* do yet, and the ordered
+plan for making it less of a toy.
+
+Status line: `rustinpeace 0.1.0` — Rust subset → Python source → CPython.
+Everything here is stdlib-only Python.
+
+---
+
+## 1. Getting started
+
+Requirements: Python 3.9+ (tested on CPython 3.13). Nothing else. `rustc` is
+optional and only used by `benchmarks/bench.py` for the "slowdown" number.
+
+```bash
+git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
+cd RustInPeace
+
+python -m unittest discover -s tests -v      # 26 tests, ~15 s (mostly CPython startup)
+python benchmarks/bench.py                    # fib(32): rustc -O vs us
+python -m rustinpeace run examples/fib.rs
+```
+
+No install step. `pip install -e .` only adds a `rustinpeace` console script.
+
+## 2. Repository layout
+
+```
+rustinpeace/
+  ast_nodes.py       dataclass AST nodes (every node carries a Span; expr nodes get .ty set by the checker)
+  lexer.py           hand-written lexer: tokens with 1-based line/col spans
+  parser.py          hand-written recursive-descent parser → AST
+  checker.py         name resolution, type checking, move/borrow checking; annotates call_kind for codegen
+  diagnostics.py     CompileError + Label, rustc-style render(), EXPLAIN texts
+  codegen.py         AST → self-contained Python source (target/debug/<name>.py)
+  runtime_source.py  the runtime shim embedded at the top of every generated .py
+  cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
+examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result, bench_fib)
+                     plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
+tests/               unittest suite (examples, every error code branch, CLI behaviour)
+benchmarks/bench.py  real measurement harness (median of 5)
+docs/                this file
+```
+
+## 3. The pipeline
+
+```
+source → lex() → tokens → Parser → AST → Checker → (annotated AST) → CodeGen → Python source → CPython
+```
+
+Rules that keep it simple:
+
+- **The checker is the only place that knows about Rust semantics.** Codegen
+  never re-derives types; it reads annotations the checker left on nodes:
+  `expr.ty`, `call.call_kind` (`fn` / `some` / `ok` / `err` / `string_from` /
+  `vec_new` / `enum_variant` / `assoc` / `method`), by-name dispatch for builtin
+  methods (`len`, `push`, `unwrap`, …), plus `variant_cls` / `struct_py` maps.
+- **Every diagnostic is a `CompileError`** with an optional rustc error code,
+  primary/secondary `Label`s with spans, `note` and `help`. `cli.py` renders it
+  with `diagnostics.render(err, source, filename)`.
+- **Codegen emits readable Python** (sanitized identifiers, real `def`, `if`,
+  `for`). No bytecode tricks. `target/debug/x.py` is meant to be opened and read.
+- **The generated file is self-contained.** `runtime_source.RUNTIME` is prepended
+  verbatim; no import of the `rustinpeace` package from generated code.
+
+### Data model quick reference (`checker.py`)
+
+- Types are plain strings: `i64`, `f64`, `bool`, `str`, `String`, `()`,
+  `Vec<T>`, `Option<T>`, `Result<T,E>`, `&T`, `&mut T`, `Iter<T>`, `Chars`,
+  struct/enum names, and `?` for "unknown, needs a hint".
+- `is_copy(t)` decides move semantics (refs and primitives are Copy; structs,
+  enums, `Vec`, `String`, non-Copy `Option`/`Result` are not).
+- `compat(expected, actual)` is deliberately loose: auto-deref refs, `str` ↔
+  `String` interchangeable.
+- Per-variable state: `Var(type, mutable, moved, moved_at)`; active borrows:
+  `Borrow(name, kind, depth, span)`. Borrows are dropped when their block exits;
+  call/println argument borrows are truncated after the call
+  (`_check_call`, `_check_method`, `_check_macro` wrappers).
+- `if`/`else` merge moved-state with `snapshot_moved` / `restore_moved` /
+  `merge_moved`; loop bodies are snapshot-checked and restored (moves do not
+  flow back into the next iteration — known limitation, see §5).
+
+## 4. How to add a language feature
+
+Worked recipe — the same order every time:
+
+1. **Lexer**: add any new keyword/operator to `KEYWORDS` / `MULTI` in `lexer.py`.
+2. **AST**: add a node dataclass in `ast_nodes.py` (field `span` last, default).
+3. **Parser**: parse it in `parser.py`; keep spans from the tokens; prefer a
+   specific `CompileError("...is not supported in this toy")` over a generic
+   "expected X" when something is out of scope.
+4. **Checker**: give it a type in `_check_expr` (set `e.call_kind` / `e.ty` if
+   codegen needs it). Use existing helpers: `type_mismatch`, `move_if_needed`,
+   `borrow_shared`, `borrow_mut`, `require_mut_borrow`, `_check_call_args`,
+   `_arity`. Error codes should be the real rustc ones where possible.
+5. **Codegen**: handle the node in `gen_expr` / `gen_stmt` / `gen_pattern`.
+   Anything runtime-ish goes into `runtime_source.RUNTIME` as `_rp_*` helpers.
+   Keep generated Python readable; use `self.declare(...)` for new bindings and
+   `self.fresh(...)` for temporaries.
+6. **Runtime**: add `_rp_*` helper to `RUNTIME` if needed (remember: it is a raw
+   string; write real backslashes, the generated file needs them).
+7. **Example + test**: add `examples/<feature>.rs`, a test in
+   `tests/test_rustinpeace.py`; for error paths call `_compile` inline and
+   assert the error code.
+8. **Docs**: update the Supported subset / Not supported lists in `README.md`
+   and tick the item in §6 below.
+
+## 5. Known limitations (honest list, 0.1.0)
+
+Language / checker:
+
+- Lexical borrow checking (no NLL): `let r = &v; println!("{}", r); v.push(1);`
+  is rejected (the borrow lives to the end of the block).
+- Loop bodies are checked once; a move inside `while`/`loop`/`for` is not fed
+  back into the next iteration.
+- No flow analysis for missing returns: `fn f() -> i64 { }` slips through the
+  checker and returns `None` at runtime.
+- `match x` does not move `x`; `String + &str` does not move the `String`.
+  (Rust would move in both cases.)
+- No field-level move tracking; field reads are treated as Copy.
+- Structs/enums are never `Copy`; no `#[derive]`.
+- `if` used as a value requires single-expression branches; `match` as a value
+  only works as a function's tail expression; `match` arms must be exhaustive
+  syntactically (variants by name), no guards, no `|`, no nested patterns.
+- No generics (beyond built-in `Vec`/`Option`/`Result`), no traits, no lifetimes,
+  no `use`/`mod`, no closures, no `char` literals, no tuples/arrays/slices, no
+  `?`, no `if let` / `while let`, no `as`, no `assert!`.
+- Format strings: positional `{}`, `{:?}`, `{:.N}` only; no inline captures
+  (`println!("{x}")` must be `println!("{}", x)`).
+- A single compile error aborts the build (first error wins, unlike rustc).
+
+## 6. Roadmap
+
+Order is priority order. Every item ships with: code + example + test + README
+list update. Milestones are suggestions, not promises (this is a toy).
+
+### v0.2.0 — Language foundations (P0)
+
+| # | Item | Scope | Acceptance |
+|---|------|-------|------------|
+| 1 | `if let` / `while let` | `if let Some(x) = opt { … } else { … }`, `while let Some(x) = v.pop()`; pattern bindings participate in checking | example runs; non-match takes `else`; exhaustiveness/type errors still caught |
+| 2 | `?` operator | in functions returning `Result`/`Option`, `expr?` early-returns `Err`/`None` | `examples/question_mark.rs` runs; using `?` in a non-Result/Option fn is a compile error |
+| 3 | Block / if / match in any value position | drop the "if-as-value needs single-expression branches" and "match-as-value only at fn tail" restrictions; lower through helpers/temporaries | the three old restriction errors disappear from the suite; no regressions |
+| 4 | `match` enhancements | guards (`pat if cond =>`), `|` or-patterns, `@` bindings, nested patterns (`Some(Some(x))`) | new example passes; exhaustiveness still accurate |
+| 5 | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
+| 6 | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
+
+### v0.3.0 — Rust-y features (P1)
+
+| # | Item | Scope | Acceptance |
+|---|------|-------|------------|
+| 7 | Generics | generic fns, `struct Pair<T>`, payload-carrying enums with type params, simple bounds (`T: Copy`) via type variables in the checker | `examples/generics.rs` runs; mismatches report E0308 |
+| 8 | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
+| 9 | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
+| 10 | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |
+| 11 | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
+| 12 | `char` + String methods | `'a'` literals, `trim/split/contains/starts_with/parse/to_uppercase`, inline format captures `{x}` | char + string-method examples pass |
+
+### v0.4.0 — Diagnostics & polish (P2)
+
+| # | Item | Scope | Acceptance |
+|---|------|-------|------------|
+| 13 | `#[derive(…)]` | parse `#[derive(Debug, Clone, PartialEq)]` (auto `__repr__`/`__eq__`); ignore `#[allow(…)]` | structs work with `{:?}` and `==` without hand-written impls |
+| 14 | `assert!` / `assert_eq!` | macros + panic message showing both sides, exit code 101 | failing-assert example prints a readable message |
+| 15 | Mini-std + `use` | `use …;` stops being an error; `std::cmp::max/min`, `Vec::from` | `use std::cmp::max;` works |
+| 16 | Multiple errors per run | collect all diagnostics in `checker`, sort by line, end with `aborting due to N previous errors` | a file with 3 bugs prints all 3 |
+| 17 | `-O` joke + wider benchmark | `rustinpeace run -O` (calls CPython with `-OO`, "removes docstrings, can't get slower"); bench adds hello / loop / string cases | README table refreshed with real numbers |
+| 18 | `--emit` debug switch | `--emit tokens`, `--emit ast` | `fib.rs` token stream / AST dumps |
+
+### v0.5.0 — Release & outreach (P3)
+
+| # | Item | Scope | Acceptance |
+|---|------|-------|------------|
+| 19 | CI + release | GitHub Actions: unittest + bench; tag `v0.2.0` with Release Notes ("what we did not optimize") | Actions green |
+| 20 | Sharing material | terminal screenshot/GIF in README, `docs/rust-python-cheatsheet.md` mapping, ASCII banner | repo front page has visuals |
+
+## 7. Testing & benchmarks
+
+- `python -m unittest discover -s tests -v` — covers all examples, every error
+  code branch through inline `_compile` calls, and CLI behaviour (build creates
+  `target/debug/<name>.py`, `--version` says "blazingly slow", `unsafe` disables
+  the borrow checker).
+- When adding a diagnostic: add an `inline_error(source, "E0xxx")` test.
+- `python benchmarks/bench.py` — prints the real table used in the README.
+  Numbers in the README must come from this script; never hand-edit them.
+
+## 8. Release checklist
+
+1. Bump `__version__` in `rustinpeace/__init__.py` and `version` in `pyproject.toml`.
+2. `python -m unittest discover -s tests` green.
+3. `python benchmarks/bench.py` — update the README table.
+4. Update README "Supported Rust subset" + tick roadmap items here.
+5. `git tag vX.Y.Z && git push --tags`, write Release Notes that are 20% changelog,
+   80% apology.
+
+## 9. Conventions
+
+- Standard library only; no third-party deps in `rustinpeace/` (tests too).
+- Error codes: real rustc codes; if rustc has none for the situation, omit `code`.
+- New runtime helper → `_rp_` prefix; user identifiers that collide with Python
+  builtins/keywords get a trailing `_` via `codegen.sanitize`.
+- Keep generated Python importable/inspectable: no `exec`, no string-built code.
+- Documentation of limitations is a feature. If something is not supported,
+  say so in README §"Not supported" and in §5 above — and make the compiler say
+  so with a clear message instead of a Python traceback.
