@@ -54,6 +54,38 @@ class ExamplesRunTest(unittest.TestCase):
             "y.unwrap() = 42",
         ])
 
+    def test_if_let(self):
+        self.assertRun("if_let.rs", [
+            "top is 42", "nothing there", "r = -1", "code = 404",
+            "pair = 7 + 8 = 15", "pop 3", "pop 2", "pop 1",
+            "sum = 6, empty = true",
+        ])
+
+    def test_question_mark(self):
+        self.assertRun("question_mark.rs", [
+            "Some(3)", "None", "Ok(3)", "err unknown word: three", "Some(60)",
+        ])
+
+    def test_match_enhance(self):
+        self.assertRun("match_enhance.rs", [
+            "zero", "negative number -7", "number 5", "add/sub 2", "op 9",
+            "negative -5", "small: 2", "exactly 4", "big 100",
+            "7", "-1", "-2",
+        ])
+
+    def test_tuples(self):
+        self.assertRun("tuples.rs", [
+            "17 / 5 = 3 rem 2", "x = 4, y = 8", "swapped = (2, 1)",
+            "second = 20", "num = 7, flag = true, word = seven", "one and 2",
+        ])
+
+    def test_value_positions(self):
+        self.assertRun("value_positions.rs", [
+            "negative", "zero", "positive", "three", "total = 12", "w = 25",
+            "tier = mid 12", "one!", "block = 30", "y = 30", "doubled = 14",
+            "z = 30",
+        ])
+
 
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
@@ -125,6 +157,81 @@ class ErrorsTest(unittest.TestCase):
 
     def test_format_arg_count(self):
         self.inline_error('fn main() { println!("{} {}", 1); }', "positional argument")
+
+    def test_try_operator_requires_result_or_option_fn(self):
+        self.inline_error(
+            "fn f(o: Option<i64>) -> i64 { let x = o?; x }", "E0277")
+
+    def test_try_operator_on_plain_value(self):
+        self.inline_error("fn f(x: i64) -> Option<i64> { x? }", "E0277")
+
+    def test_try_operator_incompatible_error_type(self):
+        self.inline_error(
+            "fn g() -> Result<i64, bool> { Ok(1) }\n"
+            "fn f() -> Result<i64, String> { g()?; Ok(0) }", "E0277")
+
+    def test_missing_return(self):
+        self.inline_error("fn f(x: i64) -> i64 { if x > 0 { return 1; } }", "E0308")
+
+    def test_missing_return_empty_body(self):
+        self.inline_error("fn f() -> i64 { }", "E0308")
+
+    def test_move_inside_loop_flows_back(self):
+        src = ('fn main() { let s = String::from("x"); let mut i = 0; '
+               'while i < 2 { let t = s; i = i + 1; } }')
+        from rustinpeace.cli import _compile
+        from rustinpeace.diagnostics import CompileError
+        with self.assertRaises(CompileError) as ctx:
+            _compile(src)
+        err = ctx.exception
+        self.assertEqual(err.code, "E0382")
+        msgs = " ".join(l.message for l in err.labels)
+        self.assertIn("previous iteration of loop", msgs)
+
+    def test_match_moves_non_copy_scrutinee(self):
+        self.inline_error(
+            'fn main() { let o: Option<String> = Some(String::from("a")); '
+            'match o { Some(s) => println!("{}", s), None => {} } '
+            'println!("{:?}", o); }', "E0382")
+
+    def test_string_plus_moves_lhs(self):
+        self.inline_error(
+            'fn main() { let a = String::from("a"); let b = a + "b"; '
+            'println!("{}", a); }', "E0382")
+
+    def test_or_pattern_binding_mismatch(self):
+        self.inline_error(
+            "enum E { A(i64), B(i64) }\n"
+            "fn f(e: E) -> i64 { match e { E::A(x) | E::B(y) => x, } }", "E0408")
+
+    def test_guarded_arm_does_not_count_for_exhaustiveness(self):
+        self.inline_error(
+            "enum E { A, B }\n"
+            "fn f(e: E) -> i64 { match e { E::A => 1, E::B if true => 2 } }", "E0004")
+
+    def test_if_let_value_without_else(self):
+        self.inline_error(
+            "fn main() { let o = Some(1); let x = if let Some(v) = o { v }; }", "E0317")
+
+    def test_tuple_destructure_arity(self):
+        self.inline_error("fn main() { let (a, b) = (1, 2, 3); }", "E0023")
+
+    def test_tuple_type_mismatch(self):
+        self.inline_error("fn f() -> (i64, i64) { (1, true) }", "E0308")
+
+    def test_value_positions_previously_rejected(self):
+        # multi-statement if branches, match not at fn tail, block expressions
+        from rustinpeace.cli import _compile
+        src = (
+            "fn main() {\n"
+            "    let x = if true { let a = 1; a + 1 } else { 0 };\n"
+            '    println!("{}", match x { 2 => String::from("two"), _ => String::from("other") });\n'
+            "    let y = { let b = 2; b * 3 };\n"
+            '    println!("{}", y);\n'
+            "}\n"
+        )
+        py = _compile(src)
+        self.assertIn("def main", py)
 
 
 class CliTest(unittest.TestCase):

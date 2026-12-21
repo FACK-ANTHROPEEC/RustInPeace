@@ -67,7 +67,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 26 tests, all passing (slowly)
+python -m unittest discover -s tests           # 45 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -120,7 +120,7 @@ error: could not compile `borrow_fail` (bin "borrow_fail") due to 1 previous err
 Error codes implemented (each with rustc-flavoured diagnostics):
 
 `E0004` non-exhaustive patterns · `E0023` pattern field count · `E0061` wrong argument count ·
-`E0062` duplicate field · `E0063` missing field · `E0277` not an iterator ·
+`E0062` duplicate field · `E0063` missing field · `E0277` `?` misuse / not an iterator ·
 `E0282` type annotations needed · `E0308` mismatched types · `E0317` `if` may be missing an `else` clause ·
 `E0382` use/borrow of moved value · `E0384` cannot assign twice to immutable variable ·
 `E0412` unknown type · `E0422` unknown struct · `E0424` `self` outside a method ·
@@ -129,9 +129,10 @@ Error codes implemented (each with rustc-flavoured diagnostics):
 `E0505` cannot move out because borrowed · `E0506` cannot assign because borrowed ·
 `E0560` no such field in struct literal · `E0594` cannot assign to immutable field ·
 `E0596` cannot borrow as mutable (not declared mut) · `E0599` no method ·
-`E0609` no field · `E0614` cannot dereference · `E0618` not callable.
+`E0609` no field · `E0614` cannot dereference · `E0618` not callable ·
+`E0408` or-pattern bindings differ.
 
-`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004).
+`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004, E0277, E0408).
 
 ### What "borrow checking" means here (honesty section)
 
@@ -140,21 +141,32 @@ Error codes implemented (each with rustc-flavoured diagnostics):
   are temporaries and end with that call.
 - Moves are tracked flow-sensitively through `let`, by-value calls, constructor
   arguments, `return`, and merged after `if`/`else`.
-- **Loops**: the body is checked once; moves inside a loop are not fed back into
-  the next iteration (so `while` + move is not caught).
+- **Loops**: the body is checked twice — the second pass runs with the moved-state
+  left by the first, so a value moved in one iteration and used again is caught
+  (`value moved here, in previous iteration of loop`). Loop-local bindings are
+  fresh per iteration. After the loop, a variable moved in the body is treated as
+  moved (conservatively).
+- **Scrutinee moves**: `match s { Some(x) => ... }` moves a non-Copy `s` when an
+  arm binds by value; `String + &str` moves the left-hand `String`.
 - **`unsafe { ... }`** disables move/borrow checking inside the block. On purpose.
   For the memes.
 - Field-level move semantics, returning references, and lifetimes are not modelled.
 
 ## Supported Rust subset
 
-`let` / `let mut` (inferred or annotated) · `fn` (typed params, optional return type) ·
-`if` / `else if` / `else` (statement and single-expression value form) ·
-`while` · `loop` · `break` · `continue` · `for x in 0..n` / `0..=n` / `&v` / `v.iter()` / `s.chars()` ·
-`return` and tail expressions · operators `+ - * / % == != < > <= >= && || !` ·
+`let` / `let mut` (inferred or annotated) · tuple destructuring `let (a, b) = pair;` ·
+`fn` (typed params, optional return type) ·
+`if` / `else if` / `else` · `if let` / `else if let` / `else` · `while` · `while let` ·
+block / `if` / `if let` / `match` in any value position (arguments, operators, `let` bindings) ·
+`loop` · `break` · `continue` · `for x in 0..n` / `0..=n` / `&v` / `v.iter()` / `s.chars()` ·
+`return` and tail expressions · `?` operator in functions returning `Result` or `Option` ·
+operators `+ - * / % == != < > <= >= && || !` ·
 `struct` + `impl` (`&self`, `&mut self`, associated functions) · `enum` (unit and payload variants) ·
-`match` with literal / identifier / `_` / `Some(v)` / `None` / `Ok(v)` / `Err(e)` / `Enum::Variant(x, y)`
-patterns and exhaustiveness checking · `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
+`match` with literal / identifier / `_` / `Some(v)` / `None` / `Ok(v)` / `Err(e)` / `Enum::Variant(x, y)` /
+nested patterns (`Some(Some(x))`) / or-patterns (`1 | 2`, `A(x) | B(x)`) / `@` bindings / guards
+(`pat if cond =>`), plus exhaustiveness checking (guarded arms don't count) ·
+tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
+`Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`) ·
 `Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `clone`, indexing) ·
 `String` (`String::from`, `push_str`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`) ·
@@ -163,10 +175,11 @@ patterns and exhaustiveness checking · `Option<T>` (`Some`, `None`, `unwrap`, `
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
 Not supported (a non-exhaustive list, ironically): generics beyond `Vec`/`Option`/`Result`,
-traits, lifetimes, `use`, `mod`, closures, `char` literals, tuples/arrays/slices, `?`,
-match guards, `if let` / `while let`, struct update syntax, `as`, `assert!`, nested patterns,
-inline format captures (`println!("{x}")` — use positional args), `std::*`, and any macro
-that isn't one of the five above. There is no stdlib. There are no imports. There is only vibes.
+traits, lifetimes, `use`, `mod`, closures, `char` literals, arrays/slices, `let-else`,
+refutable `let` patterns, struct update syntax, `as`, `assert!`, `std::*`, inline format
+captures (`println!("{x}")` — use positional args), and any macro that isn't one of the five
+above. `?` only keeps compatible error types (no `From`). There is no stdlib. There are no
+imports. There is only vibes.
 
 ## How it works
 

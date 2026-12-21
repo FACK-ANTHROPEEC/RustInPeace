@@ -249,25 +249,35 @@ class CodeGen:
         finally:
             self.pop_scope()
 
+    def gen_block_into(self, block, target):
+        """Emit a block whose tail expression is assigned to `target`."""
+        self.push_scope()
+        start = len(self.lines)
+        try:
+            for s in block.stmts:
+                self.gen_stmt(s)
+            if block.tail is not None:
+                if target is None:
+                    self.gen_expr_stmt(block.tail)
+                else:
+                    val = self.gen_expr(block.tail)
+                    self.emit(f"{target} = {val}")
+            if len(self.lines) == start:
+                self.emit("pass")
+        finally:
+            self.pop_scope()
+
     def gen_tail_return(self, expr):
         ret = self.ret_stack[-1]
         if ret == "()":
             self.gen_expr_stmt(expr)
-            return
-        if isinstance(expr, A.IfExpr):
-            self.emit(f"return {self.gen_if_value(expr)}")
-            return
-        if isinstance(expr, A.MatchExpr):
-            self.gen_match(expr, value_mode=True)
             return
         self.emit(f"return {self.gen_expr(expr)}")
 
     # ---------------------------------------------------------- statements
     def gen_stmt(self, s):
         if isinstance(s, A.Let):
-            val = self.gen_expr(s.value)
-            pyn = self.declare(s.name)
-            self.emit(f"{pyn} = {val}")
+            self.gen_let(s)
         elif isinstance(s, A.ExprStmt):
             self.gen_expr_stmt(s.expr)
         elif isinstance(s, A.Return):
@@ -276,10 +286,9 @@ class CodeGen:
             else:
                 self.emit(f"return {self.gen_expr(s.expr)}")
         elif isinstance(s, A.While):
-            self.emit(f"while {self.gen_expr(s.cond)}:")
-            self.ind += 1
-            self.gen_block(s.body, "void")
-            self.ind -= 1
+            self.gen_while(s)
+        elif isinstance(s, A.WhileLet):
+            self.gen_while_let(s)
         elif isinstance(s, A.Loop):
             self.emit("while True:")
             self.ind += 1
@@ -296,14 +305,75 @@ class CodeGen:
         else:
             raise CompileError(f"internal codegen error: unhandled statement {type(s).__name__}")
 
+    def gen_let(self, s):
+        val = self.gen_expr(s.value)
+        if s.pat is not None:
+            if s.pat.items is None:
+                if s.pat.name == "_":
+                    self.emit(val)
+                    return
+                pyn = self.declare(s.pat.name)
+                self.emit(f"{pyn} = {val}")
+                return
+            if not s.pat.items:
+                self.emit(val)
+                return
+            names = []
+            for item in s.pat.items:
+                if item.items is not None:
+                    raise CompileError("internal codegen error: nested let pattern", span=item.span)
+                if item.name == "_":
+                    names.append(self.fresh("discard"))
+                else:
+                    names.append(self.declare(item.name))
+            self.emit(f"{', '.join(names)} = {val}")
+            return
+        if s.name == "_":
+            self.emit(val)
+            return
+        pyn = self.declare(s.name)
+        self.emit(f"{pyn} = {val}")
+
+    def gen_while(self, s):
+        self.emit("while True:")
+        self.ind += 1
+        cond = self.gen_expr(s.cond)
+        self.emit(f"if not ({cond}):")
+        self.ind += 1
+        self.emit("break")
+        self.ind -= 1
+        self.gen_block(s.body, "void")
+        self.ind -= 1
+
+    def gen_while_let(self, s):
+        self.push_scope()
+        self.emit("while True:")
+        self.ind += 1
+        tmp = self.fresh("wl")
+        val = self.gen_expr(s.value)
+        self.emit(f"{tmp} = {val}")
+        cond, binds = self.gen_pattern(s.pattern, tmp)
+        self.emit(f"if not ({cond}):")
+        self.ind += 1
+        self.emit("break")
+        self.ind -= 1
+        for name, acc in binds:
+            pyn = self.declare(name)
+            self.emit(f"{pyn} = {acc}")
+        self.gen_block(s.body, "void")
+        self.ind -= 1
+        self.pop_scope()
+
     def gen_expr_stmt(self, e):
         if isinstance(e, A.Assign):
             place = self.gen_place(e.place)
             self.emit(f"{place} = {self.gen_expr(e.value)}")
-        elif isinstance(e, A.IfExpr):
-            self.gen_if_stmt(e)
+        elif isinstance(e, (A.IfExpr, A.IfLetExpr)):
+            self.gen_if_into(e, None)
         elif isinstance(e, A.MatchExpr):
-            self.gen_match(e, value_mode=False)
+            self.gen_match(e, None)
+        elif isinstance(e, A.BlockExpr):
+            self.gen_block(e.block, "void")
         elif (isinstance(e, A.MethodCall) and getattr(e, "call_kind", None) != "method"
               and e.name == "push_str"):
             self.gen_push_str_stmt(e)
@@ -353,56 +423,69 @@ class CodeGen:
         self.ind -= 1
         self.pop_scope()
 
-    def gen_if_stmt(self, e):
-        first = True
-        while True:
-            kw = "if" if first else "elif"
-            self.emit(f"{kw} {self.gen_expr(e.cond)}:")
+    # ------------------------------------------------------- if / if let
+    def gen_if_into(self, e, target):
+        """Lower `if` / `if let`. With target=None the branches are statements;
+        with a target, each branch's tail expression is assigned to it."""
+        if isinstance(e, A.IfLetExpr):
+            tmp = self.fresh("iflet")
+            val = self.gen_expr(e.value)
+            self.emit(f"{tmp} = {val}")
+            cond, binds = self.gen_pattern(e.pattern, tmp)
+            self.emit(f"if {cond}:")
             self.ind += 1
-            self.gen_block(e.then, "void")
+            self.push_scope()
+            for name, acc in binds:
+                pyn = self.declare(name)
+                self.emit(f"{pyn} = {acc}")
+            self._gen_branch(e.then, target)
+            self.pop_scope()
             self.ind -= 1
-            els = e.els
-            if els is None:
-                return
-            if (isinstance(els, A.Block) and not els.stmts
-                    and isinstance(els.tail, A.IfExpr)):
-                e = els.tail
-                first = False
-                continue
-            self.emit("else:")
-            self.ind += 1
-            self.gen_block(els, "void")
-            self.ind -= 1
-            return
-
-    def gen_if_value(self, e):
-        if e.then.stmts or e.then.tail is None or isinstance(e.then.tail, (A.MatchExpr,)):
-            raise CompileError(
-                "`if` used as a value must have single-expression branches "
-                "(this toy is honest about its limits; assign in each branch instead)",
-                span=e.span)
-        if e.els is None:
-            raise CompileError("`if` used as a value requires an `else` branch", span=e.span)
-        cond = self.gen_expr(e.cond)
-        then_v = self.gen_expr(e.then.tail)
-        els = e.els
-        if isinstance(els, A.Block) and not els.stmts and isinstance(els.tail, A.IfExpr):
-            else_v = self.gen_if_value(els.tail)
         else:
-            if els.stmts or els.tail is None or isinstance(els.tail, (A.MatchExpr,)):
-                raise CompileError(
-                    "`if` used as a value must have single-expression branches "
-                    "(this toy is honest about its limits; assign in each branch instead)",
-                    span=e.span)
-            else_v = self.gen_expr(els.tail)
-        return f"({then_v} if {cond} else {else_v})"
+            cond = self.gen_expr(e.cond)
+            self.emit(f"if {cond}:")
+            self.ind += 1
+            self._gen_branch(e.then, target)
+            self.ind -= 1
+        self._gen_else_into(e.els, target)
 
-    def gen_match(self, e, value_mode):
+    def _gen_branch(self, block, target):
+        if target is None:
+            self.gen_block(block, "void")
+        else:
+            self.gen_block_into(block, target)
+
+    def _gen_else_into(self, els, target):
+        if els is None:
+            return
+        self.emit("else:")
+        self.ind += 1
+        if (isinstance(els, A.Block) and not els.stmts
+                and isinstance(els.tail, (A.IfExpr, A.IfLetExpr))):
+            self.gen_if_into(els.tail, target)
+        else:
+            self._gen_branch(els, target)
+        self.ind -= 1
+
+    # --------------------------------------------------------------- match
+    def gen_match(self, e, target=None):
         tmp = self.fresh("m")
-        self.emit(f"{tmp} = {self.gen_expr(e.scrut)}")
+        val = self.gen_expr(e.scrut)
+        self.emit(f"{tmp} = {val}")
         first = True
         for arm in e.arms:
             cond, binds = self.gen_pattern(arm.pattern, tmp)
+            if arm.guard is not None:
+                # guard sees the bindings as inline accessor expressions, so it
+                # can live in the same `if cond and guard:` as the pattern
+                self.push_scope()
+                try:
+                    for name, acc in binds:
+                        self.scopes[-1][name] = acc
+                    g = self.gen_expr(arm.guard)
+                finally:
+                    self.pop_scope()
+                cond = f"({cond}) and ({g})"
             kw = "if" if first else "elif"
             first = False
             self.emit(f"{kw} {cond}:")
@@ -410,17 +493,15 @@ class CodeGen:
             self.push_scope()
             start = len(self.lines)
             try:
-                for name, slot in binds:
+                for name, acc in binds:
                     pyn = self.declare(name)
-                    if slot:
-                        self.emit(f"{pyn} = {tmp}.{slot}")
-                    else:
-                        self.emit(f"{pyn} = {tmp}")
+                    self.emit(f"{pyn} = {acc}")
                 for st in arm.body.stmts:
                     self.gen_stmt(st)
                 if arm.body.tail is not None:
-                    if value_mode:
-                        self.gen_tail_return(arm.body.tail)
+                    if target is not None:
+                        v = self.gen_expr(arm.body.tail)
+                        self.emit(f"{target} = {v}")
                     else:
                         self.gen_expr_stmt(arm.body.tail)
                 if len(self.lines) == start:
@@ -430,17 +511,36 @@ class CodeGen:
             self.ind -= 1
 
     def gen_pattern(self, pat, tmp):
+        """Return (python_condition, [(name, accessor_expression), ...])."""
         if isinstance(pat, A.PatWild):
             return "True", []
         if isinstance(pat, A.PatIdent):
-            return "True", [(pat.name, "")]
+            return "True", [(pat.name, tmp)]
+        if isinstance(pat, A.PatAt):
+            cond, binds = self.gen_pattern(pat.sub, tmp)
+            return cond, [(pat.name, tmp)] + binds
+        if isinstance(pat, A.PatTuple):
+            conds, binds = [], []
+            for i, sub in enumerate(pat.items):
+                c, b = self.gen_pattern(sub, f"{tmp}[{i}]")
+                conds.append(c)
+                binds.extend(b)
+            return (" and ".join(conds) if conds else "True"), binds
+        if isinstance(pat, A.PatOr):
+            conds, binds = [], None
+            for alt in pat.alts:
+                c, b = self.gen_pattern(alt, tmp)
+                conds.append(f"({c})")
+                if binds is None:
+                    binds = b
+            return " or ".join(conds), binds
         if isinstance(pat, A.PatLit):
-            return f"{tmp} == {self._lit(pat)}", []
+            return f"({tmp} == {self._lit(pat)})", []
         if isinstance(pat, A.PatPath):
             parts = pat.parts
             subs = pat.sub
             if parts == ["None"]:
-                return f"{tmp} is None", []
+                return f"({tmp} is None)", []
             if parts == ["Some"]:
                 cls, slots = "_RpSome", ["value"]
             elif parts == ["Ok"]:
@@ -453,12 +553,10 @@ class CodeGen:
             conds = [f"isinstance({tmp}, {cls})"]
             binds = []
             for sub, slot in zip(subs, slots):
-                if isinstance(sub, A.PatIdent):
-                    binds.append((sub.name, slot))
-                elif isinstance(sub, A.PatWild):
-                    pass
-                elif isinstance(sub, A.PatLit):
-                    conds.append(f"{tmp}.{slot} == {self._lit(sub)}")
+                c, b = self.gen_pattern(sub, f"{tmp}.{slot}")
+                if c != "True":
+                    conds.append(c)
+                binds.extend(b)
             return " and ".join(conds), binds
         raise CompileError(f"internal codegen error: unhandled pattern {type(pat).__name__}")
 
@@ -516,16 +614,51 @@ class CodeGen:
                 return f"{cls}()"
             parts = [f"{sanitize(f)}={self.gen_expr(v)}" for f, v in e.fields]
             return f"{cls}({', '.join(parts)})"
-        if isinstance(e, A.IfExpr):
-            return self.gen_if_value(e)
+        if isinstance(e, (A.IfExpr, A.IfLetExpr)):
+            tmp = self.fresh("v")
+            self.emit(f"{tmp} = None")
+            self.gen_if_into(e, tmp)
+            return tmp
         if isinstance(e, A.MatchExpr):
-            raise CompileError(
-                "`match` used as a value is only supported as the tail expression of a function "
-                "in this toy (or, if you like, as a statement)", span=e.span)
+            tmp = self.fresh("v")
+            self.emit(f"{tmp} = None")
+            self.gen_match(e, tmp)
+            return tmp
+        if isinstance(e, A.BlockExpr):
+            tmp = self.fresh("v")
+            self.emit(f"{tmp} = None")
+            self.gen_block_into(e.block, tmp)
+            return tmp
+        if isinstance(e, A.TryExpr):
+            return self.gen_try(e)
+        if isinstance(e, A.TupleLit):
+            if not e.items:
+                return "None"
+            parts = [self.gen_expr(x) for x in e.items]
+            if len(parts) == 1:
+                return f"({parts[0]},)"
+            return "(" + ", ".join(parts) + ")"
         if isinstance(e, A.Assign):
             raise CompileError("assignment is not an expression here (it's a statement, like Rust)", span=e.span)
         raise CompileError(f"internal codegen error: unhandled expression {type(e).__name__}",
                            span=getattr(e, "span", None))
+
+    def gen_try(self, e):
+        tmp = self.fresh("try")
+        val = self.gen_expr(e.expr)
+        self.emit(f"{tmp} = {val}")
+        kind = getattr(e, "try_kind", "option")
+        if kind == "option":
+            self.emit(f"if {tmp} is None:")
+            self.ind += 1
+            self.emit("return None")
+            self.ind -= 1
+        else:
+            self.emit(f"if isinstance({tmp}, _RpErr):")
+            self.ind += 1
+            self.emit(f"return {tmp}")
+            self.ind -= 1
+        return f"{tmp}.value"
 
     def gen_binary(self, e):
         op = e.op

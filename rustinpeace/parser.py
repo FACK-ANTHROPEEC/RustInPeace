@@ -84,6 +84,23 @@ class Parser:
         if self.at("SELFTYPE"):
             self.eat("SELFTYPE")
             return "Self"
+        if self.at("("):
+            self.eat("(")
+            if self.at(")"):
+                self.eat(")")
+                return "()"
+            items = [self.parse_type()]
+            trailing = False
+            while self.at(","):
+                self.eat(",")
+                if self.at(")"):
+                    trailing = True
+                    break
+                items.append(self.parse_type())
+            if len(items) == 1 and not trailing:
+                self.error("expected `,`, found `)` (a single-element tuple type is written `(T,)`)")
+            self.expect(")")
+            return "(" + ",".join(items) + ")"
         name = self.expect("IDENT").text
         if self.at("::"):
             self.error("paths in type positions are not supported (write `Vec<i64>`, not `std::vec::Vec<i64>`)")
@@ -257,7 +274,7 @@ class Parser:
             elif self.at("}"):
                 tail = e
                 break
-            elif isinstance(e, (A.IfExpr, A.MatchExpr)):
+            elif isinstance(e, (A.IfExpr, A.IfLetExpr, A.MatchExpr, A.BlockExpr)):
                 stmts.append(A.ExprStmt(e, span=_span(t)))
             else:
                 self.error("expected `;`", self.peek())
@@ -266,6 +283,18 @@ class Parser:
 
     def parse_let(self):
         start = self.expect("LET")
+        if self.at("("):
+            pat = self.parse_let_tuple(start)
+            ty = None
+            if self.at(":"):
+                self.eat(":")
+                ty = self.parse_type()
+            if not self.at("="):
+                self.error("`let` without an initializer is not supported")
+            self.eat("=")
+            value = self.parse_expr()
+            self.expect(";")
+            return A.Let(None, ty, value, False, span=_span(start), pat=pat)
         mutable = False
         if self.at("MUT"):
             self.eat("MUT")
@@ -282,6 +311,25 @@ class Parser:
         self.expect(";")
         return A.Let(name, ty, value, mutable, span=_span(start))
 
+    def parse_let_tuple(self, start):
+        self.expect("(")
+        items = []
+        while not self.at(")"):
+            m = False
+            if self.at("MUT"):
+                self.eat("MUT")
+                m = True
+            t = self.expect("IDENT")
+            if self.at("("):
+                self.error("nested tuple patterns in `let` are not supported in this toy", self.peek())
+            items.append(A.LetPat(name=t.text, mutable=m, span=_span(t)))
+            if self.at(","):
+                self.eat(",")
+                continue
+            break
+        self.expect(")")
+        return A.LetPat(items=items, span=_span(start))
+
     def parse_return(self):
         start = self.expect("RETURN")
         if self.at(";"):
@@ -293,6 +341,13 @@ class Parser:
 
     def parse_while(self):
         start = self.expect("WHILE")
+        if self.at("LET"):
+            self.eat("LET")
+            pat = self.parse_pattern()
+            self.expect("=")
+            val = self.parse_expr(allow_struct=False)
+            body = self.parse_block()
+            return A.WhileLet(pat, val, body, span=_span(start))
         cond = self.parse_expr(allow_struct=False)
         body = self.parse_block()
         return A.While(cond, body, span=_span(start))
@@ -416,6 +471,9 @@ class Parser:
                 idx = self.parse_expr()
                 self.expect("]")
                 e = A.Index(e, idx, span=e.span)
+            elif t.kind == "?":
+                self.eat("?")
+                e = A.TryExpr(e, span=e.span)
             else:
                 break
         return e
@@ -449,9 +507,25 @@ class Parser:
             return A.BoolLit(t.kind == "TRUE", span=_span(t))
         if t.kind == "(":
             self.eat("(")
-            e = self.parse_expr()
+            if self.at(")"):
+                close = self.eat(")")
+                return A.TupleLit([], span=_span(t, close))
+            first = self.parse_expr()
+            if self.at(","):
+                items = [first]
+                while self.at(","):
+                    self.eat(",")
+                    if self.at(")"):
+                        break
+                    items.append(self.parse_expr())
+                close = self.expect(")")
+                return A.TupleLit(items, span=_span(t, close))
             self.expect(")")
-            return e
+            return first
+        if t.kind == "{":
+            open_tok = t
+            b = self.parse_block()
+            return A.BlockExpr(b, span=_span(open_tok))
         if t.kind == "IF":
             return self.parse_if()
         if t.kind == "MATCH":
@@ -495,18 +569,28 @@ class Parser:
         self.expect("}")
         return A.StructLit(name, fields, span=_span(start))
 
+    def parse_else(self):
+        if not self.at("ELSE"):
+            return None
+        self.eat("ELSE")
+        if self.at("IF"):
+            inner = self.parse_if()
+            return A.Block([], inner, span=inner.span)
+        return self.parse_block()
+
     def parse_if(self):
         start = self.expect("IF")
+        if self.at("LET"):
+            self.eat("LET")
+            pat = self.parse_pattern()
+            self.expect("=")
+            val = self.parse_expr(allow_struct=False)
+            then = self.parse_block()
+            els = self.parse_else()
+            return A.IfLetExpr(pat, val, then, els, span=_span(start))
         cond = self.parse_expr(allow_struct=False)
         then = self.parse_block()
-        els = None
-        if self.at("ELSE"):
-            self.eat("ELSE")
-            if self.at("IF"):
-                inner = self.parse_if()
-                els = A.Block([], inner, span=inner.span)
-            else:
-                els = self.parse_block()
+        els = self.parse_else()
         return A.IfExpr(cond, then, els, span=_span(start))
 
     def parse_match(self):
@@ -516,24 +600,60 @@ class Parser:
         arms = []
         while not self.at("}"):
             pat = self.parse_pattern()
+            guard = None
+            if self.at("IF"):
+                self.eat("IF")
+                guard = self.parse_expr()
             self.expect("=>")
             if self.at("{"):
                 body = self.parse_block()
             else:
                 e = self.parse_expr()
                 body = A.Block([], e, span=e.span)
-            arms.append(A.Arm(pat, body, span=pat.span))
+            arms.append(A.Arm(pat, body, span=pat.span, guard=guard))
             if self.at(","):
                 self.eat(",")
         self.expect("}")
         return A.MatchExpr(scrut, arms, span=_span(start))
 
     def parse_pattern(self):
+        start = self.peek()
+        alts = [self.parse_pat_single()]
+        while self.at("|"):
+            self.eat("|")
+            alts.append(self.parse_pat_single())
+        if len(alts) == 1:
+            return alts[0]
+        return A.PatOr(alts, span=_span(start))
+
+    def parse_pat_single(self):
         t = self.peek()
+        if t.kind == "(":
+            self.eat("(")
+            if self.at(")"):
+                close = self.eat(")")
+                return A.PatTuple([], span=_span(t, close))
+            first = self.parse_pattern()
+            if self.at(","):
+                items = [first]
+                while self.at(","):
+                    self.eat(",")
+                    if self.at(")"):
+                        break
+                    items.append(self.parse_pattern())
+                close = self.expect(")")
+                return A.PatTuple(items, span=_span(t, close))
+            close = self.expect(")")
+            return first       # `(pat)`: grouping only; a 1-tuple needs `(pat,)`
         if t.kind == "IDENT":
             if t.text == "_":
                 self.eat()
                 return A.PatWild(span=_span(t))
+            if self.peek(1).kind == "@":
+                self.eat()
+                self.eat("@")
+                sub = self.parse_pat_single()
+                return A.PatAt(t.text, sub, span=_span(t))
             if t.text == "None":
                 self.eat()
                 return A.PatPath(["None"], [], span=_span(t))

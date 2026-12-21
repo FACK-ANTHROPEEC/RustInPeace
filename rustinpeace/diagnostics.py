@@ -153,6 +153,27 @@ Result, `Ok` and `Err`; anything else needs a `_` arm.
 Exhaustiveness in this toy is checked syntactically (variants by name), not by
 rustc's full pattern-matching usefulness machinery.
 """,
+    "E0277": """\
+error[E0277]: the trait bound / `?` usage is not satisfied
+
+Two common ways to hit this here:
+
+1. `expr?` needs the enclosing function to return `Option<T>` or `Result<T, E>`
+   (and for `Result`, the error types must be compatible, because this toy has
+   no `From` conversions). In a function returning `i64`, `?` is a hard error.
+   It also only works on `Option`/`Result` values, not plain ones.
+2. A `for` loop needs an iterable: a range, `Vec<T>`, `&v`, `v.iter()`, a
+   string or `s.chars()`.
+
+rustc checks real trait impls here; we check a hard-coded list and call it a day.
+""",
+    "E0408": """\
+error[E0408]: variable bindings differ between alternatives of an or-pattern
+
+In `A(x) | B(x)`, every alternative must bind the same set of names with
+compatible types, because the arm body only sees one set of bindings.
+`A(x) | B(y)` is therefore rejected: rename `y` to `x`.
+""",
 }
 
 
@@ -162,6 +183,7 @@ def explain(code: str) -> str:
         return EXPLAIN[code]
     return (
         f"error: no explanation for `{code}`\n"
-        "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596 and E0004.\n"
-        "      rustc knows all of them, and also every other one. Try `rustc --explain`."
+        "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596, E0004,\n"
+        "      E0277 and E0408. rustc knows all of them, and also every other one.\n"
+        "      Try `rustc --explain`."
     )

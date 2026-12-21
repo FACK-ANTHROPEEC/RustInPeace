@@ -5,7 +5,8 @@ language feature to it, what it deliberately does *not* do yet, and the ordered
 plan for making it less of a toy.
 
 Status line: `rustinpeace 0.1.0` — Rust subset → Python source → CPython.
-Everything here is stdlib-only Python.
+Everything here is stdlib-only Python. The v0.2.0 (P0) roadmap items are implemented;
+the version number is bumped when the release checklist in §8 runs.
 
 ---
 
@@ -18,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 26 tests, ~15 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 45 tests, ~20 s (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32): rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -37,7 +38,8 @@ rustinpeace/
   codegen.py         AST → self-contained Python source (target/debug/<name>.py)
   runtime_source.py  the runtime shim embedded at the top of every generated .py
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
-examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result, bench_fib)
+examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
+                     if_let, question_mark, match_enhance, tuples, value_positions, bench_fib)
                      plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
@@ -68,19 +70,33 @@ Rules that keep it simple:
 ### Data model quick reference (`checker.py`)
 
 - Types are plain strings: `i64`, `f64`, `bool`, `str`, `String`, `()`,
-  `Vec<T>`, `Option<T>`, `Result<T,E>`, `&T`, `&mut T`, `Iter<T>`, `Chars`,
-  struct/enum names, and `?` for "unknown, needs a hint".
-- `is_copy(t)` decides move semantics (refs and primitives are Copy; structs,
-  enums, `Vec`, `String`, non-Copy `Option`/`Result` are not).
+  `(T,U)` tuples (normalised, no spaces), `Vec<T>`, `Option<T>`, `Result<T,E>`,
+  `&T`, `&mut T`, `Iter<T>`, `Chars`, struct/enum names, `?` for "unknown,
+  needs a hint", and `!` for "never / diverges" (coerces to anything).
+- `is_copy(t)` decides move semantics (refs, primitives, all-Copy tuples are
+  Copy; structs, enums, `Vec`, `String`, non-Copy `Option`/`Result` are not).
 - `compat(expected, actual)` is deliberately loose: auto-deref refs, `str` ↔
   `String` interchangeable.
 - Per-variable state: `Var(type, mutable, moved, moved_at)`; active borrows:
   `Borrow(name, kind, depth, span)`. Borrows are dropped when their block exits;
   call/println argument borrows are truncated after the call
   (`_check_call`, `_check_method`, `_check_macro` wrappers).
-- `if`/`else` merge moved-state with `snapshot_moved` / `restore_moved` /
-  `merge_moved`; loop bodies are snapshot-checked and restored (moves do not
-  flow back into the next iteration — known limitation, see §5).
+- `if`/`else` and `if let` merge moved-state with `snapshot_moved` /
+  `restore_moved` / `merge_moved`. Loops go through `_loop_two_passes`: pass 1
+  runs normally, pass 2 runs with the moved-state pass 1 left behind (so
+  "moved in a previous iteration" is caught) while resetting bindings that are
+  fresh per iteration; after the loop the entry/body states are merged.
+- Divergence (`!`): `check_block` returns `!` when the block ends in `return`,
+  `break`, `panic!`/`unreachable!`, a diverging `if`/`match`/block, or a `loop`
+  without `break`; `check_fn` requires a non-`()` return type to be covered by a
+  tail expression or by divergence (`block_diverges` / `expr_diverges` /
+  `stmt_diverges` / `has_break`).
+- Patterns: `_check_pattern` returns `(refutable, coverage_keys)` and binds into
+  the current scope; `_pat_moves` says whether a pattern binds by value (used to
+  move the scrutinee of `match` / `if let`). Guards are checked after the
+  pattern bindings and do not count towards exhaustiveness.
+- Checker annotations consumed by codegen: `expr.ty`, `call.call_kind`,
+  `try_expr.try_kind` (`option` / `result`), `expr.call_kind` for builtins.
 
 ## 4. How to add a language feature
 
@@ -98,7 +114,14 @@ Worked recipe — the same order every time:
 5. **Codegen**: handle the node in `gen_expr` / `gen_stmt` / `gen_pattern`.
    Anything runtime-ish goes into `runtime_source.RUNTIME` as `_rp_*` helpers.
    Keep generated Python readable; use `self.declare(...)` for new bindings and
-   `self.fresh(...)` for temporaries.
+   `self.fresh(...)` for temporaries. To produce a *value* from control flow,
+   allocate a temp, emit `temp = None`, lower the control flow into it
+   (`gen_if_into`, `gen_match(..., target)`, `gen_block_into`), then return the
+   temp from `gen_expr`; the prelude lines are emitted before the enclosing
+   statement line, which is what makes nested value positions work (and keeps
+   `return` inside arms returning from the real function). `gen_pattern` returns
+   `(condition, [(name, accessor_expr)])`, which `gen_match` also uses to inline
+   pattern bindings into guard expressions.
 6. **Runtime**: add `_rp_*` helper to `RUNTIME` if needed (remember: it is a raw
    string; write real backslashes, the generated file needs them).
 7. **Example + test**: add `examples/<feature>.rs`, a test in
@@ -107,26 +130,39 @@ Worked recipe — the same order every time:
 8. **Docs**: update the Supported subset / Not supported lists in `README.md`
    and tick the item in §6 below.
 
-## 5. Known limitations (honest list, 0.1.0)
+## 5. Known limitations (honest list, 0.2.0-P0)
 
 Language / checker:
 
 - Lexical borrow checking (no NLL): `let r = &v; println!("{}", r); v.push(1);`
   is rejected (the borrow lives to the end of the block).
-- Loop bodies are checked once; a move inside `while`/`loop`/`for` is not fed
-  back into the next iteration.
-- No flow analysis for missing returns: `fn f() -> i64 { }` slips through the
-  checker and returns `None` at runtime.
-- `match x` does not move `x`; `String + &str` does not move the `String`.
-  (Rust would move in both cases.)
+- Loop move analysis is a two-pass approximation, not rustc's dataflow: moves
+  are treated conservatively (after a `while`/`for` a variable moved in the body
+  counts as moved even if the body may not have run), and borrows created in a
+  loop body are dropped at the end of each pass.
+- `?` only works when the error type of the operand is compatible with the
+  function's error type (no `From` conversions). `?` on `Option` inside a
+  `Result` function (and vice versa) is rejected.
 - No field-level move tracking; field reads are treated as Copy.
-- Structs/enums are never `Copy`; no `#[derive]`.
-- `if` used as a value requires single-expression branches; `match` as a value
-  only works as a function's tail expression; `match` arms must be exhaustive
-  syntactically (variants by name), no guards, no `|`, no nested patterns.
+- Structs/enums are never `Copy`; no `#[derive]`; no `Drop`/destructors.
+- Exhaustiveness is syntactic and coarse: variants/bool literals/Option/Result
+  by name; or-patterns contribute each alternative's key; guards do not count;
+  tuples and integer/string literals always need a `_` arm.
+- Value-position lowering emits a temp + prelude before the enclosing statement:
+  a control-flow value inside a short-circuited `&&`/`||` operand (or a
+  later `elif` guard) is evaluated eagerly. Don't put `match` inside `&&` and
+  expect laziness.
+- `let` only destructures tuples (flat, no nesting) and `_`; refutable `let`
+  patterns and `let-else` are not supported.
+- `if let` with an irrefutable pattern is accepted silently (rustc warns).
+- A value-producing `if`/`match`/block is lowered inline into a temporary, so
+  `return`/`break`/`continue` inside its branches still target the enclosing
+  function/loop (matching Rust), not a helper.
+- Or-pattern codegen binds from the first alternative; alternatives that bind
+  the same name at different payload positions are not supported.
 - No generics (beyond built-in `Vec`/`Option`/`Result`), no traits, no lifetimes,
-  no `use`/`mod`, no closures, no `char` literals, no tuples/arrays/slices, no
-  `?`, no `if let` / `while let`, no `as`, no `assert!`.
+  no `use`/`mod`, no closures, no `char` literals, no arrays/slices, no `as`,
+  no `assert!`.
 - Format strings: positional `{}`, `{:?}`, `{:.N}` only; no inline captures
   (`println!("{x}")` must be `println!("{}", x)`).
 - A single compile error aborts the build (first error wins, unlike rustc).
@@ -136,16 +172,20 @@ Language / checker:
 Order is priority order. Every item ships with: code + example + test + README
 list update. Milestones are suggestions, not promises (this is a toy).
 
-### v0.2.0 — Language foundations (P0)
+### v0.2.0 — Language foundations (P0) — implemented
+
+All six items are done: examples `if_let.rs`, `question_mark.rs`, `match_enhance.rs`,
+`tuples.rs`, `value_positions.rs`; tests in `tests/test_rustinpeace.py`; README lists updated.
+
 
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
-| 1 | `if let` / `while let` | `if let Some(x) = opt { … } else { … }`, `while let Some(x) = v.pop()`; pattern bindings participate in checking | example runs; non-match takes `else`; exhaustiveness/type errors still caught |
-| 2 | `?` operator | in functions returning `Result`/`Option`, `expr?` early-returns `Err`/`None` | `examples/question_mark.rs` runs; using `?` in a non-Result/Option fn is a compile error |
-| 3 | Block / if / match in any value position | drop the "if-as-value needs single-expression branches" and "match-as-value only at fn tail" restrictions; lower through helpers/temporaries | the three old restriction errors disappear from the suite; no regressions |
-| 4 | `match` enhancements | guards (`pat if cond =>`), `|` or-patterns, `@` bindings, nested patterns (`Some(Some(x))`) | new example passes; exhaustiveness still accurate |
-| 5 | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
-| 6 | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
+| 1 ✅ | `if let` / `while let` | `if let Some(x) = opt { … } else { … }`, `while let Some(x) = v.pop()`; pattern bindings participate in checking | example runs; non-match takes `else`; exhaustiveness/type errors still caught |
+| 2 ✅ | `?` operator | in functions returning `Result`/`Option`, `expr?` early-returns `Err`/`None` | `examples/question_mark.rs` runs; using `?` in a non-Result/Option fn is a compile error |
+| 3 ✅ | Block / if / match in any value position | drop the "if-as-value needs single-expression branches" and "match-as-value only at fn tail" restrictions; lower through helpers/temporaries | the three old restriction errors disappear from the suite; no regressions |
+| 4 ✅ | `match` enhancements | guards (`pat if cond =>`), `|` or-patterns, `@` bindings, nested patterns (`Some(Some(x))`) | new example passes; exhaustiveness still accurate |
+| 5 ✅ | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
+| 6 ✅ | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
 
 ### v0.3.0 — Rust-y features (P1)
 

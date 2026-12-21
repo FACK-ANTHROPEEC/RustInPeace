@@ -33,9 +33,9 @@ def base(t):
 def split_args(s):
     out, depth, cur = [], 0, []
     for ch in s:
-        if ch == "<":
+        if ch in "<(":
             depth += 1
-        elif ch == ">":
+        elif ch in ">)":
             depth -= 1
         if ch == "," and depth == 0:
             out.append("".join(cur))
@@ -47,11 +47,21 @@ def split_args(s):
     return out
 
 
+def is_tuple(t):
+    return t.startswith("(") and t.endswith(")") and t != "()"
+
+
+def tuple_elems(t):
+    return split_args(t[1:-1]) if is_tuple(t) else []
+
+
 def is_copy(t):
     if t.startswith("&"):
         return True
     if t in COPY_PRIMS:
         return True
+    if is_tuple(t):
+        return all(is_copy(x) for x in tuple_elems(t))
     if t.startswith("Option<") and t.endswith(">"):
         return is_copy(t[7:-1])
     if t.startswith("Result<") and t.endswith(">"):
@@ -62,12 +72,15 @@ def is_copy(t):
 def compat(expected, actual):
     """Loose compatibility: references are auto-dereffed, str/String mix."""
     e, a = base(expected), base(actual)
-    if e == "?" or a == "?":
+    if e == "?" or a == "?" or a == "!":
         return True
     if e == a:
         return True
     if e in ("str", "String") and a in ("str", "String"):
         return True
+    if is_tuple(e) and is_tuple(a):
+        ee, aa = tuple_elems(e), tuple_elems(a)
+        return len(ee) == len(aa) and all(compat(x, y) for x, y in zip(ee, aa))
     for ctor in ("Vec", "Option"):
         p = ctor + "<"
         if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
@@ -153,6 +166,7 @@ class Checker:
         self.scopes = []
         self.borrows = []
         self.unsafe_depth = 0
+        self.loop_second_pass = False
 
     # ---------------------------------------------------------- entrypoint
     def check(self):
@@ -211,6 +225,7 @@ class Checker:
         self.scopes = [{}]
         self.borrows = []
         self.unsafe_depth = 0
+        self.loop_second_pass = False
         if fn.self_kind is not None:
             self.scopes[0]["self"] = Var(
                 fn.target, mutable=fn.self_kind in ("mut", "value"))
@@ -222,10 +237,63 @@ class Checker:
                 self.type_mismatch(fn.ret, base(tail_t), fn.body.tail.span)
         elif fn.ret == "()":
             pass
-        else:
-            # no tail expression; we do not flow-analyse whether every path
-            # returns. codegen appends `return None` if it gets here.
+        elif tail_t == "!" or self.block_diverges(fn.body):
             pass
+        else:
+            raise CompileError(
+                "mismatched types", code="E0308", span=fn.body.span,
+                labels=[Label(fn.body.span, f"expected `{fn.ret}`, found `()`", True)],
+                note="function has no tail expression and not all control paths return a value")
+
+    # -------------------------------------------------------- flow analysis
+    def block_diverges(self, block):
+        if block.tail is not None:
+            return self.expr_diverges(block.tail)
+        if not block.stmts:
+            return False
+        return self.stmt_diverges(block.stmts[-1])
+
+    def expr_diverges(self, e):
+        if isinstance(e, (A.IfExpr, A.IfLetExpr)):
+            return (e.els is not None and self.block_diverges(e.then)
+                    and self.block_diverges(e.els))
+        if isinstance(e, A.MatchExpr):
+            return bool(e.arms) and all(self.block_diverges(a.body) for a in e.arms)
+        if isinstance(e, A.BlockExpr):
+            return self.block_diverges(e.block)
+        if isinstance(e, A.Macro) and e.name in ("panic", "unreachable"):
+            return True
+        return False
+
+    def stmt_diverges(self, s):
+        if isinstance(s, A.Return):
+            return True
+        if isinstance(s, A.Break):
+            return True
+        if isinstance(s, A.ExprStmt):
+            return self.expr_diverges(s.expr)
+        if isinstance(s, A.Loop):
+            return not self.has_break(s.body)
+        if isinstance(s, A.UnsafeStmt):
+            return self.block_diverges(s.body)
+        return False
+
+    def has_break(self, block):
+        for s in block.stmts:
+            if isinstance(s, A.Break):
+                return True
+            if isinstance(s, (A.While, A.Loop, A.For)):
+                continue        # breaks inside an inner loop belong to that loop
+            if isinstance(s, A.UnsafeStmt) and self.has_break(s.body):
+                return True
+            if isinstance(s, A.ExprStmt):
+                e = s.expr
+                if isinstance(e, (A.IfExpr, A.IfLetExpr)):
+                    if self.has_break(e.then) or (e.els is not None and self.has_break(e.els)):
+                        return True
+                if isinstance(e, A.MatchExpr) and any(self.has_break(a.body) for a in e.arms):
+                    return True
+        return False
 
     def lookup(self, name):
         for scope in reversed(self.scopes):
@@ -248,7 +316,8 @@ class Checker:
             used_msg = "value borrowed here after move"
         labels = []
         if var.moved_at is not None:
-            labels.append(Label(var.moved_at, "value moved here", False))
+            m = "value moved here, in previous iteration of loop" if self.loop_second_pass else "value moved here"
+            labels.append(Label(var.moved_at, m, False))
         labels.append(Label(span, used_msg, True))
         raise CompileError(
             title, code="E0382", labels=labels,
@@ -394,15 +463,60 @@ class Checker:
                 self.check_stmt(s)
             if block.tail is not None:
                 return self.check_expr(block.tail)
+            if block.stmts and self.stmt_diverges(block.stmts[-1]):
+                return "!"
             return "()"
         finally:
             self.borrows = [b for b in self.borrows if b.depth < depth]
             self.scopes.pop()
 
-    def check_loop_body(self, body):
-        snap = self.snapshot_moved()
-        self.check_block(body)
-        self.restore_moved(snap)
+    def _merge_snap(self, a, b):
+        """Pure merge of two moved-state snapshots: moved if moved in either."""
+        ma = {(id(s), n): (m, at) for s, n, m, at in a}
+        out = []
+        for s, n, m, at in b:
+            m2, at2 = ma.get((id(s), n), (False, None))
+            if m:
+                out.append((s, n, m, at))
+            elif m2:
+                out.append((s, n, m2, at2))
+            else:
+                out.append((s, n, False, None))
+        return out
+
+    def _loop_two_passes(self, pass_fn, entry=None):
+        """Check a loop body twice.
+
+        The second pass runs with the moved-state left behind by the first one,
+        so a value moved in one iteration and used again is reported as
+        `use of moved value ... in a previous iteration of the loop`. Variables
+        declared inside the loop (loop var, pattern bindings, body locals) are
+        fresh on every iteration, so their moved flag is reset between passes.
+        Returns the entry snapshot and the snapshot after the second pass.
+        """
+        if entry is None:
+            entry = self.snapshot_moved()
+        entry_keys = {(id(s), n) for s, n, _, _ in entry}
+
+        def iter_snap():
+            out = []
+            for s, n, m, at in self.snapshot_moved():
+                if (id(s), n) in entry_keys:
+                    out.append((s, n, m, at))
+                else:
+                    out.append((s, n, False, None))
+            return out
+
+        pass_fn()
+        after1 = iter_snap()
+        self.restore_moved(after1)
+        self.loop_second_pass = True
+        try:
+            pass_fn()
+        finally:
+            self.loop_second_pass = False
+        after2 = iter_snap()
+        return entry, after2
 
     # ----------------------------------------------------------- statements
     def check_stmt(self, s):
@@ -414,8 +528,10 @@ class Checker:
             self.check_return(s)
         elif isinstance(s, A.While):
             self.check_while(s)
+        elif isinstance(s, A.WhileLet):
+            self.check_while_let(s)
         elif isinstance(s, A.Loop):
-            self.check_loop_body(s.body)
+            self.check_loop(s)
         elif isinstance(s, A.For):
             self.check_for(s)
         elif isinstance(s, (A.Break, A.Continue)):
@@ -439,12 +555,43 @@ class Checker:
         else:
             t = norm_unknown(t, hint)
             if unknown(t):
+                shown = s.name if s.pat is None else "(..)"
                 raise CompileError(
                     "type annotations needed", code="E0282", span=s.span,
                     labels=[Label(s.span, "cannot infer type", True)],
-                    help=f"add a type annotation: `let {s.name}: i64 = ...`")
+                    help=f"add a type annotation: `let {shown}: i64 = ...`")
+        if s.pat is not None:
+            self.move_if_needed(s.value)
+            self._bind_let_pat(s.pat, base(t))
+            return
+        if s.name == "_":
+            self.move_if_needed(s.value)
+            return
         self.move_if_needed(s.value)
         self.scopes[-1][s.name] = Var(t, s.mutable)
+
+    def _bind_let_pat(self, pat, t):
+        if pat.items is None:
+            if pat.name == "_":
+                return
+            self.scopes[-1][pat.name] = Var(t, pat.mutable)
+            return
+        elems = tuple_elems(t)
+        if not is_tuple(t) and t != "()":
+            self.type_mismatch("(..)", t, pat.span)
+        if len(elems) != len(pat.items):
+            raise CompileError(
+                f"this pattern has {len(pat.items)} field{'s' if len(pat.items) != 1 else ''}, "
+                f"but the value has {len(elems)}",
+                code="E0023", span=pat.span)
+        for item, et in zip(pat.items, elems):
+            if item.items is not None:
+                raise CompileError(
+                    "nested tuple patterns in `let` are not supported in this toy",
+                    span=item.span)
+            if item.name == "_":
+                continue
+            self.scopes[-1][item.name] = Var(et, item.mutable)
 
     def check_return(self, s):
         ret = self.fn_info.ret
@@ -458,10 +605,45 @@ class Checker:
         self.move_if_needed(s.expr)
 
     def check_while(self, s):
-        t = self.check_expr(s.cond)
-        if base(t) != "bool":
-            self.type_mismatch("bool", base(t), s.cond.span)
-        self.check_loop_body(s.body)
+        def one_pass():
+            marker = len(self.borrows)
+            try:
+                t = self.check_expr(s.cond)
+                if base(t) != "bool":
+                    self.type_mismatch("bool", base(t), s.cond.span)
+                self.check_block(s.body)
+            finally:
+                del self.borrows[marker:]
+        entry, after = self._loop_two_passes(one_pass)
+        self.restore_moved(self._merge_snap(entry, after))
+
+    def check_loop(self, s):
+        def one_pass():
+            marker = len(self.borrows)
+            try:
+                self.check_block(s.body)
+            finally:
+                del self.borrows[marker:]
+        entry, after = self._loop_two_passes(one_pass)
+        self.restore_moved(self._merge_snap(entry, after))
+
+    def check_while_let(self, s):
+        self.scopes.append({})
+        try:
+            def one_pass():
+                marker = len(self.borrows)
+                try:
+                    t = base(self.check_expr(s.value))
+                    self._check_pattern(s.pattern, t)
+                    if self._pat_moves(s.pattern):
+                        self.move_if_needed(s.value)
+                    self.check_block(s.body)
+                finally:
+                    del self.borrows[marker:]
+            entry, after = self._loop_two_passes(one_pass)
+        finally:
+            self.scopes.pop()
+        self.restore_moved(self._merge_snap(entry, after))
 
     def check_for(self, s):
         it = s.iter
@@ -490,14 +672,15 @@ class Checker:
             elem = self._iter_elem(bt, it.span)
             if bt.startswith("Vec<") or bt == "String":
                 self.move_if_needed(it)
+        entry = self.snapshot_moved()
         self.scopes.append({s.var: Var(elem, False)})
         try:
-            snap = self.snapshot_moved()
-            self.check_block(s.body)
-            self.restore_moved(snap)
+            entry, after = self._loop_two_passes(
+                lambda: self.check_block(s.body), entry=entry)
         finally:
             self.scopes.pop()
             del self.borrows[marker:]
+        self.restore_moved(self._merge_snap(entry, after))
 
     def _iter_elem(self, bt, span):
         if bt.startswith("Vec<") and bt.endswith(">"):
@@ -549,6 +732,14 @@ class Checker:
             return self._check_struct_lit(e)
         if isinstance(e, A.IfExpr):
             return self._check_if(e)
+        if isinstance(e, A.IfLetExpr):
+            return self._check_if_let(e)
+        if isinstance(e, A.BlockExpr):
+            return self.check_block(e.block)
+        if isinstance(e, A.TryExpr):
+            return self._check_try(e)
+        if isinstance(e, A.TupleLit):
+            return self._check_tuple(e)
         if isinstance(e, A.MatchExpr):
             return self._check_match(e)
         if isinstance(e, A.Assign):
@@ -638,6 +829,11 @@ class Checker:
         rt = base(self.check_expr(e.right))
         if op in ("+", "-", "*", "/", "%"):
             if op == "+" and lt in ("String", "str") and rt in ("String", "str"):
+                # `String + &str` consumes the left-hand String (and a String rhs)
+                if lt == "String":
+                    self.move_if_needed(e.left)
+                if rt == "String":
+                    self.move_if_needed(e.right)
                 return "String"
             if lt == rt and lt in ("i64", "f64"):
                 return lt
@@ -956,6 +1152,8 @@ class Checker:
                     span=e.span)
             if name == "format":
                 return "String"
+            if name in ("panic", "unreachable"):
+                return "!"
             return "()"
         if name == "vec":
             if e.repeat:
@@ -1009,6 +1207,31 @@ class Checker:
                 labels=[Label(e.span, f"missing field{'s' if len(missing) != 1 else ''} {names}", True)])
         return e.name
 
+    def _join_branches(self, kind, then_t, then_span, els_t, els_span, e):
+        """Join the types of the two branches of an if / if let / match."""
+        if then_t == "!" and els_t == "!":
+            return "!"
+        if then_t == "!":
+            return els_t
+        if els_t == "!":
+            return then_t
+        if then_t == "()" and els_t == "()":
+            return "()"
+        if then_t == "()" or els_t == "()":
+            exp, found = (then_t, els_t) if then_t != "()" else (els_t, then_t)
+            raise CompileError(
+                f"`{kind}` and `else` have incompatible types", code="E0308",
+                labels=[Label(then_span, f"expected `{base(exp)}`, found `{base(then_t)}`", False),
+                        Label(els_span, f"expected `{base(exp)}`, found `{base(els_t)}`", False)],
+                span=e.span)
+        if compat(then_t, els_t):
+            return then_t
+        if compat(els_t, then_t):
+            return els_t
+        raise CompileError(
+            f"`{kind}` and `else` have incompatible types", code="E0308", span=e.span,
+            labels=[Label(then_span, f"expected `{base(then_t)}`, found `{base(els_t)}`", False)])
+
     def _check_if(self, e):
         ct = base(self.check_expr(e.cond))
         if ct != "bool":
@@ -1017,38 +1240,97 @@ class Checker:
         then_t = self.check_block(e.then)
         then_snap = self.snapshot_moved()
         self.restore_moved(snap)
-        if e.els is not None:
-            els_t = self.check_block(e.els)
-            els_snap = self.snapshot_moved()
-            self.merge_moved(snap, then_snap, els_snap)
-        else:
-            els_t = "()"
-            self.merge_moved(snap, then_snap, snap)
         if e.els is None:
-            if then_t != "()":
+            self.merge_moved(snap, then_snap, snap)
+            if then_t not in ("()", "!"):
                 raise CompileError(
                     "`if` may be missing an `else` clause", code="E0317", span=e.span,
                     labels=[Label(e.span, f"expected `()`, found `{base(then_t)}`", True),
                             Label(e.span, "`if` expressions without `else` evaluate to `()`", False)],
                     help="add an `else` clause, or turn the tail expression into a statement with `;`")
             return "()"
-        if then_t == "()" and els_t == "()":
+        els_t = self.check_block(e.els)
+        els_snap = self.snapshot_moved()
+        self.merge_moved(snap, then_snap, els_snap)
+        return self._join_branches("if", then_t, e.then.span, els_t, e.els.span, e)
+
+    def _check_if_let(self, e):
+        vt = base(self.check_expr(e.value))
+        if self._pat_moves(e.pattern):
+            self.move_if_needed(e.value)
+        snap = self.snapshot_moved()
+        self.scopes.append({})
+        try:
+            self._check_pattern(e.pattern, vt)
+            then_t = self.check_block(e.then)
+        finally:
+            self.scopes.pop()
+        then_snap = self.snapshot_moved()
+        self.restore_moved(snap)
+        if e.els is None:
+            self.merge_moved(snap, then_snap, snap)
+            if then_t not in ("()", "!"):
+                raise CompileError(
+                    "`if let` may be missing an `else` clause", code="E0317", span=e.span,
+                    labels=[Label(e.span, f"expected `()`, found `{base(then_t)}`", True),
+                            Label(e.span, "`if let` expressions without `else` evaluate to `()`", False)],
+                    help="add an `else` clause, or turn the tail expression into a statement with `;`")
             return "()"
-        if then_t == "()" or els_t == "()":
-            bad_span = e.els.span if then_t != "()" else e.then.span
-            exp, found = (then_t, els_t) if then_t != "()" else (els_t, then_t)
-            raise CompileError(
-                "`if` and `else` have incompatible types", code="E0308",
-                labels=[Label(e.then.span, f"expected `{base(exp)}`, found `{base(then_t)}`", False),
-                        Label(e.els.span, f"expected `{base(exp)}`, found `{base(els_t)}`", False)],
-                span=bad_span)
-        if compat(then_t, els_t):
-            return then_t
-        if compat(els_t, then_t):
-            return els_t
+        els_t = self.check_block(e.els)
+        els_snap = self.snapshot_moved()
+        self.merge_moved(snap, then_snap, els_snap)
+        return self._join_branches("if let", then_t, e.then.span, els_t, e.els.span, e)
+
+    def _check_try(self, e):
+        t = base(self.check_expr(e.expr))
+        ret = base(self.fn_info.ret) if self.fn_info is not None else "()"
+        base_msg = ("the `?` operator can only be used in a function that returns "
+                    "`Result` or `Option` (or another type that implements `FromResidual`)")
+        if t.startswith("Option<") and t.endswith(">"):
+            inner = t[7:-1]
+            if not (ret.startswith("Option<") and ret.endswith(">")):
+                raise CompileError(
+                    base_msg, code="E0277", span=e.span,
+                    labels=[Label(e.span,
+                                  f"this function should return `Option` to accept `?`", True)],
+                    note=f"the function returns `{ret}`")
+            self.move_if_needed(e.expr)
+            e.try_kind = "option"
+            return inner
+        if t.startswith("Result<") and t.endswith(">"):
+            parts = split_args(t[7:-1])
+            ok_t, err_t = (parts + ["?", "?"])[:2]
+            if not (ret.startswith("Result<") and ret.endswith(">")):
+                raise CompileError(
+                    base_msg, code="E0277", span=e.span,
+                    labels=[Label(e.span,
+                                  f"this function should return `Result` to accept `?`", True)],
+                    note=f"the function returns `{ret}`")
+            rparts = split_args(ret[7:-1])
+            ret_err = rparts[1] if len(rparts) > 1 else "?"
+            if not (compat(ret_err, err_t) or compat(err_t, ret_err)):
+                raise CompileError(
+                    f"`?` couldn't convert the error to `{ret_err}`", code="E0277", span=e.span,
+                    labels=[Label(e.span, f"the question mark operation (`?`) implicitly performs a conversion on the error value using the `From` trait", True)],
+                    note=f"required because of the requirements on the impl of `From<{err_t}>` for `{ret_err}`",
+                    help="this toy only allows `?` when the error types are compatible")
+            self.move_if_needed(e.expr)
+            e.try_kind = "result"
+            return ok_t
         raise CompileError(
-            "`if` and `else` have incompatible types", code="E0308", span=e.span,
-            labels=[Label(e.then.span, f"expected `{base(then_t)}`, found `{base(els_t)}`", False)])
+            "the `?` operator can only be applied to values that implement `Try`",
+            code="E0277", span=e.span,
+            labels=[Label(e.span, f"the `?` operator cannot be applied to type `{t}`", True)],
+            note="this toy only supports `?` on `Option<T>` and `Result<T, E>`")
+
+    def _check_tuple(self, e):
+        if not e.items:
+            return "()"
+        ts = []
+        for it in e.items:
+            ts.append(self.check_expr(it))
+            self.move_if_needed(it)
+        return "(" + ",".join(ts) + ")"
 
     def _check_match(self, e):
         st = base(self.check_expr(e.scrut))
@@ -1062,17 +1344,24 @@ class Checker:
             expected = {"Ok", "Err"}
         else:
             expected = None
+        if isinstance(e.scrut, A.Ident) and any(self._pat_moves(a.pattern) for a in e.arms):
+            self.move_if_needed(e.scrut)
         covered = set()
         has_wild = False
         arm_types = []
         for arm in e.arms:
             self.scopes.append({})
             try:
-                refutable, key = self._check_pattern(arm.pattern, st)
-                if not refutable:
+                refutable, keys = self._check_pattern(arm.pattern, st)
+                if arm.guard is not None:
+                    gt = base(self.check_expr(arm.guard))
+                    if not compat("bool", gt):
+                        self.type_mismatch("bool", gt, arm.guard.span)
+                    # a guarded arm never counts towards exhaustiveness
+                elif not refutable:
                     has_wild = True
-                elif key is not None:
-                    covered.add(key)
+                else:
+                    covered.update(keys)
                 t = self.check_block(arm.body)
                 arm_types.append((t, arm.body.span))
             finally:
@@ -1090,30 +1379,94 @@ class Checker:
                     f"non-exhaustive patterns: {names} not covered", code="E0004",
                     span=e.span,
                     labels=[Label(e.span, f"`{missing[0]}` not covered", True)])
-        if not arm_types or all(t == "()" for t, _ in arm_types):
-            return "()"
-        first = next(t for t, _ in arm_types if t != "()")
-        for t, sp in arm_types:
-            if t == "()" or not (compat(first, t) or compat(t, first)):
+        live = [(t, sp) for t, sp in arm_types if t != "!"]
+        if not live:
+            return "!" if arm_types else "()"
+        first = live[0][0]
+        for t, sp in live[1:]:
+            if not (compat(first, t) or compat(t, first)):
                 raise CompileError(
                     "`match` arms have incompatible types", code="E0308", span=sp,
                     labels=[Label(sp, f"expected `{base(first)}`, found `{base(t)}`", True)])
         return first
 
+    def _pat_moves(self, pat):
+        """Does this pattern bind a value by move (so matching moves the scrutinee)?"""
+        if isinstance(pat, A.PatIdent):
+            return True
+        if isinstance(pat, A.PatAt):
+            return True
+        if isinstance(pat, A.PatOr):
+            return any(self._pat_moves(p) for p in pat.alts)
+        if isinstance(pat, A.PatPath):
+            return any(self._pat_moves(p) for p in pat.sub)
+        if isinstance(pat, A.PatTuple):
+            return any(self._pat_moves(p) for p in pat.items)
+        return False
+
     def _check_pattern(self, pat, st):
-        """Returns (refutable, coverage_key). Binds variables to current scope."""
+        """Returns (refutable, coverage_keys). Binds variables into self.scopes[-1]."""
         if isinstance(pat, A.PatWild):
-            return False, None
+            return False, []
         if isinstance(pat, A.PatIdent):
             self.scopes[-1][pat.name] = Var(st, False)
-            return False, None
+            return False, []
+        if isinstance(pat, A.PatAt):
+            r, keys = self._check_pattern(pat.sub, st)
+            self.scopes[-1][pat.name] = Var(st, False)
+            return r, keys
+        if isinstance(pat, A.PatTuple):
+            bt = base(st)
+            if not (bt.startswith("(") and bt.endswith(")")):
+                self.type_mismatch("(..)", bt, pat.span)
+            elems = tuple_elems(bt) if bt != "()" else []
+            if len(elems) != len(pat.items):
+                raise CompileError(
+                    f"this pattern has {len(pat.items)} field{'s' if len(pat.items) != 1 else ''}, "
+                    f"but the matching tuple has {len(elems)} field{'s' if len(elems) != 1 else ''}",
+                    code="E0023", span=pat.span)
+            refut = False
+            keys = []
+            for sub, et in zip(pat.items, elems):
+                r, k = self._check_pattern(sub, et)
+                refut = refut or r
+                keys.extend(k)
+            return refut, (keys if refut else [])
+        if isinstance(pat, A.PatOr):
+            results = []
+            for alt in pat.alts:
+                sub = {}
+                self.scopes.append(sub)
+                try:
+                    r, k = self._check_pattern(alt, st)
+                finally:
+                    self.scopes.pop()
+                results.append((r, k, sub))
+            first = results[0][2]
+            for r, k, sub in results[1:]:
+                if set(sub) != set(first):
+                    raise CompileError(
+                        "all alternatives of an or-pattern must bind the same variables",
+                        code="E0408", span=pat.span,
+                        labels=[Label(pat.span, "variable bindings differ between alternatives", True)],
+                        note=f"alternative binds {sorted(sub) or 'nothing'}, expected {sorted(first) or 'nothing'}")
+                for n in sub:
+                    if not (compat(first[n].type, sub[n].type) or compat(sub[n].type, first[n].type)):
+                        self.type_mismatch(first[n].type, base(sub[n].type), pat.span)
+            for n, v in first.items():
+                self.scopes[-1][n] = Var(v.type, False)
+            refut = all(r for r, _, _ in results)
+            keys = []
+            for _, k, _ in results:
+                keys.extend(k)
+            return refut, keys
         if isinstance(pat, A.PatLit):
             exp = {"int": "i64", "str": "str", "bool": "bool"}[pat.kind]
             if not compat(exp, st):
                 self.type_mismatch(exp, base(st), pat.span)
             if pat.kind == "bool":
-                return True, ("true" if pat.value else "false")
-            return True, ("lit", pat.kind, pat.value)
+                return True, ["true" if pat.value else "false"]
+            return True, [("lit", pat.kind, pat.value)]
         if isinstance(pat, A.PatPath):
             parts = pat.parts
             if parts == ["None"]:
@@ -1121,28 +1474,28 @@ class Checker:
                     self.type_mismatch("Option<_>", base(st), pat.span)
                 if pat.sub:
                     raise CompileError("`None` takes no fields", span=pat.span)
-                return True, "None"
+                return True, ["None"]
             if parts == ["Some"]:
                 if not (st.startswith("Option<") and st.endswith(">")):
                     self.type_mismatch("Option<_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Some` takes 1 field", code="E0023", span=pat.span)
-                self._bind_sub(pat.sub[0], st[7:-1])
-                return True, "Some"
+                self._check_pattern(pat.sub[0], st[7:-1])
+                return True, ["Some"]
             if parts == ["Ok"]:
                 if not (st.startswith("Result<") and st.endswith(">")):
                     self.type_mismatch("Result<_,_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Ok` takes 1 field", code="E0023", span=pat.span)
-                self._bind_sub(pat.sub[0], split_args(st[7:-1])[0])
-                return True, "Ok"
+                self._check_pattern(pat.sub[0], split_args(st[7:-1])[0])
+                return True, ["Ok"]
             if parts == ["Err"]:
                 if not (st.startswith("Result<") and st.endswith(">")):
                     self.type_mismatch("Result<_,_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Err` takes 1 field", code="E0023", span=pat.span)
-                self._bind_sub(pat.sub[0], split_args(st[7:-1])[1])
-                return True, "Err"
+                self._check_pattern(pat.sub[0], split_args(st[7:-1])[1])
+                return True, ["Err"]
             if len(parts) == 2 and parts[0] in self.enums:
                 if st != parts[0]:
                     self.type_mismatch(st, parts[0], pat.span)
@@ -1156,36 +1509,18 @@ class Checker:
                     if pat.sub:
                         raise CompileError(
                             f"variant `{st}::{vn}` has no fields", code="E0023", span=pat.span)
-                    return True, vn
+                    return True, [vn]
                 if len(pat.sub) != len(fts):
                     raise CompileError(
                         f"this pattern has {len(pat.sub)} field{'s' if len(pat.sub) != 1 else ''}, "
                         f"but variant `{st}::{vn}` has {len(fts)} field{'s' if len(fts) != 1 else ''}",
                         code="E0023", span=pat.span)
                 for sub, ft in zip(pat.sub, fts):
-                    self._bind_sub(sub, ft)
-                return True, vn
+                    self._check_pattern(sub, ft)
+                return True, [vn]
             raise CompileError(
                 f"cannot find path `{'::'.join(parts)}` in this scope", code="E0433", span=pat.span)
         raise CompileError(f"unsupported pattern: {type(pat).__name__}", span=getattr(pat, "span", None))
-
-    def _bind_sub(self, sub, ty):
-        if isinstance(sub, A.PatWild):
-            return
-        if isinstance(sub, A.PatIdent):
-            self.scopes[-1][sub.name] = Var(ty, False)
-            return
-        if isinstance(sub, A.PatLit):
-            exp = {"int": "i64", "str": "str", "bool": "bool"}[sub.kind]
-            if not compat(exp, ty):
-                self.type_mismatch(exp, base(ty), sub.span)
-            return
-        if isinstance(sub, A.PatPath):
-            # nested destructuring not supported in this toy
-            raise CompileError(
-                "nested patterns like `Some(Some(x))` are not supported in this toy",
-                span=sub.span)
-        raise CompileError("unsupported sub-pattern", span=getattr(sub, "span", None))
 
     def _check_assign(self, e):
         place, value = e.place, e.value

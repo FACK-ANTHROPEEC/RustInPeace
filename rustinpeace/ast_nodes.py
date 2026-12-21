@@ -137,12 +137,40 @@ class Arm:
     pattern: object
     body: object               # Block
     span: Span = field(default_factory=_default_span)
+    guard: Optional[object] = None
 
 
 @dataclass
 class MatchExpr:
     scrut: object
     arms: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class IfLetExpr:
+    pattern: object
+    value: object
+    then: object               # Block
+    els: Optional[object]      # Block or None
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class BlockExpr:
+    block: object              # Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class TryExpr:
+    expr: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class TupleLit:
+    items: list
     span: Span = field(default_factory=_default_span)
 
 
@@ -180,6 +208,25 @@ class PatPath:
     span: Span = field(default_factory=_default_span)
 
 
+@dataclass
+class PatTuple:
+    items: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class PatOr:
+    alts: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class PatAt:
+    name: str
+    sub: object
+    span: Span = field(default_factory=_default_span)
+
+
 # ---------------------------------------------------------------- statements
 
 @dataclass
@@ -190,12 +237,21 @@ class Block:
 
 
 @dataclass
+class LetPat:
+    name: Optional[str] = None          # None -> tuple pattern; '_' -> wildcard
+    mutable: bool = False
+    items: Optional[list] = None        # list[LetPat] when this is a tuple pattern
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class Let:
-    name: str
+    name: Optional[str]
     ty: Optional[str]
     value: object
     mutable: bool
     span: Span = field(default_factory=_default_span)
+    pat: Optional[object] = None        # LetPat for `let (a, b) = ...`
 
 
 @dataclass
@@ -213,6 +269,14 @@ class Return:
 @dataclass
 class While:
     cond: object
+    body: Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class WhileLet:
+    pattern: object
+    value: object
     body: Block
     span: Span = field(default_factory=_default_span)
 
