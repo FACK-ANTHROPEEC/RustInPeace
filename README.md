@@ -67,7 +67,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 45 tests, all passing (slowly)
+python -m unittest discover -s tests           # 50 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -136,9 +136,12 @@ Error codes implemented (each with rustc-flavoured diagnostics):
 
 ### What "borrow checking" means here (honesty section)
 
-- **Lexical, not NLL** (circa 2015): `let r = &v;` borrows `v` until the end of
-  the enclosing block. Borrows created as call arguments or `println!` arguments
-  are temporaries and end with that call.
+- **NLL-lite**: a borrow held by a variable (`let r = &v;`) ends after the last
+  statement of the block that uses `r`, so `let r = &v; println!("{}", r); v.push(1);`
+  compiles while `let r = &v; v.push(1); println!("{}", r);` is still rejected.
+  It is a forward last-use approximation (not rustc's full dataflow): a
+  reference variable over-approximates its borrows by name, and borrows not
+  bound to a variable (`f(&v)` arguments) are temporaries that end with the call.
 - Moves are tracked flow-sensitively through `let`, by-value calls, constructor
   arguments, `return`, and merged after `if`/`else`.
 - **Loops**: the body is checked twice — the second pass runs with the moved-state

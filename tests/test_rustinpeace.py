@@ -86,6 +86,12 @@ class ExamplesRunTest(unittest.TestCase):
             "z = 30",
         ])
 
+    def test_nll(self):
+        self.assertRun("nll.rs", [
+            "first look: [1, 2]", "second look: [1, 2]", "v = [1, 2, 3]",
+            "s = hello", "owned = hello", "x = 1", "x = 2",
+        ])
+
 
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
@@ -137,13 +143,46 @@ class ErrorsTest(unittest.TestCase):
         self.inline_error("fn main() { let v = Vec::new(); }", "E0282")
 
     def test_move_while_borrowed(self):
+        # the borrow is still alive because `r` is used after the move (NLL-lite)
         self.inline_error(
-            'fn main() { let s = String::from("a"); let r = &s; let t = s; }',
+            'fn main() { let s = String::from("a"); let r = &s; let t = s; '
+            'println!("{}", r); }',
             "E0505")
 
     def test_assign_while_borrowed(self):
         self.inline_error(
-            "fn main() { let mut x = 1; let r = &x; x = 2; }", "E0506")
+            'fn main() { let mut x = 1; let r = &x; x = 2; println!("{}", r); }',
+            "E0506")
+
+    def test_nll_borrow_ends_at_last_use(self):
+        from rustinpeace.cli import _compile
+        src = (
+            "fn main() {\n"
+            "    let mut v: Vec<i64> = Vec::new();\n"
+            "    let r = &v;\n"
+            '    println!("{:?}", r);\n'
+            "    v.push(1);\n"
+            "}\n"
+        )
+        py = _compile(src)   # must not raise (lexical borrows would reject it)
+        self.assertIn("def main", py)
+
+    def test_nll_unused_borrow_ends_immediately(self):
+        from rustinpeace.cli import _compile
+        py = _compile(
+            'fn main() { let s = String::from("a"); let r = &s; let t = s; }')
+        self.assertIn("def main", py)
+
+    def test_nll_still_rejects_borrow_used_later(self):
+        r = run_cli("check", "examples/borrow_fail.rs")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("E0502", r.stderr)
+        self.assertIn("immutable borrow occurs here", r.stderr)
+
+    def test_nll_copied_reference_carries_the_borrow(self):
+        self.inline_error(
+            "fn main() { let mut v: Vec<i64> = Vec::new(); v.push(1); "
+            "let r = &v; let s = r; v.push(2); println!(\"{:?}\", s); }", "E0502")
 
     def test_wrong_arity(self):
         self.inline_error("fn f(x: i64) -> i64 { x }\nfn main() { f(1, 2); }", "E0061")

@@ -4,10 +4,12 @@ This is the part that makes RustInPeace more than a pretty interpreter: it
 tracks ownership (move semantics) and borrows (shared / mutable), and reports
 rustc-flavoured errors like `error[E0382]: use of moved value`.
 
-Borrow checking is *lexical* (circa 2015): a borrow lives until the end of the
-block that created it, except for borrows created by function/method/println
-arguments, which are treated as temporaries and released at the end of the
-call. That is not NLL; it is honest.
+Borrow checking is *NLL-lite*: a borrow created by `let r = &x;` is carried by
+the reference variable `r` and dies after the last statement of the block that
+mentions `r` (a forward last-use approximation, not rustc's full dataflow).
+Borrows not bound to a variable (e.g. `f(&v)` arguments) are temporaries and
+are released at the end of the call. Any borrow still alive is released at the
+end of the block that created it.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -150,6 +152,7 @@ class Borrow:
     kind: str                 # 'shared' | 'mut'
     depth: int
     span: object
+    holder: Optional[str] = None   # reference variable that carries this borrow, if any
 
 
 # ------------------------------------------------------------------ checker
@@ -167,6 +170,8 @@ class Checker:
         self.borrows = []
         self.unsafe_depth = 0
         self.loop_second_pass = False
+        self.borrow_target = None
+        self._uses_cache = {}
 
     # ---------------------------------------------------------- entrypoint
     def check(self):
@@ -226,6 +231,7 @@ class Checker:
         self.borrows = []
         self.unsafe_depth = 0
         self.loop_second_pass = False
+        self.borrow_target = None
         if fn.self_kind is not None:
             self.scopes[0]["self"] = Var(
                 fn.target, mutable=fn.self_kind in ("mut", "value"))
@@ -373,7 +379,7 @@ class Checker:
         var.moved = True
         var.moved_at = e.span
 
-    def borrow_shared(self, name, span):
+    def borrow_shared(self, name, span, holder=None):
         if self.unsafe_depth:
             return
         var = self.lookup(name)
@@ -388,9 +394,9 @@ class Checker:
                     code="E0502",
                     labels=[Label(b.span, "mutable borrow occurs here", False),
                             Label(span, "immutable borrow occurs here", True)])
-        self.borrows.append(Borrow(name, "shared", len(self.scopes), span))
+        self.borrows.append(Borrow(name, "shared", len(self.scopes), span, holder))
 
-    def borrow_mut(self, name, span):
+    def borrow_mut(self, name, span, holder=None):
         if self.unsafe_depth:
             return
         var = self.lookup(name)
@@ -419,7 +425,7 @@ class Checker:
                 code="E0502",
                 labels=[Label(b.span, "immutable borrow occurs here", False),
                         Label(span, "mutable borrow occurs here", True)])
-        self.borrows.append(Borrow(name, "mut", len(self.scopes), span))
+        self.borrows.append(Borrow(name, "mut", len(self.scopes), span, holder))
 
     def require_mut_borrow(self, recv):
         """Implicit `&mut` borrow for a mutating method call (temporary)."""
@@ -455,12 +461,65 @@ class Checker:
                             Label(recv.span, "mutable borrow occurs here", True)])
 
     # --------------------------------------------------------------- blocks
+    def _block_uses(self, block):
+        """name -> index of the last statement (tail = len(stmts)) that mentions
+        it. Used by NLL-lite: a borrow carried by `r` dies after that statement."""
+        key = id(block)
+        cached = self._uses_cache.get(key)
+        if cached is not None:
+            return cached
+        uses = {}
+        for i, s in enumerate(block.stmts):
+            for n in self._names_in(s):
+                uses[n] = i
+        if block.tail is not None:
+            for n in self._names_in(block.tail):
+                uses[n] = len(block.stmts)
+        self._uses_cache[key] = uses
+        return uses
+
+    def _names_in(self, node):
+        import dataclasses
+        out = set()
+
+        def walk(x):
+            if isinstance(x, A.Ident):
+                out.add(x.name)
+            elif isinstance(x, (A.PatIdent, A.PatAt)):
+                out.add(x.name)
+            elif isinstance(x, A.LetPat):
+                if x.name:
+                    out.add(x.name)
+            elif isinstance(x, A.Let):
+                if x.name:
+                    out.add(x.name)
+            if dataclasses.is_dataclass(x) and not isinstance(x, type):
+                for f in dataclasses.fields(x):
+                    walk(getattr(x, f.name))
+            elif isinstance(x, (list, tuple)):
+                for y in x:
+                    walk(y)
+
+        walk(node)
+        return out
+
+    def _expire_borrows(self, uses, idx):
+        """Drop borrows whose reference variable has had its last use."""
+        if not self.borrows:
+            return
+        self.borrows = [
+            b for b in self.borrows
+            if b.holder is None or uses.get(b.holder, -1) > idx
+        ]
+
     def check_block(self, block):
         self.scopes.append({})
         depth = len(self.scopes)
+        uses = self._block_uses(block)
         try:
-            for s in block.stmts:
+            for i, s in enumerate(block.stmts):
                 self.check_stmt(s)
+                self._expire_borrows(uses, i)
             if block.tail is not None:
                 return self.check_expr(block.tail)
             if block.stmts and self.stmt_diverges(block.stmts[-1]):
@@ -547,7 +606,12 @@ class Checker:
 
     def check_let(self, s):
         hint = s.ty
-        t = self.check_expr(s.value, hint=hint)
+        prev_target = self.borrow_target
+        self.borrow_target = s.name if (s.pat is None and s.name and s.name != "_") else None
+        try:
+            t = self.check_expr(s.value, hint=hint)
+        finally:
+            self.borrow_target = prev_target
         if hint is not None:
             if not compat(hint, t):
                 self.type_mismatch(hint, base(t), s.value.span)
@@ -567,6 +631,13 @@ class Checker:
         if s.name == "_":
             self.move_if_needed(s.value)
             return
+        if isinstance(s.value, A.Ident):
+            # `let s = r;` copies a reference: the new binding carries the same
+            # borrows as the old one (so the borrow outlives `r`'s last use)
+            for b in list(self.borrows):
+                if b.holder == s.value.name:
+                    self.borrows.append(
+                        Borrow(b.name, b.kind, len(self.scopes), b.span, holder=s.name))
         self.move_if_needed(s.value)
         self.scopes[-1][s.name] = Var(t, s.mutable)
 
@@ -808,7 +879,7 @@ class Checker:
                 if var is None:
                     raise CompileError(f"cannot find value `{inner.name}` in this scope",
                                        code="E0425", span=inner.span)
-                self.borrow_shared(inner.name, e.span)
+                self.borrow_shared(inner.name, e.span, holder=self.borrow_target)
                 return "&" + var.type
             return "&" + base(self.check_expr(inner))
         if op == "&mut":
@@ -818,7 +889,7 @@ class Checker:
                 if var is None:
                     raise CompileError(f"cannot find value `{inner.name}` in this scope",
                                        code="E0425", span=inner.span)
-                self.borrow_mut(inner.name, e.span)
+                self.borrow_mut(inner.name, e.span, holder=self.borrow_target)
                 return "&mut " + var.type
             return "&mut " + base(self.check_expr(inner))
         raise CompileError(f"unsupported unary operator `{op}`")
@@ -1543,7 +1614,12 @@ class Checker:
                             code="E0506",
                             labels=[Label(b.span, f"borrow of `{place.name}` occurs here", False),
                                     Label(place.span, f"assignment to borrowed `{place.name}` occurs here", True)])
-            vt = self.check_expr(value)
+            prev_target = self.borrow_target
+            self.borrow_target = place.name
+            try:
+                vt = self.check_expr(value)
+            finally:
+                self.borrow_target = prev_target
             if not compat(var.type, vt):
                 self.type_mismatch(var.type, base(vt), value.span)
             self.move_if_needed(value)

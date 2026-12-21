@@ -19,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 45 tests, ~20 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 50 tests, ~25 s (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32): rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -39,7 +39,7 @@ rustinpeace/
   runtime_source.py  the runtime shim embedded at the top of every generated .py
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
-                     if_let, question_mark, match_enhance, tuples, value_positions, bench_fib)
+                     if_let, question_mark, match_enhance, tuples, value_positions, nll, bench_fib)
                      plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
@@ -78,9 +78,14 @@ Rules that keep it simple:
 - `compat(expected, actual)` is deliberately loose: auto-deref refs, `str` ↔
   `String` interchangeable.
 - Per-variable state: `Var(type, mutable, moved, moved_at)`; active borrows:
-  `Borrow(name, kind, depth, span)`. Borrows are dropped when their block exits;
-  call/println argument borrows are truncated after the call
-  (`_check_call`, `_check_method`, `_check_macro` wrappers).
+  `Borrow(name, kind, depth, span, holder)`. `holder` is the reference variable
+  that carries the borrow (`let r = &x;` → holder `r`). At the end of each
+  statement in a block, `_expire_borrows` drops borrows whose holder's last
+  mention (precomputed per block by `_block_uses` / `_names_in`) is at or before
+  that statement — that is NLL-lite. Copying a reference (`let s = r;`) clones
+  the borrow with the new holder. Call/println argument borrows are truncated
+  after the call (`_check_call`, `_check_method`, `_check_macro` wrappers), and
+  block `finally` drops anything whose `depth` reached the block end.
 - `if`/`else` and `if let` merge moved-state with `snapshot_moved` /
   `restore_moved` / `merge_moved`. Loops go through `_loop_two_passes`: pass 1
   runs normally, pass 2 runs with the moved-state pass 1 left behind (so
@@ -134,8 +139,11 @@ Worked recipe — the same order every time:
 
 Language / checker:
 
-- Lexical borrow checking (no NLL): `let r = &v; println!("{}", r); v.push(1);`
-  is rejected (the borrow lives to the end of the block).
+- Borrow checking is NLL-lite, not full NLL: liveness is approximated per
+  block by the last statement that mentions the holder's name (shadowing or a
+  macro/closure reference over-approximates; a borrow hidden in a struct field
+  or returned by a function is not tracked). Borrows inside `if`/`match`
+  branches share the enclosing block's statement index.
 - Loop move analysis is a two-pass approximation, not rustc's dataflow: moves
   are treated conservatively (after a `while`/`for` a variable moved in the body
   counts as moved even if the body may not have run), and borrows created in a
@@ -187,13 +195,17 @@ All six items are done: examples `if_let.rs`, `question_mark.rs`, `match_enhance
 | 5 ✅ | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
 | 6 ✅ | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
 
-### v0.3.0 — Rust-y features (P1)
+### v0.3.0 — Rust-y features (P1) — item 9 done
+
+`examples/nll.rs`; tests cover last-use acceptance, unused-borrow acceptance,
+`borrow_fail.rs` still rejected, and `let s = r;` carrying the borrow.
+
 
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
 | 7 | Generics | generic fns, `struct Pair<T>`, payload-carrying enums with type params, simple bounds (`T: Copy`) via type variables in the checker | `examples/generics.rs` runs; mismatches report E0308 |
 | 8 | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
-| 9 | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
+| 9 ✅ | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
 | 10 | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |
 | 11 | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
 | 12 | `char` + String methods | `'a'` literals, `trim/split/contains/starts_with/parse/to_uppercase`, inline format captures `{x}` | char + string-method examples pass |
