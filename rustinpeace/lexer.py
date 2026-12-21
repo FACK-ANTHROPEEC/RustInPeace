@@ -1,0 +1,213 @@
+"""Hand-written lexer for the rustinpeace Rust subset.
+
+Tokens carry line/column spans (1-based) so diagnostics can underline things.
+"""
+from dataclasses import dataclass
+
+from .diagnostics import CompileError
+from .ast_nodes import Span
+
+
+KEYWORDS = {
+    "let": "LET",
+    "mut": "MUT",
+    "fn": "FN",
+    "if": "IF",
+    "else": "ELSE",
+    "while": "WHILE",
+    "loop": "LOOP",
+    "for": "FOR",
+    "in": "IN",
+    "return": "RETURN",
+    "break": "BREAK",
+    "continue": "CONTINUE",
+    "struct": "STRUCT",
+    "enum": "ENUM",
+    "impl": "IMPL",
+    "match": "MATCH",
+    "unsafe": "UNSAFE",
+    "as": "AS",
+    "true": "TRUE",
+    "false": "FALSE",
+    "self": "SELF",
+    "Self": "SELFTYPE",
+    "pub": "PUB",
+    "use": "USE",
+    "mod": "MOD",
+    "trait": "TRAIT",
+}
+
+# longest first
+MULTI = ["..=", "->", "=>", "::", "..", "==", "!=", "<=", ">=", "&&", "||"]
+SINGLE = set("(){}[],;:+-*/%=<>!&.")
+
+
+@dataclass
+class Token:
+    kind: str
+    text: str
+    value: object
+    line: int
+    col: int
+    end_line: int
+    end_col: int
+
+    @property
+    def span(self):
+        return Span(self.line, self.col, self.end_line, self.end_col)
+
+
+def lex(src: str):
+    toks = []
+    i = 0
+    n = len(src)
+    line = 1
+    col = 1
+
+    def advance(k=1):
+        nonlocal i, line, col
+        for _ in range(k):
+            if i < n and src[i] == "\n":
+                line += 1
+                col = 1
+            else:
+                col += 1
+            i += 1
+
+    def add(kind, text, value, sl, sc, el, ec):
+        toks.append(Token(kind, text, value, sl, sc, el, ec))
+
+    while i < n:
+        c = src[i]
+        # whitespace
+        if c in " \t\r\n":
+            advance()
+            continue
+        # comments
+        if c == "/" and i + 1 < n and src[i + 1] == "/":
+            while i < n and src[i] != "\n":
+                advance()
+            continue
+        if c == "/" and i + 1 < n and src[i + 1] == "*":
+            sl, sc = line, col
+            advance(2)
+            closed = False
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    advance(2)
+                    closed = True
+                    break
+                advance()
+            if not closed:
+                raise CompileError("unterminated block comment",
+                                   span=Span(sl, sc, sl, sc + 2))
+            continue
+
+        sl, sc = line, col
+
+        # string literal
+        if c == '"':
+            advance()
+            buf = []
+            closed = False
+            while i < n:
+                ch = src[i]
+                if ch == '"':
+                    advance()
+                    closed = True
+                    break
+                if ch == "\\":
+                    if i + 1 >= n:
+                        break
+                    esc = src[i + 1]
+                    mapping = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\",
+                               '"': '"', "0": "\0", "'": "'"}
+                    if esc not in mapping:
+                        raise CompileError(
+                            f"unknown escape sequence: `\\{esc}`",
+                            span=Span(line, col, line, col + 2))
+                    buf.append(mapping[esc])
+                    advance(2)
+                    continue
+                buf.append(ch)
+                advance()
+            if not closed:
+                raise CompileError("unterminated string literal",
+                                   span=Span(sl, sc, sl, sc + 1))
+            add("STR", src_slice(src, i, sl, sc), "".join(buf), sl, sc, line, col)
+            continue
+
+        # char literal -> not supported, tell the user why
+        if c == "'":
+            raise CompileError(
+                "character literals are not supported (this toy's `char` type is on vacation; use a string)",
+                span=Span(sl, sc, sl, sc + 1))
+
+        # number
+        if c.isdigit():
+            j = i
+            while j < n and (src[j].isdigit() or src[j] == "_"):
+                j += 1
+            is_float = False
+            if j < n and src[j] == "." and j + 1 < n and src[j + 1].isdigit():
+                is_float = True
+                j += 1
+                while j < n and (src[j].isdigit() or src[j] == "_"):
+                    j += 1
+            if j < n and src[j] in "eE":
+                # exponent
+                k = j + 1
+                if k < n and src[k] in "+-":
+                    k += 1
+                if k < n and src[k].isdigit():
+                    is_float = True
+                    j = k
+                    while j < n and src[j].isdigit():
+                        j += 1
+            text = src[i:j]
+            clean = text.replace("_", "")
+            k = j - i
+            advance(k)
+            if is_float:
+                add("FLOAT", text, float(clean), sl, sc, line, col)
+            else:
+                add("INT", text, int(clean), sl, sc, line, col)
+            continue
+
+        # identifier / keyword
+        if c.isalpha() or c == "_":
+            j = i
+            while j < n and (src[j].isalnum() or src[j] == "_"):
+                j += 1
+            word = src[i:j]
+            advance(j - i)
+            kind = KEYWORDS.get(word, "IDENT")
+            add(kind, word, word if kind == "IDENT" else None, sl, sc, line, col)
+            continue
+
+        # multi-char operators
+        matched = False
+        for op in MULTI:
+            if src.startswith(op, i):
+                advance(len(op))
+                add(op, op, op, sl, sc, line, col)
+                matched = True
+                break
+        if matched:
+            continue
+
+        if c in SINGLE:
+            advance()
+            add(c, c, c, sl, sc, line, col)
+            continue
+
+        raise CompileError(f"unknown start of token: `{c}`",
+                           span=Span(sl, sc, sl, sc + 1))
+
+    add("EOF", "", None, line, col, line, col)
+    return toks
+
+
+def src_slice(src, end, sl, sc):
+    # placeholder text for string tokens; parser only uses .value
+    return '"'

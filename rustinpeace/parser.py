@@ -1,0 +1,647 @@
+"""Hand-written recursive-descent parser for the rustinpeace Rust subset.
+
+Yes, a hand-written recursive descent parser -- because that is how the real
+ones (rustc, ruff, rustpython) do it, and because it gives us nice spans for
+the diagnostics.
+"""
+from . import ast_nodes as A
+from .diagnostics import CompileError
+from .lexer import Token
+
+UNSUPPORTED_ITEMS = {
+    "USE": "`use` is not supported: this toy has no stdlib, and no imports either",
+    "MOD": "`mod` is not supported: every file is a single-module program here",
+    "TRAIT": "`trait` is not supported: we only have inherent impls in this toy",
+}
+
+
+def _span(a, b=None):
+    b = b or a
+    return A.Span(a.line, a.col, b.end_line, b.end_col)
+
+
+class Parser:
+    def __init__(self, tokens):
+        self.toks = tokens
+        self.i = 0
+
+    # ------------------------------------------------------------- utilities
+    def peek(self, k=0):
+        return self.toks[min(self.i + k, len(self.toks) - 1)]
+
+    def at(self, kind):
+        return self.peek().kind == kind
+
+    def eat(self, kind=None):
+        t = self.peek()
+        if kind is not None and t.kind != kind:
+            self.error(f"expected `{kind}`, found `{_show(t)}`", t)
+        self.i += 1
+        return t
+
+    def expect(self, kind):
+        return self.eat(kind)
+
+    def error(self, msg, tok=None):
+        tok = tok or self.peek()
+        raise CompileError(msg, span=tok.span)
+
+    def skip_pub(self):
+        while self.at("PUB"):
+            self.eat("PUB")
+
+    # -------------------------------------------------------------- program
+    def parse_program(self):
+        items = []
+        while not self.at("EOF"):
+            self.skip_pub()
+            t = self.peek()
+            if t.kind == "FN":
+                items.append(self.parse_fn())
+            elif t.kind == "STRUCT":
+                items.append(self.parse_struct())
+            elif t.kind == "ENUM":
+                items.append(self.parse_enum())
+            elif t.kind == "IMPL":
+                items.append(self.parse_impl())
+            elif t.kind in UNSUPPORTED_ITEMS:
+                raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
+            else:
+                self.error(
+                    f"expected item (fn, struct, enum, impl), found `{_show(t)}`", t)
+        return A.Program(items)
+
+    # ---------------------------------------------------------------- types
+    def parse_type(self):
+        if self.at("&"):
+            self.eat("&")
+            if self.at("MUT"):
+                self.eat("MUT")
+                inner = self.parse_type()
+                return "&mut " + inner
+            inner = self.parse_type()
+            return "&" + inner
+        if self.at("SELFTYPE"):
+            self.eat("SELFTYPE")
+            return "Self"
+        name = self.expect("IDENT").text
+        if self.at("::"):
+            self.error("paths in type positions are not supported (write `Vec<i64>`, not `std::vec::Vec<i64>`)")
+        if self.at("<"):
+            self.eat("<")
+            args = [self.parse_type()]
+            while self.at(","):
+                self.eat(",")
+                args.append(self.parse_type())
+            self.expect(">")
+            return f"{name}<{','.join(args)}>"
+        return name
+
+    # ------------------------------------------------------------------- fn
+    def parse_fn(self):
+        start = self.expect("FN")
+        name = self.expect("IDENT").text
+        self.expect("(")
+        params = []
+        if not self.at(")"):
+            while True:
+                params.append(self.parse_param())
+                if self.at(","):
+                    self.eat(",")
+                    if self.at(")"):
+                        break
+                    continue
+                break
+        self.expect(")")
+        ret = "()"
+        if self.at("->"):
+            self.eat("->")
+            ret = self.parse_type()
+        body = self.parse_block()
+        return A.FnDecl(name, params, ret, body, span=_span(start))
+
+    def parse_param(self):
+        start = self.peek()
+        is_ref = False
+        mut = False
+        if self.at("&"):
+            self.eat("&")
+            is_ref = True
+            if self.at("MUT"):
+                self.eat("MUT")
+                mut = True
+        elif self.at("MUT"):
+            self.eat("MUT")
+            mut = True
+        if self.at("SELF"):
+            tok = self.eat("SELF")
+            if is_ref:
+                ty = "&mut Self" if mut else "&Self"
+            else:
+                ty = "Self"
+            return A.Param("self", ty, mutable=(ty in ("&mut Self", "Self")),
+                           span=_span(start, tok))
+        name_tok = self.expect("IDENT")
+        if is_ref:
+            self.error("references in parameters are written in the type, as `x: &i64`", start)
+        self.expect(":")
+        ty = self.parse_type()
+        return A.Param(name_tok.text, ty, mutable=mut, span=_span(start))
+
+    # -------------------------------------------------------------- struct
+    def parse_struct(self):
+        start = self.expect("STRUCT")
+        name = self.expect("IDENT").text
+        self.expect("{")
+        fields = []
+        while not self.at("}"):
+            fname = self.expect("IDENT").text
+            self.expect(":")
+            fty = self.parse_type()
+            fields.append((fname, fty))
+            if self.at(","):
+                self.eat(",")
+                continue
+            break
+        self.expect("}")
+        return A.StructDecl(name, fields, span=_span(start))
+
+    # ---------------------------------------------------------------- enum
+    def parse_enum(self):
+        start = self.expect("ENUM")
+        name = self.expect("IDENT").text
+        self.expect("{")
+        variants = []
+        while not self.at("}"):
+            vname = self.expect("IDENT").text
+            args = None
+            if self.at("("):
+                self.eat("(")
+                args = [self.parse_type()]
+                while self.at(","):
+                    self.eat(",")
+                    if self.at(")"):
+                        break
+                    args.append(self.parse_type())
+                self.expect(")")
+                args = args
+            variants.append((vname, args))
+            if self.at(","):
+                self.eat(",")
+                continue
+            break
+        self.expect("}")
+        return A.EnumDecl(name, variants, span=_span(start))
+
+    # ---------------------------------------------------------------- impl
+    def parse_impl(self):
+        start = self.expect("IMPL")
+        target = self.expect("IDENT").text
+        if self.at("FOR"):
+            self.error("trait impls (`impl Trait for Type`) are not supported; inherent impls only")
+        self.expect("{")
+        methods = []
+        while not self.at("}"):
+            self.skip_pub()
+            methods.append(self.parse_fn())
+        self.expect("}")
+        return A.ImplBlock(target, methods, span=_span(start))
+
+    # --------------------------------------------------------------- blocks
+    def parse_block(self):
+        open_tok = self.expect("{")
+        stmts = []
+        tail = None
+        while not self.at("}"):
+            t = self.peek()
+            if t.kind == ";":
+                self.eat(";")
+                continue
+            if t.kind == "LET":
+                stmts.append(self.parse_let())
+                continue
+            if t.kind == "RETURN":
+                stmts.append(self.parse_return())
+                continue
+            if t.kind == "BREAK":
+                self.eat("BREAK")
+                self.expect(";")
+                stmts.append(A.Break(span=_span(t)))
+                continue
+            if t.kind == "CONTINUE":
+                self.eat("CONTINUE")
+                self.expect(";")
+                stmts.append(A.Continue(span=_span(t)))
+                continue
+            if t.kind == "WHILE":
+                stmts.append(self.parse_while())
+                continue
+            if t.kind == "LOOP":
+                stmts.append(self.parse_loop())
+                continue
+            if t.kind == "FOR":
+                stmts.append(self.parse_for())
+                continue
+            if t.kind == "UNSAFE":
+                self.eat("UNSAFE")
+                body = self.parse_block()
+                stmts.append(A.UnsafeStmt(body, span=_span(t)))
+                continue
+            if t.kind in ("FN", "STRUCT", "ENUM", "IMPL"):
+                self.error("nested items are not supported; define them at the top level", t)
+            # expression statement or tail expression
+            e = self.parse_expr()
+            if self.at(";"):
+                self.eat(";")
+                stmts.append(A.ExprStmt(e, span=_span(t)))
+            elif self.at("}"):
+                tail = e
+                break
+            elif isinstance(e, (A.IfExpr, A.MatchExpr)):
+                stmts.append(A.ExprStmt(e, span=_span(t)))
+            else:
+                self.error("expected `;`", self.peek())
+        close = self.expect("}")
+        return A.Block(stmts, tail, span=_span(open_tok, close))
+
+    def parse_let(self):
+        start = self.expect("LET")
+        mutable = False
+        if self.at("MUT"):
+            self.eat("MUT")
+            mutable = True
+        name = self.expect("IDENT").text
+        ty = None
+        if self.at(":"):
+            self.eat(":")
+            ty = self.parse_type()
+        if not self.at("="):
+            self.error("`let` without an initializer is not supported (also: in Rust you'd need a type and a later assignment; we only do the easy one)")
+        self.eat("=")
+        value = self.parse_expr()
+        self.expect(";")
+        return A.Let(name, ty, value, mutable, span=_span(start))
+
+    def parse_return(self):
+        start = self.expect("RETURN")
+        if self.at(";"):
+            self.eat(";")
+            return A.Return(None, span=_span(start))
+        e = self.parse_expr()
+        self.expect(";")
+        return A.Return(e, span=_span(start))
+
+    def parse_while(self):
+        start = self.expect("WHILE")
+        cond = self.parse_expr(allow_struct=False)
+        body = self.parse_block()
+        return A.While(cond, body, span=_span(start))
+
+    def parse_loop(self):
+        start = self.expect("LOOP")
+        body = self.parse_block()
+        return A.Loop(body, span=_span(start))
+
+    def parse_for(self):
+        start = self.expect("FOR")
+        var = self.expect("IDENT").text
+        self.expect("IN")
+        it = self.parse_expr(allow_struct=False)
+        body = self.parse_block()
+        return A.For(var, it, body, span=_span(start))
+
+    # ------------------------------------------------------------ expressions
+    def parse_expr(self, allow_struct=True):
+        return self.parse_assign(allow_struct)
+
+    def parse_assign(self, allow_struct):
+        left = self.parse_range(allow_struct)
+        if self.at("="):
+            self.eat("=")
+            right = self.parse_assign(allow_struct)
+            return A.Assign(left, right, span=left.span)
+        return left
+
+    def parse_range(self, allow_struct):
+        left = self.parse_or(allow_struct)
+        if self.at("..") or self.at("..="):
+            incl = self.at("..=")
+            op = self.eat()
+            if self.at("}") or self.at(";") or self.at("{") or self.at(",") or self.at(")"):
+                self.error("open-ended ranges are not supported; write both ends (`0..n`)")
+            right = self.parse_or(allow_struct)
+            return A.Range(left, right, incl, span=left.span)
+        return left
+
+    def parse_or(self, allow_struct):
+        e = self.parse_and(allow_struct)
+        while self.at("||"):
+            self.eat("||")
+            r = self.parse_and(allow_struct)
+            e = A.Binary("||", e, r, span=e.span)
+        return e
+
+    def parse_and(self, allow_struct):
+        e = self.parse_cmp(allow_struct)
+        while self.at("&&"):
+            self.eat("&&")
+            r = self.parse_cmp(allow_struct)
+            e = A.Binary("&&", e, r, span=e.span)
+        return e
+
+    def parse_cmp(self, allow_struct):
+        e = self.parse_add(allow_struct)
+        if self.peek().kind in ("==", "!=", "<", ">", "<=", ">="):
+            op = self.eat().kind
+            r = self.parse_add(allow_struct)
+            e = A.Binary(op, e, r, span=e.span)
+        return e
+
+    def parse_add(self, allow_struct):
+        e = self.parse_mul(allow_struct)
+        while self.peek().kind in ("+", "-"):
+            op = self.eat().kind
+            r = self.parse_mul(allow_struct)
+            e = A.Binary(op, e, r, span=e.span)
+        return e
+
+    def parse_mul(self, allow_struct):
+        e = self.parse_unary(allow_struct)
+        while self.peek().kind in ("*", "/", "%"):
+            op = self.eat().kind
+            r = self.parse_unary(allow_struct)
+            e = A.Binary(op, e, r, span=e.span)
+        return e
+
+    def parse_unary(self, allow_struct):
+        t = self.peek()
+        if t.kind == "-":
+            self.eat("-")
+            return A.Unary("-", self.parse_unary(allow_struct), span=_span(t))
+        if t.kind == "!":
+            self.eat("!")
+            return A.Unary("!", self.parse_unary(allow_struct), span=_span(t))
+        if t.kind == "*":
+            self.eat("*")
+            return A.Unary("*", self.parse_unary(allow_struct), span=_span(t))
+        if t.kind == "&":
+            self.eat("&")
+            if self.at("MUT"):
+                self.eat("MUT")
+                return A.Unary("&mut", self.parse_unary(allow_struct), span=_span(t))
+            return A.Unary("&", self.parse_unary(allow_struct), span=_span(t))
+        if t.kind == "||":
+            self.error("closures are not supported in this toy")
+        if t.kind == "AS":
+            self.error("`as` casts are not supported in this toy")
+        return self.parse_postfix(allow_struct)
+
+    def parse_postfix(self, allow_struct):
+        e = self.parse_primary(allow_struct)
+        while True:
+            t = self.peek()
+            if t.kind == "(":
+                args = self.parse_args()
+                e = A.Call(e, args, span=e.span)
+            elif t.kind == ".":
+                self.eat(".")
+                name_tok = self.expect("IDENT")
+                if self.at("("):
+                    args = self.parse_args()
+                    e = A.MethodCall(e, name_tok.text, args, span=e.span)
+                else:
+                    e = A.Field(e, name_tok.text, span=e.span)
+            elif t.kind == "[":
+                self.eat("[")
+                idx = self.parse_expr()
+                self.expect("]")
+                e = A.Index(e, idx, span=e.span)
+            else:
+                break
+        return e
+
+    def parse_args(self):
+        self.expect("(")
+        args = []
+        if not self.at(")"):
+            args.append(self.parse_expr())
+            while self.at(","):
+                self.eat(",")
+                if self.at(")"):
+                    break
+                args.append(self.parse_expr())
+        self.expect(")")
+        return args
+
+    def parse_primary(self, allow_struct):
+        t = self.peek()
+        if t.kind == "INT":
+            self.eat()
+            return A.IntLit(t.value, span=_span(t))
+        if t.kind == "FLOAT":
+            self.eat()
+            return A.FloatLit(t.value, span=_span(t))
+        if t.kind == "STR":
+            self.eat()
+            return A.StrLit(t.value, span=_span(t))
+        if t.kind in ("TRUE", "FALSE"):
+            self.eat()
+            return A.BoolLit(t.kind == "TRUE", span=_span(t))
+        if t.kind == "(":
+            self.eat("(")
+            e = self.parse_expr()
+            self.expect(")")
+            return e
+        if t.kind == "IF":
+            return self.parse_if()
+        if t.kind == "MATCH":
+            return self.parse_match()
+        if t.kind == "SELF":
+            self.eat()
+            return A.Ident("self", span=_span(t))
+        if t.kind == "IDENT":
+            self.eat()
+            name = t.text
+            if self.at("!"):
+                return self.parse_macro(name, t)
+            parts = [name]
+            while self.at("::"):
+                self.eat("::")
+                parts.append(self.expect("IDENT").text)
+            if len(parts) == 1 and self.at("{") and allow_struct:
+                return self.parse_struct_lit(name, t)
+            if len(parts) == 1:
+                return A.Ident(name, span=_span(t))
+            return A.Path(parts, span=_span(t))
+        self.error(f"expected expression, found `{_show(t)}`", t)
+
+    def parse_struct_lit(self, name, start):
+        self.expect("{")
+        fields = []
+        while not self.at("}"):
+            fname_tok = self.expect("IDENT")
+            fname = fname_tok.text
+            if self.at(":"):
+                self.eat(":")
+                val = self.parse_expr()
+            else:
+                # field shorthand: Point { x, y }
+                val = A.Ident(fname, span=_span(fname_tok))
+            fields.append((fname, val))
+            if self.at(","):
+                self.eat(",")
+                continue
+            break
+        self.expect("}")
+        return A.StructLit(name, fields, span=_span(start))
+
+    def parse_if(self):
+        start = self.expect("IF")
+        cond = self.parse_expr(allow_struct=False)
+        then = self.parse_block()
+        els = None
+        if self.at("ELSE"):
+            self.eat("ELSE")
+            if self.at("IF"):
+                inner = self.parse_if()
+                els = A.Block([], inner, span=inner.span)
+            else:
+                els = self.parse_block()
+        return A.IfExpr(cond, then, els, span=_span(start))
+
+    def parse_match(self):
+        start = self.expect("MATCH")
+        scrut = self.parse_expr(allow_struct=False)
+        self.expect("{")
+        arms = []
+        while not self.at("}"):
+            pat = self.parse_pattern()
+            self.expect("=>")
+            if self.at("{"):
+                body = self.parse_block()
+            else:
+                e = self.parse_expr()
+                body = A.Block([], e, span=e.span)
+            arms.append(A.Arm(pat, body, span=pat.span))
+            if self.at(","):
+                self.eat(",")
+        self.expect("}")
+        return A.MatchExpr(scrut, arms, span=_span(start))
+
+    def parse_pattern(self):
+        t = self.peek()
+        if t.kind == "IDENT":
+            if t.text == "_":
+                self.eat()
+                return A.PatWild(span=_span(t))
+            if t.text == "None":
+                self.eat()
+                return A.PatPath(["None"], [], span=_span(t))
+            name = t.text
+            if self.peek(1).kind == "::":
+                self.eat()
+                parts = [name]
+                while self.at("::"):
+                    self.eat("::")
+                    parts.append(self.expect("IDENT").text)
+                sub = self.parse_pat_sub() if self.at("(") else []
+                return A.PatPath(parts, sub, span=_span(t))
+            if self.peek(1).kind == "(":
+                self.eat()
+                sub = self.parse_pat_sub()
+                return A.PatPath([name], sub, span=_span(t))
+            self.eat()
+            return A.PatIdent(name, span=_span(t))
+        if t.kind == "INT":
+            self.eat()
+            return A.PatLit("int", t.value, span=_span(t))
+        if t.kind == "STR":
+            self.eat()
+            return A.PatLit("str", t.value, span=_span(t))
+        if t.kind in ("TRUE", "FALSE"):
+            self.eat()
+            return A.PatLit("bool", t.kind == "TRUE", span=_span(t))
+        if t.kind == "-" and self.peek(1).kind == "INT":
+            self.eat("-")
+            v = self.eat("INT")
+            return A.PatLit("int", -v.value, span=_span(t))
+        self.error(f"expected pattern, found `{_show(t)}`", t)
+
+    def parse_pat_sub(self):
+        self.expect("(")
+        subs = []
+        if not self.at(")"):
+            subs.append(self.parse_pattern())
+            while self.at(","):
+                self.eat(",")
+                if self.at(")"):
+                    break
+                subs.append(self.parse_pattern())
+        self.expect(")")
+        return subs
+
+    # --------------------------------------------------------------- macros
+    def parse_macro(self, name, start):
+        self.expect("!")
+        if name == "vec":
+            if self.at("("):
+                open_k, close_k = "(", ")"
+            elif self.at("["):
+                open_k, close_k = "[", "]"
+            else:
+                self.error("expected `[` or `(` after `vec!`")
+            self.eat(open_k)
+            if self.at(close_k):
+                self.eat(close_k)
+                return A.Macro("vec", None, [], False, span=_span(start))
+            first = self.parse_expr()
+            if self.at(";"):
+                self.eat(";")
+                n = self.parse_expr()
+                self.expect(close_k)
+                return A.Macro("vec", None, [first, n], True, span=_span(start))
+            items = [first]
+            while self.at(","):
+                self.eat(",")
+                if self.at(close_k):
+                    break
+                items.append(self.parse_expr())
+            self.expect(close_k)
+            return A.Macro("vec", None, items, False, span=_span(start))
+
+        if name not in ("println", "print", "format", "panic", "unreachable", "assert"):
+            raise CompileError(f"cannot find macro `{name}!` in this scope",
+                               span=_span(start))
+        if not self.at("("):
+            self.error(f"expected `(` after `{name}!`")
+        self.eat("(")
+        if self.at(")"):
+            self.eat(")")
+            return A.Macro(name, None, [], False, span=_span(start))
+        if name == "unreachable":
+            # unreachable!("msg") -- treat the string like panic!
+            fmt = None
+            if self.at("STR"):
+                fmt = self.eat().value
+            self.expect(")")
+            return A.Macro("unreachable", fmt, [], False, span=_span(start))
+        if not self.at("STR"):
+            self.error("the format string must be a string literal (this is the toy version; no runtime format strings)")
+        fmt = self.eat().value
+        args = []
+        while self.at(","):
+            self.eat(",")
+            if self.at(")"):
+                break
+            args.append(self.parse_expr())
+        self.expect(")")
+        if name == "assert":
+            raise CompileError("`assert!` is not supported in this toy",
+                               span=_span(start))
+        return A.Macro(name, fmt, args, False, span=_span(start))
+
+
+def _show(t: Token):
+    if t.kind == "EOF":
+        return "EOF"
+    return t.text or t.kind

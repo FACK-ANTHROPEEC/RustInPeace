@@ -1,0 +1,1267 @@
+"""Type checker + (toy) borrow checker for rustinpeace.
+
+This is the part that makes RustInPeace more than a pretty interpreter: it
+tracks ownership (move semantics) and borrows (shared / mutable), and reports
+rustc-flavoured errors like `error[E0382]: use of moved value`.
+
+Borrow checking is *lexical* (circa 2015): a borrow lives until the end of the
+block that created it, except for borrows created by function/method/println
+arguments, which are treated as temporaries and released at the end of the
+call. That is not NLL; it is honest.
+"""
+from dataclasses import dataclass
+from typing import Optional
+
+from . import ast_nodes as A
+from .diagnostics import CompileError, Label
+
+
+# ------------------------------------------------------------- type helpers
+
+COPY_PRIMS = ("i64", "f64", "bool", "str", "()")
+
+
+def base(t):
+    """Remove the outer reference, if any."""
+    if t.startswith("&mut "):
+        return t[5:]
+    if t.startswith("&"):
+        return t[1:]
+    return t
+
+
+def split_args(s):
+    out, depth, cur = [], 0, []
+    for ch in s:
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        out.append("".join(cur))
+    return out
+
+
+def is_copy(t):
+    if t.startswith("&"):
+        return True
+    if t in COPY_PRIMS:
+        return True
+    if t.startswith("Option<") and t.endswith(">"):
+        return is_copy(t[7:-1])
+    if t.startswith("Result<") and t.endswith(">"):
+        return all(is_copy(x) for x in split_args(t[7:-1]))
+    return False
+
+
+def compat(expected, actual):
+    """Loose compatibility: references are auto-dereffed, str/String mix."""
+    e, a = base(expected), base(actual)
+    if e == "?" or a == "?":
+        return True
+    if e == a:
+        return True
+    if e in ("str", "String") and a in ("str", "String"):
+        return True
+    for ctor in ("Vec", "Option"):
+        p = ctor + "<"
+        if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
+            return compat(e[len(p):-1], a[len(p):-1])
+    p = "Result<"
+    if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
+        ee, aa = split_args(e[len(p):-1]), split_args(a[len(p):-1])
+        if len(ee) == 2 and len(aa) == 2:
+            return compat(ee[0], aa[0]) and compat(ee[1], aa[1])
+    return False
+
+
+def unknown(t):
+    return "?" in t
+
+
+def norm_unknown(t, hint):
+    if unknown(t) and hint and not unknown(hint) and compat(hint, t):
+        return hint
+    return t
+
+
+def count_placeholders(fmt):
+    """How many positional args a Rust format string consumes."""
+    n, i, ln = 0, 0, len(fmt)
+    while i < ln:
+        c = fmt[i]
+        if c == "{":
+            if i + 1 < ln and fmt[i + 1] == "{":
+                i += 2
+                continue
+            j = fmt.find("}", i)
+            if j == -1:
+                break
+            n += 1
+            i = j + 1
+        elif c == "}":
+            i += 2 if (i + 1 < ln and fmt[i + 1] == "}") else 1
+        else:
+            i += 1
+    return n
+
+
+# ------------------------------------------------------------------ records
+
+@dataclass
+class Var:
+    type: str
+    mutable: bool = False
+    moved: bool = False
+    moved_at: object = None
+
+
+@dataclass
+class FnInfo:
+    name: str
+    params: list              # list[Param] (self excluded)
+    ret: str
+    self_kind: Optional[str] = None   # None | 'ref' | 'mut' | 'value'
+    target: Optional[str] = None
+    body: object = None
+
+
+@dataclass
+class Borrow:
+    name: str
+    kind: str                 # 'shared' | 'mut'
+    depth: int
+    span: object
+
+
+# ------------------------------------------------------------------ checker
+
+class Checker:
+    def __init__(self, program):
+        self.program = program
+        self.fns = {}          # name -> FnInfo
+        self.methods = {}      # (target, name) -> FnInfo
+        self.assoc = {}        # (target, name) -> FnInfo
+        self.structs = {}      # name -> [(field, type)]
+        self.enums = {}        # name -> {variant: [types] | None}
+        self.fn_info = None
+        self.scopes = []
+        self.borrows = []
+        self.unsafe_depth = 0
+
+    # ---------------------------------------------------------- entrypoint
+    def check(self):
+        self.collect()
+        for fn in self.fns.values():
+            self.check_fn(fn)
+        for fn in self.methods.values():
+            self.check_fn(fn)
+        for fn in self.assoc.values():
+            self.check_fn(fn)
+        return self
+
+    def collect(self):
+        for item in self.program.items:
+            if isinstance(item, A.FnDecl):
+                if item.name in self.fns or item.name in ("Some", "Ok", "Err"):
+                    self.dup_error(item.name, item.span)
+                self.fns[item.name] = FnInfo(
+                    item.name, [p for p in item.params], item.ret, body=item.body)
+            elif isinstance(item, A.StructDecl):
+                self.structs[item.name] = list(item.fields)
+            elif isinstance(item, A.EnumDecl):
+                if item.name in self.enums:
+                    self.dup_error(item.name, item.span)
+                self.enums[item.name] = {v: f for v, f in item.variants}
+            elif isinstance(item, A.ImplBlock):
+                if item.target not in self.structs and item.target not in self.enums:
+                    raise CompileError(
+                        f"cannot find type `{item.target}` in this scope",
+                        code="E0412", span=item.span)
+                for m in item.methods:
+                    has_self = bool(m.params) and m.params[0].name == "self"
+                    if has_self:
+                        st = m.params[0].ty
+                        kind = "ref" if st == "&Self" else ("mut" if st == "&mut Self" else "value")
+                        info = FnInfo(m.name, list(m.params[1:]), m.ret,
+                                      self_kind=kind, target=item.target, body=m.body)
+                    else:
+                        info = FnInfo(m.name, list(m.params), m.ret,
+                                      target=item.target, body=m.body)
+                    key = (item.target, m.name)
+                    table = self.methods if has_self else self.assoc
+                    if key in table or key in (self.methods if not has_self else self.assoc):
+                        self.dup_error(m.name, m.span)
+                    table[key] = info
+
+    def dup_error(self, name, span):
+        raise CompileError(
+            f"the name `{name}` is defined multiple times",
+            code="E0428", span=span,
+            labels=[Label(span, f"`{name}` redefined here", True)])
+
+    # ---------------------------------------------------------- fn checking
+    def check_fn(self, fn):
+        self.fn_info = fn
+        self.scopes = [{}]
+        self.borrows = []
+        self.unsafe_depth = 0
+        if fn.self_kind is not None:
+            self.scopes[0]["self"] = Var(
+                fn.target, mutable=fn.self_kind in ("mut", "value"))
+        for p in fn.params:
+            self.scopes[0][p.name] = Var(p.ty, mutable=p.mutable)
+        tail_t = self.check_block(fn.body)
+        if fn.body.tail is not None:
+            if not compat(fn.ret, tail_t):
+                self.type_mismatch(fn.ret, base(tail_t), fn.body.tail.span)
+        elif fn.ret == "()":
+            pass
+        else:
+            # no tail expression; we do not flow-analyse whether every path
+            # returns. codegen appends `return None` if it gets here.
+            pass
+
+    def lookup(self, name):
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    # ---------------------------------------------------------- diagnostics
+    def type_mismatch(self, expected, found, span, title="mismatched types"):
+        raise CompileError(
+            title, code="E0308",
+            labels=[Label(span, f"expected `{expected}`, found `{found}`", True)])
+
+    def moved_use_error(self, name, var, span, verb="use"):
+        if verb == "use":
+            title = f"use of moved value: `{name}`"
+            used_msg = "value used here after move"
+        else:
+            title = f"borrow of moved value: `{name}`"
+            used_msg = "value borrowed here after move"
+        labels = []
+        if var.moved_at is not None:
+            labels.append(Label(var.moved_at, "value moved here", False))
+        labels.append(Label(span, used_msg, True))
+        raise CompileError(
+            title, code="E0382", labels=labels,
+            note=f"move occurs because `{name}` has type `{var.type}`, which does not implement the `Copy` trait",
+            help="consider cloning the value if the performance cost is acceptable: `...clone()`")
+
+    def no_method(self, name, ty, span):
+        raise CompileError(
+            f"no method named `{name}` found for type `{ty}` in the current scope",
+            code="E0599", span=span)
+
+    # ------------------------------------------------------ move / lifetime
+    def snapshot_moved(self):
+        return [(scope, n, v.moved, v.moved_at)
+                for scope in self.scopes for n, v in scope.items()]
+
+    def restore_moved(self, snap):
+        for scope, n, moved, at in snap:
+            if n in scope:
+                scope[n].moved = moved
+                scope[n].moved_at = at
+
+    def merge_moved(self, snap, a, b):
+        ma = {(id(s), n): (m, at) for s, n, m, at in a}
+        mb = {(id(s), n): (m, at) for s, n, m, at in b}
+        for scope, n, _, _ in snap:
+            if n not in scope:
+                continue
+            key = (id(scope), n)
+            (m1, at1), (m2, at2) = ma.get(key, (False, None)), mb.get(key, (False, None))
+            scope[n].moved = m1 or m2
+            scope[n].moved_at = at1 if m1 else (at2 if m2 else None)
+
+    def move_if_needed(self, e):
+        if not isinstance(e, A.Ident) or e.name == "self":
+            return
+        var = self.lookup(e.name)
+        if var is None or is_copy(var.type):
+            return
+        if var.moved and not self.unsafe_depth:
+            self.moved_use_error(e.name, var, e.span)
+        if self.unsafe_depth:
+            # inside `unsafe`, ownership is your problem. (that is the joke)
+            return
+        active = [b for b in self.borrows if b.name == e.name]
+        if active:
+            b = active[0]
+            raise CompileError(
+                f"cannot move out of `{e.name}` because it is borrowed",
+                code="E0505",
+                labels=[Label(b.span, f"borrow of `{e.name}` occurs here", False),
+                        Label(e.span, f"move out of `{e.name}` occurs here", True)])
+        var.moved = True
+        var.moved_at = e.span
+
+    def borrow_shared(self, name, span):
+        if self.unsafe_depth:
+            return
+        var = self.lookup(name)
+        if var is None:
+            return
+        if var.moved:
+            self.moved_use_error(name, var, span, verb="borrow")
+        for b in self.borrows:
+            if b.name == name and b.kind == "mut":
+                raise CompileError(
+                    f"cannot borrow `{name}` as immutable because it is also borrowed as mutable",
+                    code="E0502",
+                    labels=[Label(b.span, "mutable borrow occurs here", False),
+                            Label(span, "immutable borrow occurs here", True)])
+        self.borrows.append(Borrow(name, "shared", len(self.scopes), span))
+
+    def borrow_mut(self, name, span):
+        if self.unsafe_depth:
+            return
+        var = self.lookup(name)
+        if var is None:
+            return
+        if var.moved:
+            self.moved_use_error(name, var, span, verb="borrow")
+        if not var.mutable:
+            raise CompileError(
+                f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
+                code="E0596",
+                labels=[Label(span, f"cannot borrow `{name}` as mutable", True)],
+                help=f"consider changing this to be mutable: `let mut {name} = ...`")
+        active = [b for b in self.borrows if b.name == name]
+        if active:
+            if any(b.kind == "mut" for b in active):
+                b = next(b for b in active if b.kind == "mut")
+                raise CompileError(
+                    f"cannot borrow `{name}` as mutable more than once at a time",
+                    code="E0499",
+                    labels=[Label(b.span, "first mutable borrow occurs here", False),
+                            Label(span, "second mutable borrow occurs here", True)])
+            b = active[0]
+            raise CompileError(
+                f"cannot borrow `{name}` as mutable because it is also borrowed as immutable",
+                code="E0502",
+                labels=[Label(b.span, "immutable borrow occurs here", False),
+                        Label(span, "mutable borrow occurs here", True)])
+        self.borrows.append(Borrow(name, "mut", len(self.scopes), span))
+
+    def require_mut_borrow(self, recv):
+        """Implicit `&mut` borrow for a mutating method call (temporary)."""
+        if self.unsafe_depth:
+            return
+        root = recv
+        while isinstance(root, A.Field):
+            root = root.recv
+        if isinstance(root, A.Ident) and root.name != "self":
+            name = root.name
+            var = self.lookup(name)
+            if var is None:
+                return
+            if not var.mutable:
+                raise CompileError(
+                    f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
+                    code="E0596",
+                    labels=[Label(recv.span, f"cannot borrow `{name}` as mutable", True)],
+                    help=f"consider changing this to be mutable: `let mut {name} = ...`")
+            active = [b for b in self.borrows if b.name == name]
+            for b in active:
+                if b.kind == "mut":
+                    raise CompileError(
+                        f"cannot borrow `{name}` as mutable more than once at a time",
+                        code="E0499",
+                        labels=[Label(b.span, "first mutable borrow occurs here", False),
+                                Label(recv.span, "second mutable borrow occurs here", True)])
+            for b in active:
+                raise CompileError(
+                    f"cannot borrow `{name}` as mutable because it is also borrowed as immutable",
+                    code="E0502",
+                    labels=[Label(b.span, "immutable borrow occurs here", False),
+                            Label(recv.span, "mutable borrow occurs here", True)])
+
+    # --------------------------------------------------------------- blocks
+    def check_block(self, block):
+        self.scopes.append({})
+        depth = len(self.scopes)
+        try:
+            for s in block.stmts:
+                self.check_stmt(s)
+            if block.tail is not None:
+                return self.check_expr(block.tail)
+            return "()"
+        finally:
+            self.borrows = [b for b in self.borrows if b.depth < depth]
+            self.scopes.pop()
+
+    def check_loop_body(self, body):
+        snap = self.snapshot_moved()
+        self.check_block(body)
+        self.restore_moved(snap)
+
+    # ----------------------------------------------------------- statements
+    def check_stmt(self, s):
+        if isinstance(s, A.Let):
+            self.check_let(s)
+        elif isinstance(s, A.ExprStmt):
+            self.check_expr(s.expr)
+        elif isinstance(s, A.Return):
+            self.check_return(s)
+        elif isinstance(s, A.While):
+            self.check_while(s)
+        elif isinstance(s, A.Loop):
+            self.check_loop_body(s.body)
+        elif isinstance(s, A.For):
+            self.check_for(s)
+        elif isinstance(s, (A.Break, A.Continue)):
+            pass
+        elif isinstance(s, A.UnsafeStmt):
+            self.unsafe_depth += 1
+            try:
+                self.check_block(s.body)
+            finally:
+                self.unsafe_depth -= 1
+        else:
+            raise CompileError(f"unsupported statement: {type(s).__name__}", span=getattr(s, "span", None))
+
+    def check_let(self, s):
+        hint = s.ty
+        t = self.check_expr(s.value, hint=hint)
+        if hint is not None:
+            if not compat(hint, t):
+                self.type_mismatch(hint, base(t), s.value.span)
+            t = hint
+        else:
+            t = norm_unknown(t, hint)
+            if unknown(t):
+                raise CompileError(
+                    "type annotations needed", code="E0282", span=s.span,
+                    labels=[Label(s.span, "cannot infer type", True)],
+                    help=f"add a type annotation: `let {s.name}: i64 = ...`")
+        self.move_if_needed(s.value)
+        self.scopes[-1][s.name] = Var(t, s.mutable)
+
+    def check_return(self, s):
+        ret = self.fn_info.ret
+        if s.expr is None:
+            if ret != "()":
+                self.type_mismatch(ret, "()", s.span)
+            return
+        t = self.check_expr(s.expr)
+        if not compat(ret, t):
+            self.type_mismatch(ret, base(t), s.expr.span)
+        self.move_if_needed(s.expr)
+
+    def check_while(self, s):
+        t = self.check_expr(s.cond)
+        if base(t) != "bool":
+            self.type_mismatch("bool", base(t), s.cond.span)
+        self.check_loop_body(s.body)
+
+    def check_for(self, s):
+        it = s.iter
+        elem = None
+        marker = len(self.borrows)
+        if isinstance(it, A.Range):
+            a = self.check_expr(it.start)
+            b = self.check_expr(it.end)
+            if base(a) != "i64":
+                self.type_mismatch("i64", base(a), it.start.span)
+            if base(b) != "i64":
+                self.type_mismatch("i64", base(b), it.end.span)
+            elem = "i64"
+        elif isinstance(it, A.Unary) and it.op in ("&", "&mut"):
+            inner = it.expr
+            if isinstance(inner, A.Ident):
+                if it.op == "&":
+                    self.borrow_shared(inner.name, it.span)
+                else:
+                    self.borrow_mut(inner.name, it.span)
+            bt = base(self.check_expr(inner))
+            elem = self._iter_elem(bt, it.span)
+        else:
+            t = self.check_expr(it)
+            bt = base(t)
+            elem = self._iter_elem(bt, it.span)
+            if bt.startswith("Vec<") or bt == "String":
+                self.move_if_needed(it)
+        self.scopes.append({s.var: Var(elem, False)})
+        try:
+            snap = self.snapshot_moved()
+            self.check_block(s.body)
+            self.restore_moved(snap)
+        finally:
+            self.scopes.pop()
+            del self.borrows[marker:]
+
+    def _iter_elem(self, bt, span):
+        if bt.startswith("Vec<") and bt.endswith(">"):
+            return bt[4:-1]
+        if bt in ("str", "String"):
+            return "str"
+        if bt.startswith("Iter<") and bt.endswith(">"):
+            return bt[5:-1]
+        if bt == "Chars":
+            return "str"
+        raise CompileError(
+            f"`{bt}` is not an iterator", code="E0277", span=span,
+            note="this toy iterates over ranges, Vec<T>, strings, &v, v.iter() and v.chars()")
+
+    # ---------------------------------------------------------- expressions
+    def check_expr(self, e, hint=None):
+        t = self._check_expr(e, hint)
+        e.ty = t
+        return t
+
+    def _check_expr(self, e, hint=None):
+        if isinstance(e, A.IntLit):
+            return "i64"
+        if isinstance(e, A.FloatLit):
+            return "f64"
+        if isinstance(e, A.StrLit):
+            return "str"
+        if isinstance(e, A.BoolLit):
+            return "bool"
+        if isinstance(e, A.Ident):
+            return self._check_ident(e)
+        if isinstance(e, A.Path):
+            return self._check_path(e)
+        if isinstance(e, A.Unary):
+            return self._check_unary(e)
+        if isinstance(e, A.Binary):
+            return self._check_binary(e)
+        if isinstance(e, A.Call):
+            return self._check_call(e)
+        if isinstance(e, A.MethodCall):
+            return self._check_method(e)
+        if isinstance(e, A.Field):
+            return self._check_field(e)
+        if isinstance(e, A.Index):
+            return self._check_index(e)
+        if isinstance(e, A.Macro):
+            return self._check_macro(e)
+        if isinstance(e, A.StructLit):
+            return self._check_struct_lit(e)
+        if isinstance(e, A.IfExpr):
+            return self._check_if(e)
+        if isinstance(e, A.MatchExpr):
+            return self._check_match(e)
+        if isinstance(e, A.Assign):
+            return self._check_assign(e)
+        if isinstance(e, A.Range):
+            raise CompileError(
+                "range expressions are only supported as the iterable of a `for` loop in this toy",
+                span=e.span)
+        raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
+
+    def _check_ident(self, e):
+        var = self.lookup(e.name)
+        if var is not None:
+            if var.moved and not self.unsafe_depth:
+                self.moved_use_error(e.name, var, e.span)
+            return var.type
+        if e.name == "None":
+            return "Option<?>"
+        if e.name == "self":
+            raise CompileError("`self` is only available inside methods", code="E0424", span=e.span)
+        raise CompileError(
+            f"cannot find value `{e.name}` in this scope", code="E0425",
+            span=e.span, labels=[Label(e.span, "not found in this scope", True)])
+
+    def _check_path(self, e):
+        parts = e.parts
+        if len(parts) == 2 and parts[0] in self.enums:
+            variants = self.enums[parts[0]]
+            if parts[1] not in variants:
+                raise CompileError(
+                    f"no variant named `{parts[1]}` found for enum `{parts[0]}`",
+                    code="E0599", span=e.span)
+            if variants[parts[1]] is not None:
+                n = len(variants[parts[1]])
+                raise CompileError(
+                    f"enum variant `{parts[0]}::{parts[1]}` takes {n} field{'s' if n != 1 else ''}, not zero",
+                    code="E0061", span=e.span)
+            return parts[0]
+        raise CompileError(
+            f"cannot find value `{'::'.join(parts)}` in this scope",
+            code="E0425", span=e.span)
+
+    def _check_unary(self, e):
+        op = e.op
+        if op == "-":
+            t = base(self.check_expr(e.expr))
+            if t not in ("i64", "f64"):
+                self.type_mismatch("i64", t, e.expr.span)
+            return t
+        if op == "!":
+            t = base(self.check_expr(e.expr))
+            if t != "bool":
+                self.type_mismatch("bool", t, e.expr.span)
+            return "bool"
+        if op == "*":
+            t = self.check_expr(e.expr)
+            if t.startswith("&mut "):
+                return t[5:]
+            if t.startswith("&"):
+                return t[1:]
+            raise CompileError(f"type `{t}` cannot be dereferenced", code="E0614", span=e.span)
+        if op == "&":
+            inner = e.expr
+            if isinstance(inner, A.Ident):
+                var = self.lookup(inner.name)
+                if var is None:
+                    raise CompileError(f"cannot find value `{inner.name}` in this scope",
+                                       code="E0425", span=inner.span)
+                self.borrow_shared(inner.name, e.span)
+                return "&" + var.type
+            return "&" + base(self.check_expr(inner))
+        if op == "&mut":
+            inner = e.expr
+            if isinstance(inner, A.Ident):
+                var = self.lookup(inner.name)
+                if var is None:
+                    raise CompileError(f"cannot find value `{inner.name}` in this scope",
+                                       code="E0425", span=inner.span)
+                self.borrow_mut(inner.name, e.span)
+                return "&mut " + var.type
+            return "&mut " + base(self.check_expr(inner))
+        raise CompileError(f"unsupported unary operator `{op}`")
+
+    def _check_binary(self, e):
+        op = e.op
+        lt = base(self.check_expr(e.left))
+        rt = base(self.check_expr(e.right))
+        if op in ("+", "-", "*", "/", "%"):
+            if op == "+" and lt in ("String", "str") and rt in ("String", "str"):
+                return "String"
+            if lt == rt and lt in ("i64", "f64"):
+                return lt
+            self.type_mismatch(lt, rt, e.right.span)
+        if op in ("==", "!="):
+            if compat(lt, rt) or compat(rt, lt):
+                return "bool"
+            self.type_mismatch(lt, rt, e.right.span)
+        if op in ("<", ">", "<=", ">="):
+            if (lt == rt and lt in ("i64", "f64")) or (lt in ("str", "String") and rt in ("str", "String")):
+                return "bool"
+            self.type_mismatch(lt, rt, e.right.span)
+        if op in ("&&", "||"):
+            if lt != "bool":
+                self.type_mismatch("bool", lt, e.left.span)
+            if rt != "bool":
+                self.type_mismatch("bool", rt, e.right.span)
+            return "bool"
+        raise CompileError(f"unsupported binary operator `{op}`")
+
+    def _check_call(self, e):
+        # borrows created by call arguments are temporaries: they end with the call
+        marker = len(self.borrows)
+        try:
+            return self._check_call_inner(e)
+        finally:
+            del self.borrows[marker:]
+
+    def _check_call_inner(self, e):
+        callee, args = e.callee, e.args
+        if isinstance(callee, A.Ident):
+            name = callee.name
+            if name == "Some":
+                self._arity(1, args, e, "this function")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "some"
+                return f"Option<{t}>"
+            if name == "Ok":
+                self._arity(1, args, e, "this function")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "ok"
+                return f"Result<{t},?>"
+            if name == "Err":
+                self._arity(1, args, e, "this function")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "err"
+                return f"Result<?,{t}>"
+            fn = self.fns.get(name)
+            if fn is None:
+                raise CompileError(
+                    f"cannot find function `{name}` in this scope", code="E0425", span=callee.span)
+            self._check_call_args(fn, args, e)
+            e.call_kind = "fn"
+            return fn.ret
+        if isinstance(callee, A.Path):
+            parts = callee.parts
+            if parts == ["String", "from"]:
+                self._arity(1, args, e, "function `String::from`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "string_from"
+                return "String"
+            if parts == ["Vec", "new"]:
+                self._arity(0, args, e, "function `Vec::new`")
+                e.call_kind = "vec_new"
+                return "Vec<?>"
+            if parts == ["Vec", "with_capacity"]:
+                self._arity(1, args, e, "function `Vec::with_capacity`")
+                t = base(self.check_expr(args[0]))
+                if t != "i64":
+                    self.type_mismatch("i64", t, args[0].span)
+                e.call_kind = "vec_new"
+                return "Vec<?>"
+            if len(parts) == 2 and parts[0] in self.enums:
+                en, vn = parts
+                variants = self.enums[en]
+                if vn not in variants:
+                    raise CompileError(
+                        f"no variant named `{vn}` found for enum `{en}`", code="E0599", span=callee.span)
+                fts = variants[vn] or []
+                self._arity(len(fts), args, e, f"enum variant `{en}::{vn}`")
+                for ft, a in zip(fts, args):
+                    t = self.check_expr(a)
+                    if not compat(ft, t):
+                        self.type_mismatch(ft, base(t), a.span)
+                    self.move_if_needed(a)
+                e.call_kind = "enum_variant"
+                return en
+            if len(parts) == 2 and (parts[0], parts[1]) in self.assoc:
+                fn = self.assoc[(parts[0], parts[1])]
+                self._check_call_args(fn, args, e)
+                e.call_kind = "assoc"
+                return fn.ret
+            raise CompileError(
+                f"cannot find function `{'::'.join(parts)}` in this scope",
+                code="E0425", span=callee.span)
+        self.check_expr(callee)
+        raise CompileError("this expression is not callable", code="E0618", span=e.span)
+
+    def _arity(self, expected, args, e, what):
+        if len(args) != expected:
+            was = "was" if len(args) == 1 else "were"
+            supplied = len(args)
+            raise CompileError(
+                f"{what} takes {expected} argument{'s' if expected != 1 else ''} but {supplied} {was} supplied",
+                code="E0061", span=e.span,
+                labels=[Label(e.span, f"expected {expected} argument{'s' if expected != 1 else ''}, found {supplied}", True)])
+
+    def _check_call_args(self, fn, args, e):
+        if len(args) != len(fn.params):
+            self._arity(len(fn.params), args, e, f"function `{fn.name}`")
+        for p, a in zip(fn.params, args):
+            t = self.check_expr(a)
+            if not compat(p.ty, t):
+                self.type_mismatch(p.ty, base(t), a.span)
+            if not p.ty.startswith("&"):
+                self.move_if_needed(a)
+
+    def _check_method(self, e):
+        marker = len(self.borrows)
+        try:
+            return self._check_method_inner(e)
+        finally:
+            del self.borrows[marker:]
+
+    def _check_method_inner(self, e):
+        recv, name, args = e.recv, e.name, e.args
+        rt = base(self.check_expr(recv))
+        if (rt, name) in self.methods:
+            fn = self.methods[(rt, name)]
+            if fn.self_kind == "mut":
+                self.require_mut_borrow(recv)
+            self._check_call_args(fn, args, e)
+            e.call_kind = "method"
+            return fn.ret
+        if rt in self.structs or rt in self.enums:
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        if rt.startswith("Vec<") and rt.endswith(">"):
+            elem = rt[4:-1]
+            if name == "push":
+                self._arity(1, args, e, "method `push`")
+                self.require_mut_borrow(recv)
+                t = self.check_expr(args[0])
+                if not compat(elem, t):
+                    self.type_mismatch(elem, base(t), args[0].span)
+                self.move_if_needed(args[0])
+                return "()"
+            if name == "len":
+                self._arity(0, args, e, "method `len`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "is_empty":
+                self._arity(0, args, e, "method `is_empty`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "pop":
+                self._arity(0, args, e, "method `pop`")
+                self.require_mut_borrow(recv)
+                return f"Option<{elem}>"
+            if name == "clear":
+                self._arity(0, args, e, "method `clear`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return "()"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            if name == "iter":
+                self._arity(0, args, e, "method `iter`")
+                e.call_kind = "builtin"
+                return f"Iter<{elem}>"
+            self.no_method(name, rt, e.span)
+
+        if rt in ("String", "str"):
+            if name == "len":
+                self._arity(0, args, e, "method `len`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "is_empty":
+                self._arity(0, args, e, "method `is_empty`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            if name == "chars":
+                self._arity(0, args, e, "method `chars`")
+                e.call_kind = "builtin"
+                return "Chars"
+            if name == "push_str" and rt == "String":
+                self._arity(1, args, e, "method `push_str`")
+                self.require_mut_borrow(recv)
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                return "()"
+            self.no_method(name, rt, e.span)
+
+        if rt in ("i64", "f64", "bool"):
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        if rt.startswith("Option<") and rt.endswith(">"):
+            inner = rt[7:-1]
+            if name == "unwrap":
+                self._arity(0, args, e, "method `unwrap`")
+                return inner
+            if name == "unwrap_or":
+                self._arity(1, args, e, "method `unwrap_or`")
+                t = self.check_expr(args[0])
+                if not compat(inner, t):
+                    self.type_mismatch(inner, base(t), args[0].span)
+                self.move_if_needed(args[0])
+                return inner
+            if name in ("is_some", "is_none"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        if rt.startswith("Result<") and rt.endswith(">"):
+            parts = split_args(rt[7:-1])
+            ok_t = parts[0] if parts else "?"
+            if name == "unwrap":
+                self._arity(0, args, e, "method `unwrap`")
+                return ok_t
+            if name == "unwrap_or":
+                self._arity(1, args, e, "method `unwrap_or`")
+                t = self.check_expr(args[0])
+                if not compat(ok_t, t):
+                    self.type_mismatch(ok_t, base(t), args[0].span)
+                self.move_if_needed(args[0])
+                return ok_t
+            if name in ("is_ok", "is_err"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        self.no_method(name, rt, e.span)
+
+    def _check_field(self, e):
+        rt = base(self.check_expr(e.recv))
+        fields = self.structs.get(rt)
+        if fields is None:
+            raise CompileError(
+                f"no field `{e.name}` on type `{rt}`", code="E0609", span=e.span)
+        for fname, fty in fields:
+            if fname == e.name:
+                return fty
+        avail = ", ".join(f"`{f}`" for f, _ in fields)
+        raise CompileError(
+            f"no field `{e.name}` on type `{rt}`", code="E0609", span=e.span,
+            note=f"available fields: {avail}" if avail else None)
+
+    def _check_index(self, e):
+        rt = base(self.check_expr(e.recv))
+        it = base(self.check_expr(e.index))
+        if not (rt.startswith("Vec<") and rt.endswith(">")):
+            raise CompileError(
+                f"type `{rt}` cannot be indexed (only `Vec<T>` supports indexing in this toy)",
+                span=e.span)
+        if it != "i64":
+            self.type_mismatch("i64", it, e.index.span)
+        return rt[4:-1]
+
+    def _check_macro(self, e):
+        marker = len(self.borrows)
+        try:
+            return self._check_macro_inner(e)
+        finally:
+            del self.borrows[marker:]
+
+    def _check_macro_inner(self, e):
+        name = e.name
+        if name in ("println", "print", "format", "panic", "unreachable"):
+            fmt = e.fmt or ""
+            for a in e.args:
+                self.check_expr(a)      # no moves: formatting borrows its args
+            slots = count_placeholders(fmt)
+            if slots != len(e.args):
+                was = "was" if len(e.args) == 1 else "were"
+                raise CompileError(
+                    f"{slots} positional argument{'s' if slots != 1 else ''} in format string, "
+                    f"but there {was} {len(e.args)} argument{'s' if len(e.args) != 1 else ''}",
+                    span=e.span)
+            if name == "format":
+                return "String"
+            return "()"
+        if name == "vec":
+            if e.repeat:
+                if len(e.args) != 2:
+                    raise CompileError("malformed `vec![value; count]`", span=e.span)
+                vt = self.check_expr(e.args[0])
+                self.move_if_needed(e.args[0])
+                nt = base(self.check_expr(e.args[1]))
+                if nt != "i64":
+                    self.type_mismatch("i64", nt, e.args[1].span)
+                return f"Vec<{vt}>"
+            if not e.args:
+                return "Vec<?>"
+            ts = [self.check_expr(a) for a in e.args]
+            first = ts[0]
+            for a, t in zip(e.args[1:], ts[1:]):
+                if not compat(first, t):
+                    self.type_mismatch(first, base(t), a.span)
+            for a in e.args:
+                self.move_if_needed(a)
+            return f"Vec<{first}>"
+        raise CompileError(f"cannot find macro `{name}!` in this scope", span=e.span)
+
+    def _check_struct_lit(self, e):
+        fields_def = self.structs.get(e.name)
+        if fields_def is None:
+            raise CompileError(
+                f"cannot find struct, variant or union type `{e.name}` in this scope",
+                code="E0422", span=e.span)
+        defmap = dict(fields_def)
+        seen = {}
+        for fname, fexpr in e.fields:
+            if fname not in defmap:
+                raise CompileError(
+                    f"struct `{e.name}` has no field named `{fname}`",
+                    code="E0560", span=getattr(fexpr, "span", e.span))
+            if fname in seen:
+                raise CompileError(
+                    f"field `{fname}` specified more than once", code="E0062", span=fexpr.span)
+            t = self.check_expr(fexpr)
+            if not compat(defmap[fname], t):
+                self.type_mismatch(defmap[fname], base(t), fexpr.span)
+            self.move_if_needed(fexpr)
+            seen[fname] = t
+        missing = [f for f, _ in fields_def if f not in seen]
+        if missing:
+            names = ", ".join(f"`{m}`" for m in missing)
+            raise CompileError(
+                f"missing field{'s' if len(missing) != 1 else ''} {names} in initializer of `{e.name}`",
+                code="E0063", span=e.span,
+                labels=[Label(e.span, f"missing field{'s' if len(missing) != 1 else ''} {names}", True)])
+        return e.name
+
+    def _check_if(self, e):
+        ct = base(self.check_expr(e.cond))
+        if ct != "bool":
+            self.type_mismatch("bool", ct, e.cond.span)
+        snap = self.snapshot_moved()
+        then_t = self.check_block(e.then)
+        then_snap = self.snapshot_moved()
+        self.restore_moved(snap)
+        if e.els is not None:
+            els_t = self.check_block(e.els)
+            els_snap = self.snapshot_moved()
+            self.merge_moved(snap, then_snap, els_snap)
+        else:
+            els_t = "()"
+            self.merge_moved(snap, then_snap, snap)
+        if e.els is None:
+            if then_t != "()":
+                raise CompileError(
+                    "`if` may be missing an `else` clause", code="E0317", span=e.span,
+                    labels=[Label(e.span, f"expected `()`, found `{base(then_t)}`", True),
+                            Label(e.span, "`if` expressions without `else` evaluate to `()`", False)],
+                    help="add an `else` clause, or turn the tail expression into a statement with `;`")
+            return "()"
+        if then_t == "()" and els_t == "()":
+            return "()"
+        if then_t == "()" or els_t == "()":
+            bad_span = e.els.span if then_t != "()" else e.then.span
+            exp, found = (then_t, els_t) if then_t != "()" else (els_t, then_t)
+            raise CompileError(
+                "`if` and `else` have incompatible types", code="E0308",
+                labels=[Label(e.then.span, f"expected `{base(exp)}`, found `{base(then_t)}`", False),
+                        Label(e.els.span, f"expected `{base(exp)}`, found `{base(els_t)}`", False)],
+                span=bad_span)
+        if compat(then_t, els_t):
+            return then_t
+        if compat(els_t, then_t):
+            return els_t
+        raise CompileError(
+            "`if` and `else` have incompatible types", code="E0308", span=e.span,
+            labels=[Label(e.then.span, f"expected `{base(then_t)}`, found `{base(els_t)}`", False)])
+
+    def _check_match(self, e):
+        st = base(self.check_expr(e.scrut))
+        if st in self.enums:
+            expected = set(self.enums[st].keys())
+        elif st == "bool":
+            expected = {"true", "false"}
+        elif st.startswith("Option<"):
+            expected = {"Some", "None"}
+        elif st.startswith("Result<"):
+            expected = {"Ok", "Err"}
+        else:
+            expected = None
+        covered = set()
+        has_wild = False
+        arm_types = []
+        for arm in e.arms:
+            self.scopes.append({})
+            try:
+                refutable, key = self._check_pattern(arm.pattern, st)
+                if not refutable:
+                    has_wild = True
+                elif key is not None:
+                    covered.add(key)
+                t = self.check_block(arm.body)
+                arm_types.append((t, arm.body.span))
+            finally:
+                self.scopes.pop()
+        if not has_wild:
+            if expected is None:
+                raise CompileError(
+                    f"non-exhaustive patterns: `_` not covered", code="E0004", span=e.span,
+                    labels=[Label(e.span, "`_` not covered", True)],
+                    note=f"the type `{st}` has more possible values than this toy can enumerate; add a `_` arm")
+            missing = sorted(expected - covered)
+            if missing:
+                names = ", ".join(f"`{m}`" for m in missing)
+                raise CompileError(
+                    f"non-exhaustive patterns: {names} not covered", code="E0004",
+                    span=e.span,
+                    labels=[Label(e.span, f"`{missing[0]}` not covered", True)])
+        if not arm_types or all(t == "()" for t, _ in arm_types):
+            return "()"
+        first = next(t for t, _ in arm_types if t != "()")
+        for t, sp in arm_types:
+            if t == "()" or not (compat(first, t) or compat(t, first)):
+                raise CompileError(
+                    "`match` arms have incompatible types", code="E0308", span=sp,
+                    labels=[Label(sp, f"expected `{base(first)}`, found `{base(t)}`", True)])
+        return first
+
+    def _check_pattern(self, pat, st):
+        """Returns (refutable, coverage_key). Binds variables to current scope."""
+        if isinstance(pat, A.PatWild):
+            return False, None
+        if isinstance(pat, A.PatIdent):
+            self.scopes[-1][pat.name] = Var(st, False)
+            return False, None
+        if isinstance(pat, A.PatLit):
+            exp = {"int": "i64", "str": "str", "bool": "bool"}[pat.kind]
+            if not compat(exp, st):
+                self.type_mismatch(exp, base(st), pat.span)
+            if pat.kind == "bool":
+                return True, ("true" if pat.value else "false")
+            return True, ("lit", pat.kind, pat.value)
+        if isinstance(pat, A.PatPath):
+            parts = pat.parts
+            if parts == ["None"]:
+                if not st.startswith("Option<"):
+                    self.type_mismatch("Option<_>", base(st), pat.span)
+                if pat.sub:
+                    raise CompileError("`None` takes no fields", span=pat.span)
+                return True, "None"
+            if parts == ["Some"]:
+                if not (st.startswith("Option<") and st.endswith(">")):
+                    self.type_mismatch("Option<_>", base(st), pat.span)
+                if len(pat.sub) != 1:
+                    raise CompileError("`Some` takes 1 field", code="E0023", span=pat.span)
+                self._bind_sub(pat.sub[0], st[7:-1])
+                return True, "Some"
+            if parts == ["Ok"]:
+                if not (st.startswith("Result<") and st.endswith(">")):
+                    self.type_mismatch("Result<_,_>", base(st), pat.span)
+                if len(pat.sub) != 1:
+                    raise CompileError("`Ok` takes 1 field", code="E0023", span=pat.span)
+                self._bind_sub(pat.sub[0], split_args(st[7:-1])[0])
+                return True, "Ok"
+            if parts == ["Err"]:
+                if not (st.startswith("Result<") and st.endswith(">")):
+                    self.type_mismatch("Result<_,_>", base(st), pat.span)
+                if len(pat.sub) != 1:
+                    raise CompileError("`Err` takes 1 field", code="E0023", span=pat.span)
+                self._bind_sub(pat.sub[0], split_args(st[7:-1])[1])
+                return True, "Err"
+            if len(parts) == 2 and parts[0] in self.enums:
+                if st != parts[0]:
+                    self.type_mismatch(st, parts[0], pat.span)
+                variants = self.enums[st]
+                vn = parts[1]
+                if vn not in variants:
+                    raise CompileError(
+                        f"no variant named `{vn}` found for enum `{st}`", code="E0599", span=pat.span)
+                fts = variants[vn]
+                if fts is None:
+                    if pat.sub:
+                        raise CompileError(
+                            f"variant `{st}::{vn}` has no fields", code="E0023", span=pat.span)
+                    return True, vn
+                if len(pat.sub) != len(fts):
+                    raise CompileError(
+                        f"this pattern has {len(pat.sub)} field{'s' if len(pat.sub) != 1 else ''}, "
+                        f"but variant `{st}::{vn}` has {len(fts)} field{'s' if len(fts) != 1 else ''}",
+                        code="E0023", span=pat.span)
+                for sub, ft in zip(pat.sub, fts):
+                    self._bind_sub(sub, ft)
+                return True, vn
+            raise CompileError(
+                f"cannot find path `{'::'.join(parts)}` in this scope", code="E0433", span=pat.span)
+        raise CompileError(f"unsupported pattern: {type(pat).__name__}", span=getattr(pat, "span", None))
+
+    def _bind_sub(self, sub, ty):
+        if isinstance(sub, A.PatWild):
+            return
+        if isinstance(sub, A.PatIdent):
+            self.scopes[-1][sub.name] = Var(ty, False)
+            return
+        if isinstance(sub, A.PatLit):
+            exp = {"int": "i64", "str": "str", "bool": "bool"}[sub.kind]
+            if not compat(exp, ty):
+                self.type_mismatch(exp, base(ty), sub.span)
+            return
+        if isinstance(sub, A.PatPath):
+            # nested destructuring not supported in this toy
+            raise CompileError(
+                "nested patterns like `Some(Some(x))` are not supported in this toy",
+                span=sub.span)
+        raise CompileError("unsupported sub-pattern", span=getattr(sub, "span", None))
+
+    def _check_assign(self, e):
+        place, value = e.place, e.value
+        if isinstance(place, A.Ident):
+            var = self.lookup(place.name)
+            if var is None:
+                raise CompileError(
+                    f"cannot find value `{place.name}` in this scope", code="E0425", span=place.span)
+            if not var.mutable:
+                raise CompileError(
+                    f"cannot assign twice to immutable variable `{place.name}`",
+                    code="E0384", span=place.span,
+                    labels=[Label(place.span, "cannot assign twice to immutable variable", True)],
+                    help=f"consider changing this to be mutable: `let mut {place.name} = ...`")
+            if not self.unsafe_depth:
+                for b in self.borrows:
+                    if b.name == place.name:
+                        raise CompileError(
+                            f"cannot assign to `{place.name}` because it is borrowed",
+                            code="E0506",
+                            labels=[Label(b.span, f"borrow of `{place.name}` occurs here", False),
+                                    Label(place.span, f"assignment to borrowed `{place.name}` occurs here", True)])
+            vt = self.check_expr(value)
+            if not compat(var.type, vt):
+                self.type_mismatch(var.type, base(vt), value.span)
+            self.move_if_needed(value)
+            var.moved = False
+            var.moved_at = None
+            return "()"
+        if isinstance(place, A.Field):
+            rt = base(self.check_expr(place.recv))
+            fields = self.structs.get(rt)
+            fty = None
+            if fields is not None:
+                for fn, ft in fields:
+                    if fn == place.name:
+                        fty = ft
+            if fty is None:
+                raise CompileError(
+                    f"no field `{place.name}` on type `{rt}`", code="E0609", span=place.span)
+            root = place.recv
+            while isinstance(root, A.Field):
+                root = root.recv
+            if isinstance(root, A.Ident):
+                v = self.lookup(root.name)
+                if v is not None and not v.mutable:
+                    raise CompileError(
+                        f"cannot assign to `{root.name}.{place.name}`, as `{root.name}` is not declared as mutable",
+                        code="E0594", span=place.span,
+                        labels=[Label(place.span, "cannot assign to this expression", True)],
+                        help=f"consider changing this to be mutable: `let mut {root.name} = ...`")
+            vt = self.check_expr(value)
+            if not compat(fty, vt):
+                self.type_mismatch(fty, base(vt), value.span)
+            self.move_if_needed(value)
+            return "()"
+        if isinstance(place, A.Index):
+            rt = base(self.check_expr(place.recv))
+            it = base(self.check_expr(place.index))
+            if not (rt.startswith("Vec<") and rt.endswith(">")):
+                raise CompileError(
+                    f"type `{rt}` cannot be indexed (only `Vec<T>` supports indexing in this toy)",
+                    span=place.span)
+            if it != "i64":
+                self.type_mismatch("i64", it, place.index.span)
+            root = place.recv
+            if isinstance(root, A.Ident):
+                v = self.lookup(root.name)
+                if v is not None and not v.mutable:
+                    raise CompileError(
+                        f"cannot borrow `{root.name}` as mutable, as it is not declared as mutable",
+                        code="E0596", span=place.span)
+            elem = rt[4:-1]
+            vt = self.check_expr(value)
+            if not compat(elem, vt):
+                self.type_mismatch(elem, base(vt), value.span)
+            self.move_if_needed(value)
+            return "()"
+        raise CompileError("invalid left-hand side of an assignment", span=getattr(place, "span", None))

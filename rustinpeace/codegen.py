@@ -1,0 +1,634 @@
+"""Code generator: lowers a checked rustinpeace AST into a self-contained .py.
+
+The output is what a "real" Rust compiler would call the binary: a Python file
+under target/debug/<name>.py. CPython is the backend. (The only backend that
+matters, obviously.)
+"""
+import builtins
+import keyword
+
+from . import ast_nodes as A
+from .checker import base
+from .diagnostics import CompileError
+from .runtime_source import RUNTIME
+
+_PY_TYPES = {
+    "i64": "int",
+    "f64": "float",
+    "bool": "bool",
+    "String": "str",
+    "str": "str",
+    "()": "None",
+}
+
+
+def sanitize(name):
+    if name in keyword.kwlist or hasattr(builtins, name) or name.startswith("_rp_"):
+        return name + "_"
+    return name
+
+
+def py_type(t):
+    t = base(t)
+    if t in _PY_TYPES:
+        return _PY_TYPES[t]
+    if t.startswith("Vec<"):
+        return "list"
+    return None
+
+
+class CodeGen:
+    def __init__(self, program):
+        self.program = program
+        self.lines = []
+        self.ind = 0
+        self.scopes = []
+        self.tmp = 0
+        self.ret_stack = []
+        self.fn_py = {}
+        self.struct_py = {}
+        self.enum_py = {}
+        self.variant_cls = {}
+        self.assoc_py = {}
+        self.has_main = False
+
+    # ------------------------------------------------------------- helpers
+    def emit(self, s):
+        self.lines.append("    " * self.ind + s)
+
+    def fresh(self, base_="t"):
+        self.tmp += 1
+        return f"_rp_{base_}{self.tmp}"
+
+    def push_scope(self):
+        self.scopes.append({})
+
+    def pop_scope(self):
+        self.scopes.pop()
+
+    def declare(self, name):
+        cur = self.scopes[-1]
+        if name in cur:
+            return cur[name]
+        py = sanitize(name)
+        used = set()
+        for s in self.scopes:
+            used.update(s.values())
+        base_name = py
+        n = 1
+        while py in used:
+            py = f"{base_name}_{n}"
+            n += 1
+        cur[name] = py
+        return py
+
+    def lookup(self, name):
+        for s in reversed(self.scopes):
+            if name in s:
+                return s[name]
+        raise CompileError(
+            f"internal codegen error: name `{name}` was not declared (please report, slowly)")
+
+    # ---------------------------------------------------------- entrypoint
+    def gen(self):
+        self.lines.append(RUNTIME.strip("\n"))
+        self.lines.append("")
+        for item in self.program.items:
+            if isinstance(item, A.FnDecl):
+                self.fn_py[item.name] = sanitize(item.name)
+                if item.name == "main":
+                    self.has_main = True
+        for item in self.program.items:
+            if isinstance(item, A.StructDecl):
+                self.gen_struct(item)
+            elif isinstance(item, A.EnumDecl):
+                self.gen_enum(item)
+        for item in self.program.items:
+            if isinstance(item, A.ImplBlock):
+                self.gen_impl(item)
+        for item in self.program.items:
+            if isinstance(item, A.FnDecl):
+                self.gen_fn(item)
+        if self.has_main:
+            self.lines.append("")
+            self.lines.append('if __name__ == "__main__":')
+            self.lines.append(f"    {self.fn_py['main']}()")
+        return "\n".join(self.lines) + "\n"
+
+    # ------------------------------------------------------------- classes
+    def gen_struct(self, item):
+        cls = self.struct_py[item.name] = sanitize(item.name)
+        fields = [(f, sanitize(f)) for f, _ in item.fields]
+        self.emit(f"class {cls}:")
+        self.ind += 1
+        if fields:
+            slots = ", ".join(f'"{pyf}"' for _, pyf in fields)
+            if len(fields) == 1:
+                slots += ","
+            self.emit(f"__slots__ = ({slots})")
+            params = ", ".join(pyf for _, pyf in fields)
+            self.emit(f"def __init__(self, {params}):")
+            self.ind += 1
+            for _, pyf in fields:
+                self.emit(f"self.{pyf} = {pyf}")
+            self.ind -= 1
+        else:
+            self.emit("__slots__ = ()")
+            self.emit("def __init__(self):")
+            self.ind += 1
+            self.emit("pass")
+            self.ind -= 1
+        self.emit("def __repr__(self):")
+        self.ind += 1
+        if fields:
+            pieces = []
+            for i, (rf, pyf) in enumerate(fields):
+                pieces.append(repr(rf + ": "))
+                pieces.append(f"_rp_debug(self.{pyf})")
+                if i < len(fields) - 1:
+                    pieces.append(repr(", "))
+            self.emit("return " + repr(item.name + " { ") + " + "
+                      + " + ".join(pieces) + " + " + repr(" }"))
+        else:
+            self.emit(f"return {item.name!r}")
+        self.ind -= 1
+        self.ind -= 1
+        self.emit("")
+
+    def gen_enum(self, item):
+        cls = self.enum_py[item.name] = sanitize(item.name)
+        self.emit(f"class {cls}:")
+        self.ind += 1
+        self.emit("__slots__ = ()")
+        self.emit("def __repr__(self):")
+        self.ind += 1
+        self.emit("return self.__class__.__name__")
+        self.ind -= 1
+        self.ind -= 1
+        for vname, fts in item.variants:
+            vcls = f"{cls}_{sanitize(vname)}"
+            self.variant_cls[(item.name, vname)] = vcls
+            n = len(fts) if fts else 0
+            self.emit("")
+            self.emit(f"class {vcls}({cls}):")
+            self.ind += 1
+            if n:
+                slots = ", ".join(f'"f{i}"' for i in range(n))
+                if n == 1:
+                    slots += ","
+                self.emit(f"__slots__ = ({slots})")
+                params = ", ".join(f"f{i}" for i in range(n))
+                self.emit(f"def __init__(self, {params}):")
+                self.ind += 1
+                for i in range(n):
+                    self.emit(f"self.f{i} = f{i}")
+                self.ind -= 1
+                self.emit("def __repr__(self):")
+                self.ind += 1
+                body = " + \", \" + ".join(f"_rp_debug(self.f{i})" for i in range(n))
+                self.emit(f"return {vname!r} + \"(\" + {body} + \")\"")
+                self.ind -= 1
+            else:
+                self.emit("__slots__ = ()")
+                self.emit("def __repr__(self):")
+                self.ind += 1
+                self.emit(f"return {vname!r}")
+                self.ind -= 1
+            self.ind -= 1
+        self.emit("")
+
+    def gen_impl(self, item):
+        cls = self.struct_py.get(item.target) or self.enum_py.get(item.target) or sanitize(item.target)
+        for m in item.methods:
+            has_self = bool(m.params) and m.params[0].name == "self"
+            pyfn = f"{cls}_{sanitize(m.name)}"
+            if has_self:
+                self.gen_fn(m, name_override=pyfn)
+                self.emit(f"{cls}.{sanitize(m.name)} = {pyfn}")
+            else:
+                self.assoc_py[(item.target, m.name)] = pyfn
+                self.gen_fn(m, name_override=pyfn)
+            self.emit("")
+
+    # ----------------------------------------------------------- functions
+    def gen_fn(self, fn, name_override=None):
+        py_name = name_override or self.fn_py.get(fn.name, sanitize(fn.name))
+        self.push_scope()
+        params_py = []
+        for p in fn.params:
+            pyn = self.declare(p.name)
+            t = None if pyn == "self" else py_type(p.ty)
+            if t and t != "None":
+                params_py.append(f"{pyn}: {t}")
+            else:
+                params_py.append(pyn)
+        rt = py_type(fn.ret)
+        ret_ann = f" -> {rt}" if (rt and rt != "None") else ""
+        self.emit(f"def {py_name}({', '.join(params_py)}){ret_ann}:")
+        self.ind += 1
+        self.ret_stack.append(fn.ret)
+        self.gen_block(fn.body, "return")
+        self.ret_stack.pop()
+        self.ind -= 1
+        self.pop_scope()
+        self.emit("")
+
+    def gen_block(self, block, tail_mode="void"):
+        self.push_scope()
+        start = len(self.lines)
+        try:
+            for s in block.stmts:
+                self.gen_stmt(s)
+            if block.tail is not None:
+                if tail_mode == "return":
+                    self.gen_tail_return(block.tail)
+                else:
+                    self.gen_expr_stmt(block.tail)
+            if len(self.lines) == start:
+                self.emit("pass")
+        finally:
+            self.pop_scope()
+
+    def gen_tail_return(self, expr):
+        ret = self.ret_stack[-1]
+        if ret == "()":
+            self.gen_expr_stmt(expr)
+            return
+        if isinstance(expr, A.IfExpr):
+            self.emit(f"return {self.gen_if_value(expr)}")
+            return
+        if isinstance(expr, A.MatchExpr):
+            self.gen_match(expr, value_mode=True)
+            return
+        self.emit(f"return {self.gen_expr(expr)}")
+
+    # ---------------------------------------------------------- statements
+    def gen_stmt(self, s):
+        if isinstance(s, A.Let):
+            val = self.gen_expr(s.value)
+            pyn = self.declare(s.name)
+            self.emit(f"{pyn} = {val}")
+        elif isinstance(s, A.ExprStmt):
+            self.gen_expr_stmt(s.expr)
+        elif isinstance(s, A.Return):
+            if s.expr is None:
+                self.emit("return")
+            else:
+                self.emit(f"return {self.gen_expr(s.expr)}")
+        elif isinstance(s, A.While):
+            self.emit(f"while {self.gen_expr(s.cond)}:")
+            self.ind += 1
+            self.gen_block(s.body, "void")
+            self.ind -= 1
+        elif isinstance(s, A.Loop):
+            self.emit("while True:")
+            self.ind += 1
+            self.gen_block(s.body, "void")
+            self.ind -= 1
+        elif isinstance(s, A.For):
+            self.gen_for(s)
+        elif isinstance(s, A.Break):
+            self.emit("break")
+        elif isinstance(s, A.Continue):
+            self.emit("continue")
+        elif isinstance(s, A.UnsafeStmt):
+            self.gen_block(s.body, "void")
+        else:
+            raise CompileError(f"internal codegen error: unhandled statement {type(s).__name__}")
+
+    def gen_expr_stmt(self, e):
+        if isinstance(e, A.Assign):
+            place = self.gen_place(e.place)
+            self.emit(f"{place} = {self.gen_expr(e.value)}")
+        elif isinstance(e, A.IfExpr):
+            self.gen_if_stmt(e)
+        elif isinstance(e, A.MatchExpr):
+            self.gen_match(e, value_mode=False)
+        elif (isinstance(e, A.MethodCall) and getattr(e, "call_kind", None) != "method"
+              and e.name == "push_str"):
+            self.gen_push_str_stmt(e)
+        else:
+            text = self.gen_expr(e)
+            if text:
+                self.emit(text)
+
+    def gen_place(self, place):
+        if isinstance(place, A.Ident):
+            return self.lookup(place.name)
+        if isinstance(place, A.Field):
+            return f"{self.gen_expr(place.recv)}.{sanitize(place.name)}"
+        if isinstance(place, A.Index):
+            return f"{self.gen_expr(place.recv)}[{self.gen_expr(place.index)}]"
+        raise CompileError("invalid assignment target", span=getattr(place, "span", None))
+
+    def gen_push_str_stmt(self, e):
+        target = self.gen_place(e.recv)
+        arg = self.gen_expr(e.args[0])
+        if isinstance(e.recv, A.Ident):
+            self.emit(f"{target} += {arg}")
+        else:
+            self.emit(f"{target} = {target} + {arg}")
+
+    def gen_for(self, s):
+        self.push_scope()
+        it = s.iter
+        if isinstance(it, A.Range):
+            a = self.gen_expr(it.start)
+            b = self.gen_expr(it.end)
+            if it.inclusive:
+                rng = f"range({a}, ({b}) + 1)"
+            else:
+                rng = f"range({a}, {b})"
+        elif isinstance(it, A.Unary) and it.op in ("&", "&mut"):
+            rng = self.gen_expr(it.expr)
+        elif (isinstance(it, A.MethodCall) and getattr(it, "call_kind", None) != "method"
+              and it.name in ("chars", "iter")):
+            rng = self.gen_expr(it.recv)
+        else:
+            rng = self.gen_expr(it)
+        pyn = self.declare(s.var)
+        self.emit(f"for {pyn} in {rng}:")
+        self.ind += 1
+        self.gen_block(s.body, "void")
+        self.ind -= 1
+        self.pop_scope()
+
+    def gen_if_stmt(self, e):
+        first = True
+        while True:
+            kw = "if" if first else "elif"
+            self.emit(f"{kw} {self.gen_expr(e.cond)}:")
+            self.ind += 1
+            self.gen_block(e.then, "void")
+            self.ind -= 1
+            els = e.els
+            if els is None:
+                return
+            if (isinstance(els, A.Block) and not els.stmts
+                    and isinstance(els.tail, A.IfExpr)):
+                e = els.tail
+                first = False
+                continue
+            self.emit("else:")
+            self.ind += 1
+            self.gen_block(els, "void")
+            self.ind -= 1
+            return
+
+    def gen_if_value(self, e):
+        if e.then.stmts or e.then.tail is None or isinstance(e.then.tail, (A.MatchExpr,)):
+            raise CompileError(
+                "`if` used as a value must have single-expression branches "
+                "(this toy is honest about its limits; assign in each branch instead)",
+                span=e.span)
+        if e.els is None:
+            raise CompileError("`if` used as a value requires an `else` branch", span=e.span)
+        cond = self.gen_expr(e.cond)
+        then_v = self.gen_expr(e.then.tail)
+        els = e.els
+        if isinstance(els, A.Block) and not els.stmts and isinstance(els.tail, A.IfExpr):
+            else_v = self.gen_if_value(els.tail)
+        else:
+            if els.stmts or els.tail is None or isinstance(els.tail, (A.MatchExpr,)):
+                raise CompileError(
+                    "`if` used as a value must have single-expression branches "
+                    "(this toy is honest about its limits; assign in each branch instead)",
+                    span=e.span)
+            else_v = self.gen_expr(els.tail)
+        return f"({then_v} if {cond} else {else_v})"
+
+    def gen_match(self, e, value_mode):
+        tmp = self.fresh("m")
+        self.emit(f"{tmp} = {self.gen_expr(e.scrut)}")
+        first = True
+        for arm in e.arms:
+            cond, binds = self.gen_pattern(arm.pattern, tmp)
+            kw = "if" if first else "elif"
+            first = False
+            self.emit(f"{kw} {cond}:")
+            self.ind += 1
+            self.push_scope()
+            start = len(self.lines)
+            try:
+                for name, slot in binds:
+                    pyn = self.declare(name)
+                    if slot:
+                        self.emit(f"{pyn} = {tmp}.{slot}")
+                    else:
+                        self.emit(f"{pyn} = {tmp}")
+                for st in arm.body.stmts:
+                    self.gen_stmt(st)
+                if arm.body.tail is not None:
+                    if value_mode:
+                        self.gen_tail_return(arm.body.tail)
+                    else:
+                        self.gen_expr_stmt(arm.body.tail)
+                if len(self.lines) == start:
+                    self.emit("pass")
+            finally:
+                self.pop_scope()
+            self.ind -= 1
+
+    def gen_pattern(self, pat, tmp):
+        if isinstance(pat, A.PatWild):
+            return "True", []
+        if isinstance(pat, A.PatIdent):
+            return "True", [(pat.name, "")]
+        if isinstance(pat, A.PatLit):
+            return f"{tmp} == {self._lit(pat)}", []
+        if isinstance(pat, A.PatPath):
+            parts = pat.parts
+            subs = pat.sub
+            if parts == ["None"]:
+                return f"{tmp} is None", []
+            if parts == ["Some"]:
+                cls, slots = "_RpSome", ["value"]
+            elif parts == ["Ok"]:
+                cls, slots = "_RpOk", ["value"]
+            elif parts == ["Err"]:
+                cls, slots = "_RpErr", ["value"]
+            else:
+                cls = self.variant_cls[(parts[0], parts[1])]
+                slots = [f"f{i}" for i in range(len(subs))]
+            conds = [f"isinstance({tmp}, {cls})"]
+            binds = []
+            for sub, slot in zip(subs, slots):
+                if isinstance(sub, A.PatIdent):
+                    binds.append((sub.name, slot))
+                elif isinstance(sub, A.PatWild):
+                    pass
+                elif isinstance(sub, A.PatLit):
+                    conds.append(f"{tmp}.{slot} == {self._lit(sub)}")
+            return " and ".join(conds), binds
+        raise CompileError(f"internal codegen error: unhandled pattern {type(pat).__name__}")
+
+    @staticmethod
+    def _lit(pat):
+        if pat.kind == "int":
+            return str(pat.value)
+        if pat.kind == "str":
+            return repr(pat.value)
+        return "True" if pat.value else "False"
+
+    # --------------------------------------------------------- expressions
+    def gen_expr(self, e):
+        if isinstance(e, A.IntLit):
+            return str(e.value)
+        if isinstance(e, A.FloatLit):
+            return repr(e.value)
+        if isinstance(e, A.StrLit):
+            return repr(e.value)
+        if isinstance(e, A.BoolLit):
+            return "True" if e.value else "False"
+        if isinstance(e, A.Ident):
+            if e.name == "None":
+                return "None"
+            return self.lookup(e.name)
+        if isinstance(e, A.Path):
+            parts = e.parts
+            if len(parts) == 2 and (parts[0], parts[1]) in self.variant_cls:
+                return f"{self.variant_cls[(parts[0], parts[1])]}()"
+            raise CompileError(f"internal codegen error: unhandled path `{'::'.join(parts)}`")
+        if isinstance(e, A.Unary):
+            inner = self.gen_expr(e.expr)
+            if e.op == "-":
+                return f"(-{inner})"
+            if e.op == "!":
+                return f"(not {inner})"
+            if e.op in ("&", "&mut", "*"):
+                return inner
+            raise CompileError(f"internal codegen error: unary `{e.op}`")
+        if isinstance(e, A.Binary):
+            return self.gen_binary(e)
+        if isinstance(e, A.Call):
+            return self.gen_call(e)
+        if isinstance(e, A.MethodCall):
+            return self.gen_method(e)
+        if isinstance(e, A.Field):
+            return f"{self.gen_expr(e.recv)}.{sanitize(e.name)}"
+        if isinstance(e, A.Index):
+            return f"{self.gen_expr(e.recv)}[{self.gen_expr(e.index)}]"
+        if isinstance(e, A.Macro):
+            return self.gen_macro(e)
+        if isinstance(e, A.StructLit):
+            cls = self.struct_py[e.name]
+            if not e.fields:
+                return f"{cls}()"
+            parts = [f"{sanitize(f)}={self.gen_expr(v)}" for f, v in e.fields]
+            return f"{cls}({', '.join(parts)})"
+        if isinstance(e, A.IfExpr):
+            return self.gen_if_value(e)
+        if isinstance(e, A.MatchExpr):
+            raise CompileError(
+                "`match` used as a value is only supported as the tail expression of a function "
+                "in this toy (or, if you like, as a statement)", span=e.span)
+        if isinstance(e, A.Assign):
+            raise CompileError("assignment is not an expression here (it's a statement, like Rust)", span=e.span)
+        raise CompileError(f"internal codegen error: unhandled expression {type(e).__name__}",
+                           span=getattr(e, "span", None))
+
+    def gen_binary(self, e):
+        op = e.op
+        left = self.gen_expr(e.left)
+        right = self.gen_expr(e.right)
+        if op == "&&":
+            return f"({left} and {right})"
+        if op == "||":
+            return f"({left} or {right})"
+        if op == "/" and base(getattr(e.left, "ty", "")) == "i64":
+            return f"_rp_idiv({left}, {right})"
+        if op == "%" and base(getattr(e.left, "ty", "")) == "i64":
+            return f"_rp_imod({left}, {right})"
+        return f"({left} {op} {right})"
+
+    def gen_call(self, e):
+        kind = getattr(e, "call_kind", None)
+        args = ", ".join(self.gen_expr(a) for a in e.args)
+        if kind == "fn":
+            return f"{self.fn_py[e.callee.name]}({args})"
+        if kind == "some":
+            return f"_RpSome({args})"
+        if kind == "ok":
+            return f"_RpOk({args})"
+        if kind == "err":
+            return f"_RpErr({args})"
+        if kind == "string_from":
+            return f"_rp_to_string({args})"
+        if kind == "vec_new":
+            return "[]"
+        if kind == "enum_variant":
+            parts = e.callee.parts
+            return f"{self.variant_cls[(parts[0], parts[1])]}({args})"
+        if kind == "assoc":
+            parts = e.callee.parts
+            return f"{self.assoc_py[(parts[0], parts[1])]}({args})"
+        raise CompileError(f"internal codegen error: unknown call kind {kind!r}",
+                           span=getattr(e, "span", None))
+
+    def gen_method(self, e):
+        args = ", ".join(self.gen_expr(a) for a in e.args)
+        if getattr(e, "call_kind", None) == "method":
+            recv = self.gen_expr(e.recv)
+            return f"{recv}.{sanitize(e.name)}({args})"
+        name = e.name
+        rcv = lambda: self.gen_expr(e.recv)
+        if name == "push":
+            return f"{rcv()}.append({args})"
+        if name == "pop":
+            return f"_rp_vec_pop({rcv()})"
+        if name == "len":
+            return f"len({rcv()})"
+        if name == "is_empty":
+            return f"(len({rcv()}) == 0)"
+        if name == "clear":
+            return f"{rcv()}.clear()"
+        if name == "clone":
+            return f"_rp_clone({rcv()})"
+        if name == "to_string":
+            return f"_rp_to_string({rcv()})"
+        if name == "chars":
+            return f"list({rcv()})"
+        if name == "iter":
+            return rcv()
+        if name == "unwrap":
+            return f"_rp_unwrap({rcv()})"
+        if name == "unwrap_or":
+            return f"_rp_unwrap_or({rcv()}, {args})"
+        if name == "is_some":
+            return f"isinstance({rcv()}, _RpSome)"
+        if name == "is_none":
+            return f"({rcv()} is None)"
+        if name == "is_ok":
+            return f"isinstance({rcv()}, _RpOk)"
+        if name == "is_err":
+            return f"isinstance({rcv()}, _RpErr)"
+        if name == "push_str":
+            target = self.gen_place(e.recv)
+            return f"({target} + {args})"
+        raise CompileError(f"internal codegen error: unhandled method `{name}`",
+                           span=getattr(e, "span", None))
+
+    def gen_macro(self, e):
+        n = e.name
+        if n == "println":
+            if e.fmt is None:
+                return "_rp_println_raw()"
+            args = "".join(", " + self.gen_expr(a) for a in e.args)
+            return f"_rp_println({e.fmt!r}{args})"
+        if n == "print":
+            args = "".join(", " + self.gen_expr(a) for a in e.args)
+            return f"_rp_print({(e.fmt or '')!r}{args})"
+        if n == "format":
+            args = "".join(", " + self.gen_expr(a) for a in e.args)
+            return f"_rp_format({(e.fmt or '')!r}{args})"
+        if n in ("panic", "unreachable"):
+            args = "".join(", " + self.gen_expr(a) for a in e.args)
+            return f"_rp_panic(_rp_format({(e.fmt or '')!r}{args}))"
+        if n == "vec":
+            if e.repeat:
+                v = self.gen_expr(e.args[0])
+                cnt = self.gen_expr(e.args[1])
+                return f"[_rp_clone({v}) for _ in range({cnt})]"
+            return "[" + ", ".join(self.gen_expr(a) for a in e.args) + "]"
+        raise CompileError(f"internal codegen error: unhandled macro `{n}!`",
+                           span=getattr(e, "span", None))

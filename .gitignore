@@ -1,0 +1,5 @@
+# the "build artifacts" (yes, a Python file is a build artifact here)
+target/
+__pycache__/
+*.pyc
+.pytest_cache/

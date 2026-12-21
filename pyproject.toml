@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rustinpeace"
+version = "0.1.0"
+description = "Rust, rewritten in Python. Rest in peace, performance."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "FACK-ANTHROPEEC" }]
+keywords = ["rust", "python", "compiler", "rewrite", "blazingly-slow"]
+
+[project.scripts]
+rustinpeace = "rustinpeace.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["rustinpeace*"]

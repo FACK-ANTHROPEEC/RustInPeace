@@ -1,0 +1,209 @@
+# RustInPeace
+
+> **Rust, rewritten in Python. Rest in peace, performance.** 🦀 → 🐍
+
+![blazingly slow](https://img.shields.io/badge/blazingly%20slow-%F0%9F%90%A2-yellow)
+![written in](https://img.shields.io/badge/written%20in-100%25%20Python-ffd43b)
+![dependencies](https://img.shields.io/badge/dependencies-none*%20(except%20Python)-brightgreen)
+![unsafe-free*](https://img.shields.io/badge/unsafe--free*-ish-blue)
+![status](https://img.shields.io/badge/status-honest-orange)
+
+`rustinpeace` is a small, complete Rust toolchain — lexer, parser, type checker,
+borrow checker, code generator — written in Python. It compiles a useful subset
+of Rust into **Python source files**, which are then run by CPython.
+
+That's it. That's the backend. It's the only backend that matters.
+
+It is not fast. It was never going to be fast. It was rewritten in Python.
+
+## Why?
+
+- **Rust promises zero-cost abstractions. We promise abstractions at zero cost.**
+- **Memory safety**: every value is managed by CPython's garbage collector. The
+  borrow checker is still here, purely for the vibes.
+- **Blazingly slow 🔥**: see the benchmark below. Real numbers, measured on this
+  machine, nothing made up.
+- **Drop-in replacement** (70%): `alias rustc='python -m rustinpeace'`. The
+  remaining 30% is performance.
+- **Zero dependencies***: except Python. And CPython's stdlib. So, one dependency.
+
+## Blazingly slow 🔥
+
+`examples/bench_fib.rs` (naive recursive `fib(32)`), median of 5 runs, measured by
+`python benchmarks/bench.py`:
+
+| Implementation | time |
+|---|---|
+| `rustc -O` (rustc 1.98.1) | 0.0306 s |
+| `rustinpeace run` (CPython 3.13.14 backend) | 0.9435 s |
+| **slowdown** | **31x slower** |
+
+Machine: Windows 10, AMD64. Total compile time for the whole program: **0.001 s**.
+We compile 100x faster because we're not doing very much. Pick your battles.
+
+```
+$ python -m rustinpeace run examples/fib.rs
+   Compiling fib v0.1.0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.001s
+fib(0) = 0
+fib(1) = 1
+fib(2) = 1
+fib(3) = 2
+fib(4) = 3
+fib(5) = 5
+fib(6) = 8
+fib(7) = 13
+fib(8) = 21
+fib(9) = 34
+fib(10) = 55
+```
+
+## Quick start
+
+```bash
+git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
+cd RustInPeace
+
+python -m rustinpeace run examples/fib.rs
+python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
+python target/debug/fib.py                     # it's just Python; it runs
+python -m unittest discover -s tests           # 26 tests, all passing (slowly)
+```
+
+No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
+
+Commands:
+
+```
+python -m rustinpeace check <file.rs>    # type-check + borrow-check, build nothing
+python -m rustinpeace build <file.rs>    # "compile" to target/debug/<name>.py
+python -m rustinpeace run   <file.rs>    # build, then run with CPython
+python -m rustinpeace explain E0382     # explain an error code
+python -m rustinpeace --version          # rustinpeace 0.1.0 (blazingly slow)
+```
+
+## The borrow checker (yes, really)
+
+The whole point:
+
+```
+$ python -m rustinpeace check examples/ownership_fail.rs
+   Checking ownership_fail v0.1.0
+error[E0382]: use of moved value: `s`
+ --> examples/ownership_fail.rs:4:13
+  |
+ 4 |     let t = s;              // `s` is moved here
+   |             - value moved here
+ 5 |     println!("{}", s);      // error[E0382]: use of moved value: `s`
+   |                    ^ value used here after move
+  |
+  = note: move occurs because `s` has type `String`, which does not implement the `Copy` trait
+  = help: consider cloning the value if the performance cost is acceptable: `...clone()`
+
+error: could not compile `ownership_fail` (bin "ownership_fail") due to 1 previous error
+```
+
+```
+$ python -m rustinpeace check examples/borrow_fail.rs
+   Checking borrow_fail v0.1.0
+error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable
+ --> examples/borrow_fail.rs:4:13
+  |
+ 4 |     let r = &v;
+   |             - immutable borrow occurs here
+ 5 |     v.push(1);
+   |     ^ mutable borrow occurs here
+
+error: could not compile `borrow_fail` (bin "borrow_fail") due to 1 previous error
+```
+
+Error codes implemented (each with rustc-flavoured diagnostics):
+
+`E0004` non-exhaustive patterns · `E0023` pattern field count · `E0061` wrong argument count ·
+`E0062` duplicate field · `E0063` missing field · `E0277` not an iterator ·
+`E0282` type annotations needed · `E0308` mismatched types · `E0317` `if` may be missing an `else` clause ·
+`E0382` use/borrow of moved value · `E0384` cannot assign twice to immutable variable ·
+`E0412` unknown type · `E0422` unknown struct · `E0424` `self` outside a method ·
+`E0425` cannot find value/function · `E0428` duplicate definition · `E0433` path not found ·
+`E0499` cannot borrow as mutable more than once · `E0502` cannot borrow as immutable (also borrowed as mutable) ·
+`E0505` cannot move out because borrowed · `E0506` cannot assign because borrowed ·
+`E0560` no such field in struct literal · `E0594` cannot assign to immutable field ·
+`E0596` cannot borrow as mutable (not declared mut) · `E0599` no method ·
+`E0609` no field · `E0614` cannot dereference · `E0618` not callable.
+
+`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004).
+
+### What "borrow checking" means here (honesty section)
+
+- **Lexical, not NLL** (circa 2015): `let r = &v;` borrows `v` until the end of
+  the enclosing block. Borrows created as call arguments or `println!` arguments
+  are temporaries and end with that call.
+- Moves are tracked flow-sensitively through `let`, by-value calls, constructor
+  arguments, `return`, and merged after `if`/`else`.
+- **Loops**: the body is checked once; moves inside a loop are not fed back into
+  the next iteration (so `while` + move is not caught).
+- **`unsafe { ... }`** disables move/borrow checking inside the block. On purpose.
+  For the memes.
+- Field-level move semantics, returning references, and lifetimes are not modelled.
+
+## Supported Rust subset
+
+`let` / `let mut` (inferred or annotated) · `fn` (typed params, optional return type) ·
+`if` / `else if` / `else` (statement and single-expression value form) ·
+`while` · `loop` · `break` · `continue` · `for x in 0..n` / `0..=n` / `&v` / `v.iter()` / `s.chars()` ·
+`return` and tail expressions · operators `+ - * / % == != < > <= >= && || !` ·
+`struct` + `impl` (`&self`, `&mut self`, associated functions) · `enum` (unit and payload variants) ·
+`match` with literal / identifier / `_` / `Some(v)` / `None` / `Ok(v)` / `Err(e)` / `Enum::Variant(x, y)`
+patterns and exhaustiveness checking · `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
+`Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`) ·
+`Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `clone`, indexing) ·
+`String` (`String::from`, `push_str`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`) ·
+`i64`, `f64`, `bool`, `str`, `clone()` on everything ·
+`println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision) ·
+`&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
+
+Not supported (a non-exhaustive list, ironically): generics beyond `Vec`/`Option`/`Result`,
+traits, lifetimes, `use`, `mod`, closures, `char` literals, tuples/arrays/slices, `?`,
+match guards, `if let` / `while let`, struct update syntax, `as`, `assert!`, nested patterns,
+inline format captures (`println!("{x}")` — use positional args), `std::*`, and any macro
+that isn't one of the five above. There is no stdlib. There are no imports. There is only vibes.
+
+## How it works
+
+```
+ examples/fib.rs
+      │  rustinpeace/lexer.py      hand-written lexer (with spans)
+      ▼
+   tokens
+      │  rustinpeace/parser.py     hand-written recursive-descent parser
+      ▼
+   AST  (rustinpeace/ast_nodes.py)
+      │  rustinpeace/checker.py    type checker + toy borrow checker
+      ▼
+  typed AST
+      │  rustinpeace/codegen.py    lowers everything to Python source
+      ▼
+ target/debug/fib.py  ──────►  CPython (the only backend that matters)
+```
+
+The generated `.py` is **self-contained**: a small runtime (`_RpSome`, `_RpOk`,
+`_RpErr`, `println!` formatting, integer division, `Vec` helpers) is embedded at
+the top, so `python target/debug/fib.py` runs with nothing installed.
+
+Try it: `python -m rustinpeace build examples/fib.rs && head -50 target/debug/fib.py`
+— yes, it's Python. We know.
+
+## FAQ
+
+**Is this fast?** No.
+**Is it a drop-in replacement for `rustc`?** It understands `.rs` files, `target/debug/`,
+`Cargo.toml` package names, and `alias rustc='python -m rustinpeace'` gets you 70% of
+the way. The remaining 30% is performance.
+**Why?** Because every other week someone rewrites a Python tool in Rust. We believe
+in balance. 🦀 → 🐍
+**Does the borrow checker actually catch bugs?** It catches the classic cases (see
+`examples/`). It does not catch all of them, and it says so, which is more than most
+of us do.
+**Can I use this in production?** Production of what?
+**Is it really written in Python?** 100% Python, stdlib only. No Rust shipped in the wheel.
+**License?** MIT. See [LICENSE](LICENSE).

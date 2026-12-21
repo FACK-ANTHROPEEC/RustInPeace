@@ -1,0 +1,191 @@
+"""Tests for rustinpeace. Run with:  python -m unittest discover -s tests -v"""
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def run_cli(*args):
+    return subprocess.run(
+        [sys.executable, "-m", "rustinpeace", *args],
+        cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+
+
+class ExamplesRunTest(unittest.TestCase):
+    def assertRun(self, example, needles):
+        r = run_cli("run", f"examples/{example}")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        for needle in needles:
+            self.assertIn(needle, r.stdout)
+        return r
+
+    def test_fib(self):
+        self.assertRun("fib.rs", ["fib(0) = 0", "fib(10) = 55"])
+
+    def test_fizzbuzz(self):
+        r = self.assertRun("fizzbuzz.rs", ["FizzBuzz", "Fizz", "Buzz"])
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "1")
+        self.assertEqual(lines[2], "Fizz")
+        self.assertEqual(lines[14], "FizzBuzz")
+
+    def test_struct_impl(self):
+        self.assertRun("struct_impl.rs", [
+            "p = Point { x: 3, y: 4 }",
+            "norm2 = 25",
+            "after translate: Point { x: 4, y: 5 }",
+            "q.x + q.y = 30",
+        ])
+
+    def test_enum_match(self):
+        self.assertRun("enum_match.rs", ["area = 3.14", "area = 12.00", "area = 0.00"])
+
+    def test_vec(self):
+        self.assertRun("vec.rs", [
+            "len = 3", "sum = 6", "popped = Some(3)", "v = [1, 2]", "v[1] = 2",
+        ])
+
+    def test_option_result(self):
+        self.assertRun("option_result.rs", [
+            "10 / 2 = 5", "error: division by zero", "none, as expected",
+            "y.unwrap() = 42",
+        ])
+
+
+class ErrorsTest(unittest.TestCase):
+    def test_ownership_fail(self):
+        r = run_cli("check", "examples/ownership_fail.rs")
+        self.assertEqual(r.returncode, 1)
+        for needle in ("error[E0382]: use of moved value: `s`",
+                       "value moved here",
+                       "value used here after move",
+                       "does not implement the `Copy` trait",
+                       "could not compile"):
+            self.assertIn(needle, r.stderr)
+
+    def test_borrow_fail(self):
+        r = run_cli("check", "examples/borrow_fail.rs")
+        self.assertEqual(r.returncode, 1)
+        for needle in ("error[E0502]",
+                       "immutable borrow occurs here",
+                       "mutable borrow occurs here"):
+            self.assertIn(needle, r.stderr)
+
+    def inline_error(self, source, expected):
+        from rustinpeace.cli import _compile
+        from rustinpeace.diagnostics import CompileError
+        with self.assertRaises(CompileError) as ctx:
+            _compile(source)
+        self.assertIn(expected, (ctx.exception.code or "") + " " + ctx.exception.title)
+
+    def test_non_exhaustive(self):
+        self.inline_error(
+            "enum E { A, B }\nfn main() { let x = E::A; match x { E::A => {} } }",
+            "E0004")
+
+    def test_type_mismatch(self):
+        self.inline_error("fn main() { let x: i64 = true; }", "E0308")
+
+    def test_mutable_required(self):
+        self.inline_error(
+            "fn main() { let v: Vec<i64> = Vec::new(); v.push(1); }", "E0596")
+
+    def test_double_mut_borrow(self):
+        self.inline_error(
+            "fn f(x: &mut i64, y: &mut i64) {}\n"
+            "fn main() { let mut a = 1; f(&mut a, &mut a); }", "E0499")
+
+    def test_assign_immutable(self):
+        self.inline_error("fn main() { let x = 1; x = 2; }", "E0384")
+
+    def test_annotations_needed(self):
+        self.inline_error("fn main() { let v = Vec::new(); }", "E0282")
+
+    def test_move_while_borrowed(self):
+        self.inline_error(
+            'fn main() { let s = String::from("a"); let r = &s; let t = s; }',
+            "E0505")
+
+    def test_assign_while_borrowed(self):
+        self.inline_error(
+            "fn main() { let mut x = 1; let r = &x; x = 2; }", "E0506")
+
+    def test_wrong_arity(self):
+        self.inline_error("fn f(x: i64) -> i64 { x }\nfn main() { f(1, 2); }", "E0061")
+
+    def test_no_method(self):
+        self.inline_error("fn main() { let x = 1; x.nope(); }", "E0599")
+
+    def test_missing_field(self):
+        self.inline_error(
+            "struct P { x: i64, y: i64 }\nfn main() { let p = P { x: 1 }; }", "E0063")
+
+    def test_format_arg_count(self):
+        self.inline_error('fn main() { println!("{} {}", 1); }', "positional argument")
+
+
+class CliTest(unittest.TestCase):
+    def test_version(self):
+        r = run_cli("--version")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("blazingly slow", r.stdout)
+
+    def test_explain(self):
+        r = run_cli("explain", "E0382")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("moved", r.stdout)
+
+    def test_build_creates_python_file(self):
+        r = run_cli("build", "examples/fib.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        out = ROOT / "target" / "debug" / "fib.py"
+        self.assertTrue(out.is_file())
+        # the "binary" is just Python; it runs standalone
+        run = subprocess.run([sys.executable, str(out)], capture_output=True,
+                             text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0)
+        self.assertIn("fib(10) = 55", run.stdout)
+
+    def test_check_ok(self):
+        r = run_cli("check", "examples/fib.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("Checking fib", r.stderr)
+
+    def test_run_passes_extra_args(self):
+        # put a tiny program that prints its argument count into a temp file
+        import tempfile
+        src = (
+            "fn main() {\n"
+            "    let n = std::env::args();\n"
+            "}\n"
+        )
+        # std::env is not supported; make sure it fails loudly instead of silently
+        with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False,
+                                         encoding="utf-8") as f:
+            f.write(src)
+            path = f.name
+        r = run_cli("check", path)
+        self.assertEqual(r.returncode, 1)
+        Path(path).unlink()
+
+    def test_unsafe_disables_borrow_check(self):
+        from rustinpeace.cli import _compile
+        src = (
+            "fn main() {\n"
+            '    let s = String::from("hi");\n'
+            "    let t = s;\n"
+            "    unsafe {\n"
+            "        let u = s;\n"
+            '        println!("{} {}", u, t);\n'
+            "    }\n"
+            "}\n"
+        )
+        py = _compile(src)   # must not raise
+        self.assertIn("def main", py)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,292 @@
+"""AST node definitions for rustinpeace.
+
+Every node carries a Span so the diagnostics can point at source like rustc does.
+"""
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+@dataclass
+class Span:
+    line: int
+    col: int
+    end_line: int
+    end_col: int
+
+
+def _default_span():
+    return Span(1, 1, 1, 1)
+
+
+# ---------------------------------------------------------------- expressions
+
+@dataclass
+class IntLit:
+    value: int
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class FloatLit:
+    value: float
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class StrLit:
+    value: str
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class BoolLit:
+    value: bool
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Ident:
+    name: str
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Path:
+    parts: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Unary:
+    op: str          # '-', '!', '*', '&', '&mut'
+    expr: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Binary:
+    op: str
+    left: object
+    right: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Call:
+    callee: object
+    args: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class MethodCall:
+    recv: object
+    name: str
+    args: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Field:
+    recv: object
+    name: str
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Index:
+    recv: object
+    index: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Macro:
+    name: str                  # println, print, format, vec, panic
+    fmt: Optional[str] = None
+    args: list = field(default_factory=list)
+    repeat: bool = False       # vec![x; n]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class StructLit:
+    name: str
+    fields: list               # list of (field_name, expr)
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Range:
+    start: object
+    end: object
+    inclusive: bool
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class IfExpr:
+    cond: object
+    then: object               # Block
+    els: Optional[object]      # Block or None
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Arm:
+    pattern: object
+    body: object               # Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class MatchExpr:
+    scrut: object
+    arms: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Assign:
+    place: object
+    value: object
+    span: Span = field(default_factory=_default_span)
+
+
+# ------------------------------------------------------------------- patterns
+
+@dataclass
+class PatWild:
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class PatIdent:
+    name: str
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class PatLit:
+    kind: str                  # int, str, bool
+    value: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class PatPath:
+    parts: list
+    sub: list
+    span: Span = field(default_factory=_default_span)
+
+
+# ---------------------------------------------------------------- statements
+
+@dataclass
+class Block:
+    stmts: list
+    tail: Optional[object]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Let:
+    name: str
+    ty: Optional[str]
+    value: object
+    mutable: bool
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class ExprStmt:
+    expr: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Return:
+    expr: Optional[object]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class While:
+    cond: object
+    body: Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Loop:
+    body: Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class For:
+    var: str
+    iter: object
+    body: Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Break:
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Continue:
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class UnsafeStmt:
+    body: Block
+    span: Span = field(default_factory=_default_span)
+
+
+# -------------------------------------------------------------------- items
+
+@dataclass
+class Param:
+    name: str
+    ty: str
+    mutable: bool = False
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class FnDecl:
+    name: str
+    params: list               # list[Param]
+    ret: str
+    body: Block
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class StructDecl:
+    name: str
+    fields: list               # list[(name, type)]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class EnumDecl:
+    name: str
+    variants: list             # list[(name, list[type] | None)]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class ImplBlock:
+    target: str
+    methods: list              # list[FnDecl]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class Program:
+    items: list

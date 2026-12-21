@@ -1,0 +1,167 @@
+"""rustc-flavoured diagnostics for rustinpeace.
+
+We don't have rustc's colours or its 30k-line error index, but we do have the
+vibes: error codes, `-->` file:line:col, underlines, notes and help lines.
+"""
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .ast_nodes import Span
+
+
+@dataclass
+class Label:
+    span: Span
+    message: str = ""
+    primary: bool = True
+
+
+class CompileError(Exception):
+    """A compile-time error, formatted like rustc (but slower)."""
+
+    def __init__(self, title, span=None, code=None, labels=None, note=None,
+                 help=None):
+        self.title = title
+        self.code = code
+        self.span = span
+        self.labels = labels or ([] if span is None else [Label(span, "", True)])
+        self.note = note
+        self.help = help
+        super().__init__(title)
+
+
+def _gutter(width):
+    return " " * width + " |"
+
+
+def render(err: CompileError, source: str, filename: str) -> str:
+    """Render a CompileError the way rustc would (roughly)."""
+    lines = source.splitlines()
+    out = []
+    if err.code:
+        out.append(f"error[{err.code}]: {err.title}")
+    else:
+        out.append(f"error: {err.title}")
+
+    labels = list(err.labels)
+    if not labels and err.span is not None:
+        labels = [Label(err.span, "", True)]
+
+    if labels:
+        labels.sort(key=lambda l: (l.span.line, l.span.col, not l.primary))
+        maxline = max(l.span.line for l in labels)
+        width = len(str(maxline))
+        first = True
+        for lab in labels:
+            ln = lab.span.line
+            src = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+            if first:
+                out.append(f"{' ' * width}--> {filename}:{ln}:{lab.span.col}")
+                out.append(f"{' ' * width} |")
+                first = False
+            out.append(f" {str(ln).rjust(width)} | {src}")
+            col = max(int(lab.span.col), 1)
+            if lab.span.end_line == ln and lab.span.end_col > col:
+                length = lab.span.end_col - col
+            else:
+                length = 1
+            length = max(1, min(length, max(1, len(src) - col + 1)))
+            mark = "^" if lab.primary else "-"
+            underline = " " * (col - 1) + mark * length
+            msg = (" " + lab.message) if lab.message else ""
+            out.append(f" {' ' * width} | {underline}{msg}".rstrip().rstrip())
+        if err.note:
+            out.append(f"{_gutter(width)}")
+            out.append(f"{' ' * width} = note: {err.note}")
+        if err.help:
+            out.append(f"{' ' * width} = help: {err.help}")
+    else:
+        if err.note:
+            out.append(f" = note: {err.note}")
+        if err.help:
+            out.append(f" = help: {err.help}")
+    return "\n".join(out)
+
+
+# ------------------------------------------------------------------ explain
+
+EXPLAIN = {
+    "E0382": """\
+error[E0382]: use of moved value
+
+A variable of a non-Copy type (String, Vec, structs, enums...) is *moved* when
+it is assigned to another binding or passed by value. Using it afterwards is an
+error, because the old binding no longer owns the value.
+
+rustc's solution: track ownership precisely and require `clone()` or references.
+our solution: the same diagnostics you just saw, with none of the safety --
+    wait, no, we do the check. We just do it slower.
+
+Example that triggers it:
+
+    let s = String::from("hello");
+    let t = s;              // s is moved here
+    println!("{}", s);      // error[E0382]: use of moved value: `s`
+
+Fix: use `let t = s.clone();` or pass `&s`.
+""",
+    "E0502": """\
+error[E0502]: cannot borrow as immutable because it is also borrowed as mutable
+
+Something is borrowed with `&mut`, and while that borrow is alive you try to
+borrow it again as shared (`&`). Pick one. rustc's borrow checker says no;
+ours says no (it's the one part we did not skip).
+
+Note: rustinpeace uses *lexical* borrow checking (circa 2015). Your borrow
+lives until the end of the enclosing block. NLL is left as an exercise.
+""",
+    "E0499": """\
+error[E0499]: cannot borrow as mutable more than once at a time
+
+Two `&mut` borrows of the same value overlap, or a `&mut` is taken while a
+shared borrow is still alive. This is the classic aliasing rule from Rust's
+"fearless concurrency" chapter... except we are single-threaded and it can
+still bite you.
+""",
+    "E0505": """\
+error[E0505]: cannot move out of a value because it is borrowed
+
+You have an active `&x` / `&mut x` borrow, and you try to move the value
+(`let y = x;` or pass it by value). In Rust this is a hard error; in Python
+nobody would notice. We notice. Slowly.
+""",
+    "E0506": """\
+error[E0506]: cannot assign to a value because it is borrowed
+
+You are assigning to a variable while a borrow of it is still alive. Same rule
+as E0505, but for assignment.
+""",
+    "E0596": """\
+error[E0596]: cannot borrow as mutable, as it is not declared as mutable
+
+A `&mut` borrow (or a `&mut self` method) needs the variable to be `let mut`.
+Add `mut` to the binding -- or, you know, use Python where everything is `let
+mut` by default.
+""",
+    "E0004": """\
+error[E0004]: non-exhaustive patterns
+
+A `match` did not cover every possibility: for an enum, all variants must be
+covered; for bool, `true` and `false`; for Option, `Some` and `None`; for
+Result, `Ok` and `Err`; anything else needs a `_` arm.
+
+Exhaustiveness in this toy is checked syntactically (variants by name), not by
+rustc's full pattern-matching usefulness machinery.
+""",
+}
+
+
+def explain(code: str) -> str:
+    code = code.upper()
+    if code in EXPLAIN:
+        return EXPLAIN[code]
+    return (
+        f"error: no explanation for `{code}`\n"
+        "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596 and E0004.\n"
+        "      rustc knows all of them, and also every other one. Try `rustc --explain`."
+    )
