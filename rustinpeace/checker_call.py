@@ -489,7 +489,8 @@ class CallMixin:
 
     def _check_method_inner(self, e, hint=None):
         recv, name, args = e.recv, e.name, e.args
-        rt = base(self.check_expr(recv))
+        recv_hint = hint if (hint is not None and name in ("unwrap_or", "unwrap_or_else", "unwrap", "expect")) else None
+        rt = base(self.check_expr(recv, hint=recv_hint))
         while rt.startswith("&"):
             rt = base(rt)
         head, rargs = type_head(rt)
@@ -980,7 +981,7 @@ class CallMixin:
             if name == "raw_os_error":
                 self._arity(0, args, e, "method `raw_os_error`")
                 e.call_kind = "builtin"
-                return "Option<i64>"
+                return "Option<i32>"
             if name == "to_string":
                 self._arity(0, args, e, "method `to_string`")
                 e.call_kind = "builtin"
