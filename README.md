@@ -33,7 +33,7 @@ Compile time for small programs is ~0.001 s — largely because we are not doing
 
 ## Overview
 
-Jokes aside, `rustinpeace` is a real, pure-Python, zero-dependency compiler for a substantial subset of Rust. It implements a complete toolchain — lexer, recursive-descent parser, declarative `macro_rules!` expander, structured type IR with Hindley–Milner-style local inference, borrow checker, code generator, embedded Python runtime, and `rustc`-style diagnostics — and lowers Rust source files into standalone executable Python scripts.
+`rustinpeace` is a pure-Python, zero-dependency compiler for a substantial subset of Rust. It implements a complete toolchain — lexer, recursive-descent parser, declarative `macro_rules!` expander, structured type IR with Hindley–Milner-style local inference, borrow checker, code generator, embedded Python runtime, and `rustc`-style diagnostics — and lowers Rust source files into standalone executable Python scripts.
 
 Every module in `rustinpeace/` uses only the Python standard library (~13.5k lines of compiler code plus ~4.3k lines of tests). It is not a full replacement for `rustc`, `std`, or `Cargo`, but it genuinely type-checks, borrow-checks, macro-expands, and runs unmodified external Rust programs.
 
