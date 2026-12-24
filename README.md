@@ -14,7 +14,7 @@
 ![blazingly slow](https://img.shields.io/badge/blazingly%20slow-%F0%9F%90%A2-yellow)
 ![written in](https://img.shields.io/badge/written%20in-100%25%20Python-ffd43b)
 ![dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
-![tests](https://img.shields.io/badge/tests-331%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-364%2B%20passing-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
 ## Benchmarks
@@ -55,7 +55,7 @@ python -m rustinpeace run examples/fib.rs
 # Run a multi-file Cargo-style directory (reads Cargo.toml + src/main.rs)
 python -m rustinpeace run path/to/crate/
 
-# Run the test suite (331 tests, stdlib unittest)
+# Run the test suite (364+ tests, stdlib unittest)
 python -m unittest discover -s tests
 ```
 
@@ -112,7 +112,7 @@ Errors and warnings are rendered by `rustinpeace/diagnostics.py` with aligned so
 - **Control flow & patterns**: `if` / `else`, `if let`, `while`, `while let`, `loop`, `break`/`continue`/`return` as expressions, `for` over ranges/slices/arrays/iterators/maps/sets, `match` with nested patterns, or-patterns, `@` bindings, guards, and exhaustiveness checking (`E0004`).
 - **Ownership & borrow checking (`checker_borrow.py`)**: flow-sensitive move tracking (including loop two-pass detection), NLL-lite last-use borrow expiry with shadowing/self-shadow/cross-shadow precision, and diagnostics for `E0382`, `E0499`, `E0502`, `E0505`, `E0506`, `E0507`, `E0515`, `E0594`, and `E0596`.
 - **Attributes & lints**: generic `#[name]`, `#[name(...)]`, `#[name = "..."]` parsing; `#[derive(Debug, Clone, Copy, PartialEq, Eq)]` with real `Copy` value semantics (`E0204` on non-Copy fields); working `#[allow(...)]` lints for unused variables, unused `mut`, unused imports, dead code, and unreachable code.
-- **Declarative macros**: `macro_rules!` parsing and token-level expansion supporting `expr`/`ident`/`ty`/`literal`/`stmt`/`block`/`pat`/`tt` fragments, `$(...)*`/`+`/`?` repetitions with separators, multi-arm dispatch, nested delimiters, and recursion limits. Built-in macros: `println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `matches!`, and legacy `try!`.
+- **Declarative macros**: `macro_rules!` parsing and token-level expansion supporting `expr`/`ident`/`ty`/`literal`/`stmt`/`block`/`pat`/`tt` fragments, `$(...)*`/`+`/`?` repetitions with separators, multi-arm dispatch, nested delimiters, gensym hygiene (`__rip_m{id}_{name}`), and recursion limits. Built-in macros: `println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `matches!`, and legacy `try!`.
 - **Standard library subset & runtime**:
   - Collections: `Vec<T>` (`push`, `pop`, `dedup`, `drain`, `extend`, `sort_unstable`, `sort_unstable_by_key`, `from`), `HashMap<K, V>`, `BTreeMap<K, V>` (sorted iteration, `Entry` API with `or_insert`/`or_insert_with`/`and_modify` returning synced mutable ref boxes), and `HashSet<T>` (`new`, `insert`, `contains`, `FromIterator`, `IntoIterator`).
   - Iterators: lazy pull-based `map`, `filter`, `filter_map`, `chain`, `zip`, `scan`, `fold`, `enumerate`, `take`, `skip`, `rev`, `all`, `any`, `last`, `eq`, `for_each`, `nth`, `sum`, `count`, `collect` (with `FromIterator` and turbofish).
@@ -124,7 +124,7 @@ Errors and warnings are rendered by `rustinpeace/diagnostics.py` with aligned so
 
 - **Corpus (`corpus/`)**: unmodified external Rust programs (Benchmarks Game `nbody.rs` and 14 Rosetta Code programs) verified against `rustc` output. See [corpus/README.md](corpus/README.md).
 - **Additional real programs**: `tests/test_real_programs.py` covers 5 end-to-end utilities written from scratch (character frequency counter with `BTreeMap::entry`, deduplicate-and-sort pipeline with `HashSet<_>`, enum/match arithmetic evaluator, text stats processor, and ASCII Caesar shift).
-- **Expanded candidate probes (`target/candidates/`)**: `palindrome-detection-1.rs` matches `rustc` byte-for-byte across ASCII, CJK, Cyrillic, and Hangul; `remove-duplicate-elements.rs` and `letter-frequency.rs` both compile and run end-to-end.
+- **Expanded candidate probes (`target/candidates/`)**: `palindrome-detection-1.rs` matches `rustc` byte-for-byte across ASCII, CJK, Cyrillic, and Hangul; `remove-duplicate-elements.rs`, `letter-frequency.rs`, `caesar-cipher.rs`, and `flatten-a-list.rs` compile and run end-to-end.
 
 ## Diagnostics Example
 
@@ -150,7 +150,7 @@ Pass `--error-format json` to emit structured diagnostic arrays for tooling and 
 ## Current Limitations
 
 - **No lifetime checking**: lifetime parameters (`'a`) are parsed and erased; no Polonius/CFG-complete borrow analysis, and field-level partial moves are not modeled.
-- **Erased integer widths**: annotations like `i32`, `u8`, and `usize` currently share `i64` at runtime (`f32` shares `f64`).
+- **Real numeric widths & Typed HIR**: `parser.py:PRIM_ALIASES` is retired; all 12 integer widths (`i8`/`u8`..`i128`/`u128`/`isize`/`usize`) plus `f32`/`f64` are preserved end-to-end with literal suffixes, strict width checking, `Box<T>` deref coercion, `IntoIterator`, and a frozen `HirProgram` (`rustinpeace/hir.py`) decoupling `Checker` from `CodeGen`.
 - **Trait dispatch & coherence**: no `dyn Trait` trait objects, no default trait method bodies, no supertraits, no `proc_macro` / custom derives, and trait dispatch runs through Python attributes at runtime.
 - **No `async`/`.await`, `const fn`, or `unsafe` pointer semantics**: `unsafe { ... }` disables move/borrow checks inside the block; closures capture by Python reference rather than `move`.
 - **Single-file / simplified module flattening**: `pub` visibility is parsed but not enforced, and external Cargo dependencies are rejected.
@@ -161,7 +161,7 @@ Pass `--error-format json` to emit structured diagnostic arrays for tooling and 
 | Path | Description |
 |---|---|
 | `rustinpeace/` | Compiler package (20 modules, 13,485 lines, stdlib only) |
-| `tests/` | Unit, borrow, parser, macro, runtime, CLI, and corpus tests (12 files, 4,259 lines, 331 tests) |
+| `tests/` | Unit, borrow, parser, macro, HIR, runtime, CLI, and corpus tests (13 files, 364+ tests) |
 | `corpus/` | Unmodified real-world Rust programs checked against `rustc` |
 | `examples/` | Small demonstration and diagnostic examples |
 | `benchmarks/` | Benchmark runner comparing against `rustc -O` |

@@ -162,7 +162,7 @@ def _check_program(program, filename="<source>"):
         if len(unique) == 1:
             raise unique[0]
         raise CompileErrors(unique)
-    return CodeGen(program, filename=filename).gen(), list(getattr(checker, "warnings", []))
+    return CodeGen(program, filename=filename, hir=checker.build_hir()).gen(), list(getattr(checker, "warnings", []))
 
 
 def _compile_checked(source, filename="<source>"):

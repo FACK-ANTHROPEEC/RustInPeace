@@ -587,6 +587,47 @@ fn main() {
         fr.ty = "f32"
         self.assertEqual(cg.gen_binary(A.Binary(op="/", left=fl, right=fr)), "_rp_fdiv(1.0, 0.0)")
 
+    def test_codegen_hir_parity(self):
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        from rustinpeace.checker import Checker
+        from rustinpeace.codegen import CodeGen
+
+        src = '''
+#[derive(Copy, Clone)]
+struct Point { x: i64, y: i64 }
+
+const OFFSET: i64 = 10;
+
+enum Color {
+    Red,
+    Rgb(i64, i64, i64),
+}
+
+use Color::*;
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    let q = p;
+    let c = Rgb(p.x + OFFSET, q.y, 0);
+    match c {
+        Color::Red => println!("red"),
+        Color::Rgb(r, g, b) => println!("{} {} {}", r, g, b),
+    }
+}
+'''
+        prog = Parser(lex(src)).parse_program()
+        chk = Checker(prog)
+        chk.check()
+        self.assertEqual(chk.errors, [])
+        hir = chk.build_hir()
+        out_ast = CodeGen(prog, "<hir>").gen()
+        out_hir = CodeGen(prog, "<hir>", hir=hir).gen()
+        self.assertEqual(out_hir, out_ast)
+        cg_hir = CodeGen(prog, "<hir>", hir=hir)
+        self.assertIn("Point", cg_hir.copy_types)
+        self.assertEqual(cg_hir.consts["OFFSET"], 10)
+
     def test_box_new_lowering_codegen(self):
         from rustinpeace import ast_nodes as A
         from rustinpeace.codegen import CodeGen

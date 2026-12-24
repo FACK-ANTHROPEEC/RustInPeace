@@ -44,6 +44,7 @@ rustinpeace/
   checker_call.py    CallMixin: calls, generic inference, methods, trait dispatch, mini-std
   diagnostics.py     CompileError + Label, rustc-style render(), to_dict(), EXPLANATIONS (47 codes)
   types.py           immutable structured Type IR & InferCtx unification engine (occurs check, cycle-safe)
+  hir.py             frozen HirProgram snapshot decoupling Checker from CodeGen (validate_hir, side-tables)
   macro_expand.py    pure-stdlib declarative `macro_rules!` pattern matcher, transcriber & hygiene gensym
   codegen.py         AST → self-contained Python source (target/debug/<name>.py)
   runtime_source.py  the runtime shim embedded at the top of every generated .py
@@ -549,6 +550,11 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   - **Declarative macros (`macro_expand.py`)**: pure-stdlib `macro_rules!` parser/expander supporting all 8 fragment specifiers, `*`/`+`/`?` repetitions, multi-arm dispatch, recursion limits, and gensym hygiene (`__rip_m{id}_{name}`) for template-local `let` bindings — wired into `cli.py`.
   - **Diagnostics & CLI**: aligned multi-line/tab/Unicode/multi-file rendering, `to_dict()`, `--error-format json`, `--explain E0xxx`, and `EXPLANATIONS` covering all 47 emitted `E0xxx` codes.
   - **Real-world parity**: `caesar-cipher.rs` matches `rustc --edition 2015`; `palindrome-detection-1.rs` and `letter-frequency.rs` compile and run end-to-end.
+- **Wave 10–14 highlights** (364+ tests passing):
+  - **Wave 10**: `Box::new`/`Box::into_inner` + deref coercion, integer `wrapping_{add,sub,mul}`/`saturating_{add,sub}`, `ref`/`ref mut` binding patterns, and `#[cfg(...)]` attributes.
+  - **Wave 11**: `@` subpattern bindings (`PatIdent.subpat`), `#[test]` attribute, `mem::swap`, `iter::once`/`Once<T>`, `vec::IntoIter<T>`, `IntoIterator`, and local enum glob imports (`use Enum::*;`).
+  - **Wave 13**: Retired `parser.py:PRIM_ALIASES`; all 12 integer widths + `f32`/`f64` are preserved end-to-end with `IntLit.suffix`/`FloatLit.suffix`, strict width checking, real `Vec<u8>` / `u8 as char`, and `Iterator::enumerate() -> (usize, T)`.
+  - **Wave 14**: Added `rustinpeace/hir.py` (`HirProgram`, `lower_to_hir`, `validate_hir`) and `Checker.build_hir()` wired into `cli.py` -> `CodeGen(program, filename=filename, hir=...)` for clean `Checker`/`CodeGen` decoupling.
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 

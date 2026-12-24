@@ -56,9 +56,10 @@ def is_scalar_mut_ref(t):
 
 
 class CodeGen:
-    def __init__(self, program, filename="<source>"):
+    def __init__(self, program, filename="<source>", hir=None):
         self.program = program
         self.filename = filename
+        self.hir = hir
         self.lines = []
         self.ind = 0
         self.scopes = []
@@ -72,12 +73,41 @@ class CodeGen:
         self.assoc_py = {}
         self.method_attr = {}       # (target, method) -> python attribute name
         self.has_main = False
-        self.copy_types = {it.name for it in program.items
-                           if isinstance(it, (A.StructDecl, A.EnumDecl))
-                           and "Copy" in (getattr(it, "derives", []) or [])}
-        self.consts = {it.name: getattr(it, "evaluated", 0) for it in program.items
-                       if isinstance(it, A.ConstDecl)}
+        if hir is not None:
+            self.copy_types = set(hir.copy_types)
+            self.consts = {
+                k: (v[1] if isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], str) else v)
+                for k, v in hir.consts.items()
+            }
+        else:
+            self.copy_types = {it.name for it in program.items
+                               if isinstance(it, (A.StructDecl, A.EnumDecl))
+                               and "Copy" in (getattr(it, "derives", []) or [])}
+            self.consts = {it.name: getattr(it, "evaluated", 0) for it in program.items
+                           if isinstance(it, A.ConstDecl)}
         self.static_py = {}
+
+    def _node_ty(self, node):
+        if self.hir is not None:
+            ty = self.hir.node_types.get(id(node))
+            if ty is not None:
+                return ty
+        return getattr(node, "ty", None)
+
+    def _populate_glob_variants(self):
+        if self.hir is not None:
+            for vname, target in self.hir.glob_variants.items():
+                if target in self.variant_cls:
+                    self.glob_variant_cls[vname] = self.variant_cls[target]
+            return
+        for item in self.program.items:
+            if isinstance(item, A.UseDecl):
+                parts = getattr(item, "path", None) or []
+                if len(parts) == 2 and parts[1] == "*":
+                    ename = parts[0]
+                    for (ev_enum, ev_name), vcls in self.variant_cls.items():
+                        if ev_enum == ename:
+                            self.glob_variant_cls[ev_name] = vcls
 
     def needs_cp(self, t):
         """Does this static type contain a user type that derives `Copy`?"""
@@ -167,14 +197,7 @@ class CodeGen:
                 self.gen_struct(item)
             elif isinstance(item, A.EnumDecl):
                 self.gen_enum(item)
-        for item in self.program.items:
-            if isinstance(item, A.UseDecl):
-                parts = getattr(item, "path", None) or []
-                if len(parts) == 2 and parts[1] == "*":
-                    ename = parts[0]
-                    for (ev_enum, ev_name), vcls in self.variant_cls.items():
-                        if ev_enum == ename:
-                            self.glob_variant_cls[ev_name] = vcls
+        self._populate_glob_variants()
         for item in self.program.items:
             if isinstance(item, A.ImplBlock):
                 if item.trait_name is not None:

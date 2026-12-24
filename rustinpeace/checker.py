@@ -232,3 +232,8 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         raise CompileError(
             f"no method named `{name}` found for type `{ty}` in the current scope",
             code="E0599", span=span)
+
+    def build_hir(self):
+        """Lower this finished Checker state into an immutable typed `HirProgram`."""
+        from .hir import lower_to_hir
+        return lower_to_hir(self)
