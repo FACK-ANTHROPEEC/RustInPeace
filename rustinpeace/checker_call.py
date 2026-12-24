@@ -2,7 +2,8 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    base, compat, fn_type_parts, is_fn_type, mentions_typevar, split_args, subst_type, type_head,
+    array_parts, base, compat, fn_type_parts, is_fn_type, mentions_typevar, split_args,
+    subst_type, type_head,
 )
 
 
@@ -21,6 +22,7 @@ class CallMixin:
             name = callee.name
             cvar = self.lookup(name)
             if cvar is not None and is_fn_type(cvar.type):
+                cvar.used = True
                 if cvar.moved and not self.unsafe_depth:
                     self.moved_use_error(name, cvar, callee.span)
                 ptys, rty = fn_type_parts(cvar.type)
@@ -55,9 +57,11 @@ class CallMixin:
             if fn is None:
                 path = self.uses.get(name)
                 if path is not None:
+                    self.used_imports.add(name)
                     return self._check_mini_std_call(path, args, e)
                 raise CompileError(
                     f"cannot find function `{name}` in this scope", code="E0425", span=callee.span)
+            self.referenced.add(name)
             if fn.tparams:
                 e.call_kind = "fn"
                 return self._check_generic_call(fn, args, e, hint=hint)
@@ -232,7 +236,19 @@ class CallMixin:
             self._check_call_args(fn, args, e, subst=subst)
             e.call_kind = "method"
             e.method_target = head
+            if fn.self_kind == "value" and self.type_is_copy(rt):
+                e.recv_copy = True
             return subst_type(fn.ret, subst)
+        if head in getattr(self, "iter_items", {}):
+            elem = self.iter_items[head]
+            if name == "next":
+                self._arity(0, args, e, "method `next`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return f"Option<{elem}>"
+            adapted = self._check_adapter(e, elem)
+            if adapted is not None:
+                return adapted
         trait_hit = self._trait_method_candidates(head, name)
         if len(trait_hit) > 1:
             names = ", ".join(f"`{t}`" for t, _ in trait_hit)
@@ -249,6 +265,10 @@ class CallMixin:
             e.call_kind = "trait_method"
             e.trait_name = trait_name
             e.method_target = head
+            if tm.self_kind == "value" and self.type_is_copy(rt):
+                e.recv_copy = True
+            if trait_name == "Iterator" and name == "next" and head in getattr(self, "iter_items", {}):
+                return f"Option<{self.iter_items[head]}>"
             return subst_type(tm.ret, subst)
         if head in self.structs or head in self.enums:
             if name == "clone":
@@ -266,6 +286,10 @@ class CallMixin:
 
         if rt.startswith("Vec<") and rt.endswith(">"):
             elem = rt[4:-1]
+            if name == "into_iter":
+                self._arity(0, args, e, "method `into_iter`")
+                e.call_kind = "builtin"
+                return f"Iter<{elem}>"
             if name == "push":
                 self._arity(1, args, e, "method `push`")
                 self.require_mut_borrow(recv)
@@ -301,8 +325,34 @@ class CallMixin:
                 return f"Iter<{elem}>"
             self.no_method(name, rt, e.span)
 
+        ap = array_parts(rt)
+        if ap is not None:
+            arr_elem, _arr_n = ap
+            if name == "len":
+                self._arity(0, args, e, "method `len`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "is_empty":
+                self._arity(0, args, e, "method `is_empty`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name in ("iter", "into_iter"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return f"Iter<{arr_elem}>"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
         if (rt.startswith("Iter<") and rt.endswith(">")) or rt == "Chars":
             elem = rt[5:-1] if rt.startswith("Iter<") else "char"
+            if name == "next":
+                self._arity(0, args, e, "method `next`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return f"Option<{elem}>"
             adapted = self._check_adapter(e, elem)
             if adapted is not None:
                 return adapted

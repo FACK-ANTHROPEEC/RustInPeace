@@ -61,6 +61,31 @@ def tuple_elems(t):
     return split_args(t[1:-1]) if is_tuple(t) else []
 
 
+def array_parts(t):
+    """`[i64;3]` -> ('i64', 3); None if `t` is not an array type."""
+    if not (t.startswith("[") and t.endswith("]") and ";" in t):
+        return None
+    inner = t[1:-1]
+    # split at the top-level `;` (element type may contain `[T;N]` or tuples)
+    depth = 0
+    for i, ch in enumerate(inner):
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            elem = inner[:i].strip()
+            n = inner[i + 1:].strip()
+            if n.isdigit():
+                return elem, int(n)
+            return None
+    return None
+
+
+def is_array(t):
+    return array_parts(t) is not None
+
+
 def is_copy(t):
     if t.startswith("&"):
         return True
@@ -70,6 +95,9 @@ def is_copy(t):
         return True
     if is_tuple(t):
         return all(is_copy(x) for x in tuple_elems(t))
+    ap = array_parts(t)
+    if ap is not None:
+        return is_copy(ap[0])
     if t.startswith("Option<") and t.endswith(">"):
         return is_copy(t[7:-1])
     if t.startswith("Result<") and t.endswith(">"):
@@ -121,6 +149,9 @@ def subst_type(t, mapping):
         return "&" + subst_type(t[1:], mapping)
     if is_tuple(t):
         return "(" + ",".join(subst_type(x, mapping) for x in tuple_elems(t)) + ")"
+    ap = array_parts(t)
+    if ap is not None:
+        return "[" + subst_type(ap[0], mapping) + ";" + str(ap[1]) + "]"
     if is_fn_type(t):
         ptys, rt = fn_type_parts(t)
         return ("fn(" + ",".join(subst_type(x, mapping) for x in ptys)
@@ -159,6 +190,11 @@ def compat(expected, actual):
     if is_tuple(e) and is_tuple(a):
         ee, aa = tuple_elems(e), tuple_elems(a)
         return len(ee) == len(aa) and all(compat(x, y) for x, y in zip(ee, aa))
+    ape, apa = array_parts(e), array_parts(a)
+    if ape is not None or apa is not None:
+        if ape is None or apa is None:
+            return False
+        return ape[1] == apa[1] and compat(ape[0], apa[0])
     for ctor in ("Vec", "Option"):
         p = ctor + "<"
         if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
@@ -270,6 +306,9 @@ class Var:
     mutable: bool = False
     moved: bool = False
     moved_at: object = None
+    span: object = None
+    used: bool = False
+    mut_used: bool = False
 
 
 @dataclass
@@ -283,6 +322,8 @@ class FnInfo:
     tparams: list = None      # list[TypeParam]: generic fn params, or enclosing impl's
     self_type: Optional[str] = None   # concrete/general Self type for impl items
     trait_name: Optional[str] = None  # set for methods of `impl Trait for Type`
+    span: object = None
+    allows: list = None
 
 
 @dataclass

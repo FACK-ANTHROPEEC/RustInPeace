@@ -27,12 +27,12 @@ are released at the end of the call. Any borrow still alive is released at the
 end of the block that created it.
 """
 from .checker_types import (  # re-exported for codegen and callers
-    BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, Var, _py_ident, base, compat,
-    count_placeholders, fn_type_parts, is_copy, is_fn_type, is_tuple, mentions_typevar,
+    BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, Var, _py_ident, array_parts, base, compat,
+    count_placeholders, fn_type_parts, is_array, is_copy, is_fn_type, is_tuple, mentions_typevar,
     norm_unknown, parse_format, split_args, subst_type, trait_attr, tuple_elems,
     type_head, unknown,
 )
-from .diagnostics import CompileError, Label
+from .diagnostics import CompileError, Label, Warning
 from .checker_borrow import BorrowMixin
 from .checker_call import CallMixin
 from .checker_collect import CollectMixin
@@ -45,6 +45,13 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
     def __init__(self, program):
         self.program = program
         self.errors = []       # accumulated CompileErrors (checker keeps going)
+        self.warnings = []     # lint warnings (unused vars, dead code, ...)
+        self.fn_vars = {}      # id(Var) -> (name, Var, span) for bindings in the current fn
+        self.cur_allows = set()  # expanded #[allow(...)] lints for the current fn
+        self.use_decls = []    # (local, path, span, allows) for unused-import lints
+        self.used_imports = set()
+        self.referenced = set()  # fns referenced by other fns (dead_code lint)
+        self._warned = set()
         self.fns = {}          # name -> FnInfo
         self.methods = {}      # (target, name) -> FnInfo
         self.assoc = {}        # (target, name) -> FnInfo
@@ -55,6 +62,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.struct_derives = {}   # name -> set of derives
         self.enum_derives = {}     # name -> set of derives
         self.traits = {}           # trait name -> {method name: FnInfo (signature)}
+        self.iter_items = {}       # type name -> Item type for `impl Iterator for Type`
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.uses = {}             # local name -> full path tuple (mini-std imports)
         self.cur_tbounds = {}      # type param name -> [bound] in the fn being checked
@@ -81,6 +89,8 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             for methods in list(by_type.values()):
                 for fn in list(methods.values()):
                     self._check_one(fn)
+        self._warn_unused_imports()
+        self._warn_dead_code()
         return self
 
     def _check_one(self, fn):
@@ -94,6 +104,77 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             if name in scope:
                 return scope[name]
         return None
+
+    # ------------------------------------------------------------- warnings
+    UNUSED_GROUPS = {
+        "unused": {"unused_variables", "unused_mut", "unused_imports", "dead_code",
+                   "unused_assignments", "unreachable_code"},
+        "unused_variables": {"unused_variables"},
+    }
+
+    def expand_allows(self, allows):
+        out = set()
+        for a in allows or []:
+            if a in ("warnings", "all"):
+                out.add("*")
+            elif a in self.UNUSED_GROUPS:
+                out |= self.UNUSED_GROUPS[a]
+            else:
+                out.add(a)
+        return out
+
+    def bind_var(self, name, ty, mutable=False, span=None):
+        v = Var(ty, mutable=mutable, span=span)
+        if name and name != "self":
+            self.fn_vars[id(v)] = (name, v, span)
+        return v
+
+    def _lint_allowed(self, category, allows=None):
+        s = self.cur_allows if allows is None else self.expand_allows(allows)
+        return "*" in s or category in s
+
+    def warn(self, category, title, span, label="", note=None, help=None, allows=None):
+        if self._lint_allowed(category, allows):
+            return
+        key = (category, getattr(span, "line", 0), getattr(span, "col", 0), title)
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        labels = None
+        if span is not None:
+            labels = [Label(span, label, True)]
+        self.warnings.append(Warning(title, span=span, labels=labels, note=note, help=help))
+
+    def emit_fn_warnings(self, fn):
+        for _vid, (name, var, span) in list(self.fn_vars.items()):
+            if not name or name.startswith("_") or name == "self":
+                continue
+            at = span or getattr(fn, "span", None)
+            if not var.used:
+                self.warn("unused_variables", f"unused variable: `{name}`", at,
+                          label="unused variable",
+                          help=f"if this is intentional, prefix it with an underscore: `_{name}`")
+            elif var.mutable and not var.mut_used:
+                self.warn("unused_mut", "variable does not need to be mutable", at,
+                          label="not needed",
+                          help=f"consider removing `mut`: `let {name} = ...`")
+
+    def _warn_unused_imports(self):
+        for local, path, span, allows in getattr(self, "use_decls", []):
+            if local == "Vec":
+                continue        # type import; usage is not tracked per-type
+            if local in self.used_imports:
+                continue
+            self.warn("unused_imports", f"unused import: `{'::'.join(path)}`", span,
+                      label="unused import", allows=allows)
+
+    def _warn_dead_code(self):
+        for name, fn in self.fns.items():
+            if name == "main" or name.startswith("_") or name in self.referenced:
+                continue
+            self.warn("dead_code", f"function `{name}` is never used",
+                      getattr(fn, "span", None), label="never used",
+                      allows=getattr(fn, "allows", None))
 
     def type_mismatch(self, expected, found, span, title="mismatched types"):
         raise CompileError(

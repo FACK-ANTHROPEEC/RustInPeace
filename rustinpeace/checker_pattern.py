@@ -24,11 +24,11 @@ class PatternMixin:
         if isinstance(pat, A.PatWild):
             return False, []
         if isinstance(pat, A.PatIdent):
-            self.scopes[-1][pat.name] = Var(st, False)
+            self.scopes[-1][pat.name] = self.bind_var(pat.name, st, False, pat.span)
             return False, []
         if isinstance(pat, A.PatAt):
             r, keys = self._check_pattern(pat.sub, st)
-            self.scopes[-1][pat.name] = Var(st, False)
+            self.scopes[-1][pat.name] = self.bind_var(pat.name, st, False, pat.span)
             return r, keys
         if isinstance(pat, A.PatTuple):
             bt = base(st)
@@ -69,7 +69,7 @@ class PatternMixin:
                     if not (compat(first[n].type, sub[n].type) or compat(sub[n].type, first[n].type)):
                         self.type_mismatch(first[n].type, base(sub[n].type), pat.span)
             for n, v in first.items():
-                self.scopes[-1][n] = Var(v.type, False)
+                self.scopes[-1][n] = self.bind_var(n, v.type, False, pat.span)
             refut = all(r for r, _, _ in results)
             keys = []
             for _, k, _ in results:

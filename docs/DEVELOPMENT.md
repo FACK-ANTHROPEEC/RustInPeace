@@ -4,9 +4,10 @@ This is the developer-facing document: how the toy is put together, how to add a
 language feature to it, what it deliberately does *not* do yet, and the ordered
 plan for making it less of a toy.
 
-Status line: `rustinpeace 0.4.0` — Rust subset → Python source → CPython.
-Everything here is stdlib-only Python. The v0.2.0 (P0), v0.3.0 (P1) and v0.4.0 (P2) roadmap items are
-implemented, and CI runs the suite on every push.
+Status line: `rustinpeace 0.5.0` — Rust subset → Python source → CPython.
+Everything here is stdlib-only Python. The v0.2.0 (P0), v0.3.0 (P1) and v0.4.0 (P2) roadmap items,
+the release/outreach work, and the v0.5.0 "Rust-ness hardening" items are implemented, and CI runs
+the suite on every push.
 
 ---
 
@@ -19,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 127 tests, ~1 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 140 tests, ~1.5 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -47,8 +48,9 @@ rustinpeace/
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
-                     iterators, slicing, generics, traits, derive, asserts, mini_std, bench_fib,
-                     bench_hello, bench_loop, bench_string)
+                     iterators, iter_trait (custom `impl Iterator`), slicing, arrays, copy_semantics,
+                     generics, traits, derive, asserts, mini_std, bench_fib, bench_hello, bench_loop,
+                     bench_string)
                      plus intentional failure cases: ownership_fail.rs (E0382), borrow_fail.rs
                      (E0502), multi_error.rs (three E0308s)
 tests/               unittest suite (examples, every error code branch, CLI behaviour;
@@ -71,8 +73,17 @@ Rules that keep it simple:
   `vec_new` / `enum_variant` / `assoc` / `method`), by-name dispatch for builtin
   methods (`len`, `push`, `unwrap`, …), plus `variant_cls` / `struct_py` maps.
 - **Every diagnostic is a `CompileError`** with an optional rustc error code,
-  primary/secondary `Label`s with spans, `note` and `help`. `cli.py` renders it
+  primary/secondary `Label`s with spans, `note` and `help`. Non-fatal diagnostics are
+  `Warning(CompileError)` (`is_warning=True`); `cli._compile_checked` returns
+  `(python_source, warnings)`, `diagnostics.render_warning` renders them, and the CLI prints
+  them before `Finished` plus a `generated N warnings` summary. `cli.py` renders errors
   with `diagnostics.render(err, source, filename)`.
+- **Every runtime panic carries a source location.** Codegen passes `loc(node)` =
+  `"file:line:col"` to `_rp_panic` / `_rp_index` / `_rp_unwrap` / `_rp_iadd` / `_rp_assert*` /
+  `_rp_panic*` calls; `_rp_panic(msg, loc)` prints the modern rustc shape and honours
+  `RUST_BACKTRACE`. `i64` arithmetic lowers to `_rp_iadd/_rp_isub/_rp_imul/_rp_ineg/_rp_idiv/_rp_imod`
+  (overflow checks on unless `RUSTINPEACE_RELEASE` is set; `run -O` sets it for the child process,
+  so release wraps).
 - **Codegen emits readable Python** (sanitized identifiers, real `def`, `if`,
   `for`). No bytecode tricks. `target/debug/x.py` is meant to be opened and read.
 - **The generated file is self-contained.** `runtime_source.RUNTIME` is prepended
@@ -88,11 +99,15 @@ Rules that keep it simple:
 ### Data model quick reference (`checker_types.py` + the `checker_*.py` mixins)
 
 - Types are plain strings: `i64`, `f64`, `bool`, `char`, `str`, `String`, `()`,
-  `(T,U)` tuples (normalised, no spaces), `Vec<T>`, `Option<T>`, `Result<T,E>`,
-  `&T`, `&mut T`, `Iter<T>`, `Chars`, `fn(T,U)->R` closures, struct/enum names,
-  `?` for "unknown, needs a hint", and `!` for "never / diverges" (coerces to anything).
-- `is_copy(t)` decides move semantics (refs, primitives, all-Copy tuples are
-  Copy; structs, enums, `Vec`, `String`, non-Copy `Option`/`Result` are not).
+  `(T,U)` tuples (normalised, no spaces), `Vec<T>`, `[T;N]` fixed-size arrays,
+  `Option<T>`, `Result<T,E>`, `&T`, `&mut T`, `Iter<T>`, `Chars`, `fn(T,U)->R` closures,
+  struct/enum names, `?` for "unknown, needs a hint", and `!` for "never / diverges"
+  (coerces to anything). `array_parts("[T;N]")` splits arrays (`is_array`), and
+  `subst_type`/`compat`/`is_copy` understand them (`[T;N]` is Copy iff `T` is).
+- `is_copy(t)` decides move semantics (refs, primitives, all-Copy tuples/arrays,
+  Copy-derived structs/enums via `CollectMixin.type_is_copy` are Copy; structs, enums,
+  `Vec`, `String`, non-Copy `Option`/`Result` are not). `#[derive(Copy)]` is checked by
+  `_validate_derives` (E0204 if any field is not Copy; parser makes `Copy` imply `Clone`).
 - `compat(expected, actual)` is deliberately loose: auto-deref refs, `str` ↔
   `String` interchangeable.
 - Per-variable state: `Var(type, mutable, moved, moved_at)`; active borrows:
@@ -119,7 +134,15 @@ Rules that keep it simple:
   move the scrutinee of `match` / `if let`). Guards are checked after the
   pattern bindings and do not count towards exhaustiveness.
 - Checker annotations consumed by codegen: `expr.ty`, `call.call_kind`,
-  `try_expr.try_kind` (`option` / `result`), `expr.call_kind` for builtins.
+  `try_expr.try_kind` (`option` / `result`), `expr.call_kind` for builtins,
+  `For.elem_ty` (used for Copy-aware loop bindings), `MethodCall.recv_copy`
+  (Copy value receiver for by-value `self` methods), `ArrayLit.repeat`/`items`.
+  Array bounds checks reuse `_rp_index` / `_rp_set_index` (arrays are Python lists at runtime).
+  Warnings are collected on `Checker.warnings` (deduped by `(category, line, col, title)`),
+  with `#[allow(...)]` state on each `FnDecl` (`expand_allows`: `unused` group, `warnings`/`all`
+  → `*`; `bind_var` records vars for `emit_fn_warnings`; `_warn_unused_imports` and
+  `_warn_dead_code` run at the end of `check`; unreachable code is detected in `check_block`
+  via `stmt_diverges`).
   Closures carry `param_types` and `ret_ty`; `call_kind` may also be
   `closure_call` (calling a variable of type `fn(...)->...`).
 - Closures: parameter types come from an explicit annotation, a `fn(...)->...`
@@ -130,9 +153,15 @@ Rules that keep it simple:
   lowered to nested Python `def`s emitted before the enclosing statement, so
   block bodies and value-position `if`/`match` work inside them.
 - Iterator adapters (`map`, `filter`, `enumerate`, `sum`, `collect`, `count`,
-  `take`, `skip`, `rev`) live in `_check_adapter` / `gen_method` and are
-  **eager** Python lists; `Iter<T>` / `Chars` / adapters are all lists at
-  runtime. `for (i, x) in ...` uses `For.pat` + `codegen.py_target`.
+  `take`, `skip`, `rev`) live in `_check_adapter` / `gen_method` and lower to **lazy**
+  pull-based runtime objects (`_RpIterBase`, `_RpListIter`, `_RpMap`, `_RpFilter`,
+  `_RpEnumerate`, `_RpTake`, `_RpSkip`, `_RpRev`) created by `_rp_iter`/`_rp_chars`/...;
+  `.collect()` calls `_rp_collect` (a list), `.next()` calls `_rp_next` (Option).
+  `Iterator` is pre-seeded in `Checker.traits`; `impl Iterator for T` with
+  `fn next(&mut self) -> Option<E>` records `E` in `Checker.iter_items`, which drives
+  `for x in t`, `.next()` and adapters; `gen_trait_impl` attaches `__iter__`/`__next__`
+  to the generated class so Python's `for` and the runtime adapters consume it directly.
+  `for (i, x) in ...` uses `For.pat` + `codegen.py_target`.
 - Generics: type parameters are part of the type string (`Pair<i64>`,
   `List<i64>`, `Either<i64,String>`); `type_head` / `subst_type` split a head
   from its args and replace type variables (and `Self`). `FnDecl`,
@@ -166,11 +195,16 @@ Rules that keep it simple:
   treats a bound that names a declared trait as `base(ty) in trait_impls[bound]`
   (or membership in `cur_tbounds`), so `T: Area` works in fn/struct/impl bounds
   and is checked at generic call sites, struct literals and constructors.
-- Attributes/derives: `parse_attrs` handles `#[derive(...)]` (Debug, Clone, PartialEq,
-  Eq -> also adds PartialEq) and ignores `#[allow(...)]`; structs/enums store
-  `derives`. Codegen emits `__eq__` for PartialEq on structs (field-wise) and per
-  enum variant (`type(other) is type(self)`); `clone()` on a user struct/enum is
-  only accepted by the checker when `Clone` is derived (E0599 with a help line).
+- Attributes/derives: `parse_attrs` handles `#[derive(...)]` (Debug, Clone, Copy, PartialEq,
+  Eq -> also adds PartialEq; Copy -> also adds Clone) and `#[allow(...)]` (lints are collected
+  on the item and inherited by functions). Structs/enums store `derives` and `allows`.
+  Codegen emits `__eq__` for PartialEq on structs (field-wise) and per enum variant
+  (`type(other) is type(self)`); `clone()` on a user struct/enum is only accepted by the
+  checker when `Clone` is derived (E0599 with a help line). For `Copy`, codegen marks the class
+  with `_rp_copy = True` and `CodeGen.needs_cp(t)` / `gen_typed_value(expr)` wrap values of
+  Copy-containing types in `_rp_cp(...)` at bindings, assignments, call/method arguments,
+  returns, struct-literal fields, array/`vec!` elements, pattern bindings and Copy-typed `for`
+  variables; `_rp_cp` recursively copies `_rp_copy` objects and passes everything else through.
   `Debug` is effectively always on (`__repr__` is emitted for every struct/enum).
 - Multi-error checking: `Checker.errors` accumulates recoverable `CompileError`s.
   `collect` wraps each item, `check` wraps each fn/method, and `check_block`
@@ -180,10 +214,16 @@ Rules that keep it simple:
   the single error directly or `CompileErrors` (a `CompileError` whose `.errors`
   holds all of them). `diagnostics.render_all` renders each and appends
   `error: aborting due to N previous errors`.
-- Macros: `assert!` / `assert_eq!` store the condition(s) first in `Macro.args`
-  and format args after; codegen `_format_parts` expands inline captures for all
-  format macros and emits `_rp_assert(cond, msg)` / `_rp_assert_eq(l, r, msg)`
-  (runtime `_rp_panic` -> exit 101; assert_eq shows `left` / `right`).
+- Macros: `assert!` / `assert_eq!` / `assert_ne!` store the condition(s) first in
+  `Macro.args` and format args after; codegen `_format_parts` expands inline captures for all
+  format macros (`println!`, `print!`, `eprintln!`, `eprint!`, `format!`) and emits
+  `_rp_assert(cond, msg, loc)` / `_rp_assert_eq(l, r, msg, loc)` / `_rp_assert_ne(...)`
+  (runtime `_rp_panic(msg, loc)` -> modern panic text, exit 101; assert_eq/ne show
+  `left` / `right`). `panic!`/`unreachable!` default to "explicit panic" / "internal error:
+  entered unreachable code" and carry the call-site location. `matches!(expr, pat)` is parsed
+  with a real pattern (`e.args = [expr, pattern]`), checked against a temporary scope, and
+  lowered by `gen_pattern` to a boolean condition. `assert` macros enforce arity at parse
+  time (E0061).
 - Mini-std: `UseDecl(path, alias)`; `Checker.uses` maps the local name to a
   path tuple. Allowed paths: `std::cmp::max`, `std::cmp::min`, `std::vec::Vec`
   (anything else E0432). Calls by imported name or by full path go through
@@ -222,7 +262,7 @@ Worked recipe — the same order every time:
 8. **Docs**: update the Supported subset / Not supported lists in `README.md`
    and tick the item in §6 below.
 
-## 5. Known limitations (honest list, 0.2.0-P0)
+## 5. Known limitations (honest list, 0.5.0)
 
 Language / checker:
 
@@ -244,7 +284,15 @@ Language / checker:
   function's error type (no `From` conversions). `?` on `Option` inside a
   `Result` function (and vice versa) is rejected.
 - No field-level move tracking; field reads are treated as Copy.
-- Structs/enums are never `Copy`; no `#[derive]`; no `Drop`/destructors.
+- `Copy` is derive-only: no manual `impl Copy for T`, no `Drop`/destructors. `#[derive(Copy)]`
+  is rejected (E0204) unless every field is already Copy, and `#[derive(Copy)]` implies
+  `Clone`. Value semantics are implemented by `_rp_cp` at bindings, arguments, returns,
+  struct-literal fields, array/`vec!` elements, pattern bindings and Copy-typed `for`
+  variables; raw references (`&`/`&mut`) and values already inside a Python list/map
+  reached through an alias are not cloned until they cross one of those boundaries.
+- Loops over a `Copy` type copy each iteration variable; loops over `&T`/`Vec<T>` alias
+  elements (as in Rust, where iterating `&v` yields references). Closures capturing a Copy
+  variable by reference still observe later mutations of the original (no capture-by-copy).
 - Exhaustiveness is syntactic and coarse: variants/bool literals/Option/Result
   by name; or-patterns contribute each alternative's key; guards do not count;
   tuples and integer/string literals always need a `_` arm.
@@ -260,12 +308,12 @@ Language / checker:
   function/loop (matching Rust), not a helper.
 - Or-pattern codegen binds from the first alternative; alternatives that bind
   the same name at different payload positions are not supported.
-- Closures + iterators are simplified: adapters are eager (no lazy pipelines,
-  no infinite iterators), closures capture by Python late-binding reference
-  (reassigning a captured variable is visible to an existing closure; `move`
-  closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures cannot be
-  stored in struct fields or returned from functions, and nothing tracks
-  borrows captured by a closure.
+- Closures + iterators are simplified: adapters are lazy pull-based runtime objects, but
+  `rev` materializes its input and there are no infinite iterator constructors; closures
+  capture by Python late-binding reference (reassigning a captured variable is visible to an
+  existing closure; `move` closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures
+  cannot be stored in struct fields or returned from functions, and nothing tracks borrows
+  captured by a closure.
 - Generics are simplified: no turbofish (`id::<i64>(x)`), no generic methods
   (`impl<T> Pair<T>` only; impls must be written `impl<T> Pair<T>` and inherit
   bounds from the type declaration), no `where` clauses / associated types /
@@ -283,8 +331,10 @@ Language / checker:
   `Box<dyn Trait>` or UFCS (`Trait::method`) disambiguation — two traits with
   the same method name on one type is E0034. Inherent methods shadow trait
   methods. At runtime impl methods become `_rp_t...` class attributes.
-- No lifetimes, no `use`/`mod`, no fixed-size arrays or slice views
-  (see the slicing bullet), no `as`, no `assert!`.
+- No lifetimes, no `mod`, no slice views: arrays exist as `[T; N]` values but cannot be
+  sliced or coerced to `&[T]`, and `[value; n]` requires a literal count and a `Copy`
+  element type (no const generics/const items). Slicing `Vec`/`String` copies (see the
+  slicing bullet). `as` only covers the `i64`/`f64`/`bool`/`char` table (E0054/E0605).
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
@@ -296,14 +346,20 @@ Language / checker:
   `CompileError`); the checker recovers per statement/item and keeps going, so
   an error in one statement can cause follow-up errors (e.g. an unbound `let`
   name used later). There is no rustc-style 100-error cap.
-- Derives: only `Debug`, `Clone`, `PartialEq`, `Eq`; no `Copy`, `Hash`,
-  `Default`, `PartialOrd`, `Ord`, or custom derive macros. `#[allow(...)]` is
-  parsed and ignored; any other attribute is an error. `Debug` output is the
-  always-generated `__repr__`.
+- Derives: only `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`; no `Hash`, `Default`,
+  `PartialOrd`, `Ord`, or custom derive macros. `#[allow(...)]` suppresses the built-in
+  lints (`unused_variables`, `unused_mut`, `unused_imports`, `dead_code`, `unreachable_code`;
+  groups `unused`, `warnings`, `all`); unknown lint names are accepted and ignored, and
+  `#[deny]`/`#[warn]`/`#[forbid]` are not attributes this toy knows (error). `Debug` output is
+  the always-generated `__repr__`. Warnings are only the five built-in lints; `unused_mut`
+  is tracked via `Var.mut_used`, `unused_variables` skips `_`-prefixed names and `self`.
 - Mini-std: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec`; `max`/`min`
   take two values of the same orderable type (`i64`/`f64`/`char`/`str`/`String`),
-  `Vec::from` only accepts another `Vec` (deep copy). `assert!` / `assert_eq!`
-  take either no message or a string-literal message with format args.
+  `Vec::from` only accepts another `Vec` (deep copy). `assert!` / `assert_eq!` / `assert_ne!`
+  take either no message or a string-literal message with format args. The built-in
+  `Iterator` trait is always in scope (no `use std::iter::Iterator` needed); `split` returns
+  a `Vec<str>`, not an iterator; `matches!` accepts patterns only (no guards, consistent
+  with std); `eprintln!`/`eprint!` write to stderr.
 
 ## 6. Roadmap
 
@@ -389,7 +445,7 @@ Item 18: `--emit tokens` / `--emit ast` dumps (also `check --emit ...`).
 | 17 ✅ | `-O` joke + wider benchmark | `rustinpeace run -O` (calls CPython with `-OO`, "removes docstrings, can't get slower"); bench adds hello / loop / string cases | README table refreshed with real numbers |
 | 18 ✅ | `--emit` debug switch | `--emit tokens`, `--emit ast` | `fib.rs` token stream / AST dumps |
 
-### v0.5.0 — Release & outreach (P3) — done
+### Release & outreach (P3) — done (tagged `v0.4.0`)
 
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
@@ -400,13 +456,33 @@ Notes: `v0.2.0`, `v0.3.0` and `v0.4.0` are tagged and released (`v0.3.0` is
 back-tagged at `f13f392`; its items 7–12 are also summarised in the `v0.4.0`
 notes). CI runs `unittest` (Python 3.10 + 3.13) and a `fib.rs` smoke run on every push.
 
+### v0.5.0 — Rust-ness hardening (P4) — implemented
+
+The "does it actually feel like Rust?" pass: modern panics with locations, real `i64`
+with overflow checks and release wrapping, `as` casts, compiler warnings with working
+`#[allow(...)]`, lazy iterators + a built-in `Iterator` trait, fixed-size arrays,
+`#[derive(Copy)]` value semantics, `matches!`, `assert_ne!` and `eprintln!`.
+
+| # | Item | Scope | Acceptance |
+|---|------|-------|------------|
+| 21 ✅ | Modern panic | `_rp_panic(msg, loc)` prints `thread 'main' panicked at file:line:col:` + note; `RUST_BACKTRACE=1` prints a pretend backtrace; every runtime panic site passes `loc`; `panic!()`/`unreachable!()` default messages; exit 101 | `examples/panic`-style tests assert file:line and backtrace note; `RUST_BACKTRACE` env test |
+| 22 ✅ | Real `i64` + `as` | literal range check (E0308-style compile error), overflow checks on `+ - * / % -x` (panic in dev, wrap under `run -O` via `RUSTINPEACE_RELEASE`), `Cast` AST node + `as` casts (`f64→i64` via `_rp_f2i`, `bool`/`char→i64`, `i64→f64`, identity), E0054/E0605 for invalid casts | tests: out-of-range literal, `x + 1` overflow panic, `-O` wraps to `-9223372036854775808`, cast output and errors |
+| 23 ✅ | Warnings + `#[allow]` | `Warning` diagnostics, `render_warning`, CLI warning summary `generated N warnings`; lints `unused_variables`, `unused_mut`, `unused_imports`, `dead_code`, `unreachable_code`; `#[allow(...)]` works incl. `unused`/`warnings`/`all` | `test_warnings_and_allow` checks all five lints, suppression, and CLI summary |
+| 24 ✅ | Lazy iterators + `Iterator` trait | pull-based `_RpListIter/_RpChars/_RpMap/_RpFilter/_RpEnumerate/_RpTake/_RpSkip/_RpRev`, `_rp_iter/_rp_next/_rp_sum/_rp_collect`; built-in `Iterator` signature in `Checker.traits`; `impl Iterator for T` records `iter_items`, `for`/`.next()`/adapters work, codegen bridges `__iter__`/`__next__` | `examples/iter_trait.rs` (`manual next`, `mapped`, `for total`, `evens`, `count`) |
+| 25 ✅ | Arrays + macro fill-in | `[T; N]` types (nested), `ArrayLit` `[a, b]` / `[v; n]` (Copy + literal count), indexing/assignment, `len/is_empty/iter/into_iter/clone`, `for x in arr`, E0277 repeat bound, E0435 non-const count; `matches!(expr, pat)` (E0061 arity, pattern type checks); `assert_ne!`, `eprintln!`, `eprint!` | `examples/arrays.rs`; `test_array_errors_and_runtime_bounds`, `test_matches_macro`, `test_assert_ne_assert_msg_and_eprintln` |
+| 26 ✅ | `Copy` derive semantics | parser `Copy` ⇒ `Clone`; `_validate_derives` E0204; `_is_copy_deep` arrays; codegen `_rp_copy` marker, `CodeGen.needs_cp`/`gen_typed_value`, runtime `_rp_cp`; copies at let/assign/args/returns/struct fields/array+vec elements/pattern+for bindings/by-value method receivers | `examples/copy_semantics.rs` proves mutating a copy never changes the original (structs, enums, arrays, functions, loops) |
+| 27 ✅ | Tests, docs, bench | new examples + tests (140 total), README/DEVELOPMENT/cheatsheet refresh, benchmark re-run | `unittest` green; bench table updated from real numbers |
+
 ## 7. Testing & benchmarks
 
 - `python -m unittest discover -s tests -v` — covers all examples, every error
-  code branch through inline `_compile` calls, and CLI behaviour (build creates
+  code branch through inline `_compile` calls, warnings/`#[allow]`, modern panic and
+  `RUST_BACKTRACE`, i64 overflow + release wrapping, casts, arrays, `Copy` value
+  semantics, lazy iterators/custom `Iterator`, and CLI behaviour (build creates
   `target/debug/<name>.py`, `--version` says "blazingly slow", `unsafe` disables
   the borrow checker). `tests/test_checker_units.py` adds fast in-process tests
-  for the pure helpers in `checker_types.py` and the mixin layout of `Checker`.
+  for the pure helpers in `checker_types.py` (including array helpers) and the mixin
+  layout of `Checker`.
 - When adding a diagnostic: add an `inline_error(source, "E0xxx")` test.
 - `python benchmarks/bench.py` — prints the real table used in the README.
   Numbers in the README must come from this script; never hand-edit them.

@@ -30,6 +30,11 @@ class CompileError(Exception):
         super().__init__(title)
 
 
+class Warning(CompileError):
+    """A non-fatal diagnostic: rendered with `warning:` and a lint name as title."""
+    is_warning = True
+
+
 class CompileErrors(CompileError):
     """Several compile errors collected in one run (the checker keeps going)."""
 
@@ -59,10 +64,11 @@ def render(err: CompileError, source: str, filename: str) -> str:
     """Render a CompileError the way rustc would (roughly)."""
     lines = source.splitlines()
     out = []
+    sev = "warning" if getattr(err, "is_warning", False) else "error"
     if err.code:
-        out.append(f"error[{err.code}]: {err.title}")
+        out.append(f"{sev}[{err.code}]: {err.title}")
     else:
-        out.append(f"error: {err.title}")
+        out.append(f"{sev}: {err.title}")
 
     labels = list(err.labels)
     if not labels and err.span is not None:
@@ -102,6 +108,10 @@ def render(err: CompileError, source: str, filename: str) -> str:
         if err.help:
             out.append(f" = help: {err.help}")
     return "\n".join(out)
+
+
+def render_warning(w, source: str, filename: str) -> str:
+    return render(w, source, filename)
 
 
 # ------------------------------------------------------------------ explain

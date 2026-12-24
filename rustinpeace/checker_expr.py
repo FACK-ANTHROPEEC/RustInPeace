@@ -3,7 +3,7 @@ adapters, macros, match/if/try and assignment."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Var, base, compat, fn_type_parts, is_fn_type, mentions_typevar, parse_format,
+    Var, array_parts, base, compat, fn_type_parts, is_fn_type, mentions_typevar, parse_format,
     split_args, subst_type, type_head, unknown,
 )
 
@@ -16,6 +16,12 @@ class ExprMixin:
 
     def _check_expr(self, e, hint=None):
         if isinstance(e, A.IntLit):
+            if not (-(1 << 63) <= e.value <= (1 << 63) - 1):
+                raise CompileError(
+                    "literal out of range for `i64`", span=e.span,
+                    labels=[Label(e.span, "this integer literal is too large for `i64`", True)],
+                    note="the `i64` range is -9223372036854775808..=9223372036854775807",
+                    help="this toy has only one integer type; pick a smaller number")
             return "i64"
         if isinstance(e, A.FloatLit):
             return "f64"
@@ -31,6 +37,8 @@ class ExprMixin:
             return self._check_path(e, hint)
         if isinstance(e, A.Unary):
             return self._check_unary(e)
+        if isinstance(e, A.Cast):
+            return self._check_cast(e)
         if isinstance(e, A.Binary):
             return self._check_binary(e)
         if isinstance(e, A.Call):
@@ -55,6 +63,8 @@ class ExprMixin:
             return self._check_try(e)
         if isinstance(e, A.TupleLit):
             return self._check_tuple(e)
+        if isinstance(e, A.ArrayLit):
+            return self._check_array(e, hint)
         if isinstance(e, A.MatchExpr):
             return self._check_match(e)
         if isinstance(e, A.Closure):
@@ -70,6 +80,7 @@ class ExprMixin:
     def _check_ident(self, e):
         var = self.lookup(e.name)
         if var is not None:
+            var.used = True
             if var.moved and not self.unsafe_depth:
                 self.moved_use_error(e.name, var, e.span)
             return var.type
@@ -134,6 +145,7 @@ class ExprMixin:
                 if var is None:
                     raise CompileError(f"cannot find value `{inner.name}` in this scope",
                                        code="E0425", span=inner.span)
+                var.used = True
                 self.borrow_shared(inner.name, e.span, holder=self.borrow_target)
                 return "&" + var.type
             return "&" + base(self.check_expr(inner))
@@ -144,10 +156,35 @@ class ExprMixin:
                 if var is None:
                     raise CompileError(f"cannot find value `{inner.name}` in this scope",
                                        code="E0425", span=inner.span)
+                var.used = True
                 self.borrow_mut(inner.name, e.span, holder=self.borrow_target)
                 return "&mut " + var.type
             return "&mut " + base(self.check_expr(inner))
         raise CompileError(f"unsupported unary operator `{op}`")
+
+    def _check_cast(self, e):
+        src = base(self.check_expr(e.expr))
+        dst = e.ty
+        if dst == "bool" and src != "bool":
+            raise CompileError(
+                "cannot cast as `bool`", code="E0054", span=e.span,
+                labels=[Label(e.span, f"cannot cast `{src}` as `bool`", True)])
+        ok = False
+        if dst == "bool":
+            ok = src == "bool"
+        elif dst == "f64":
+            ok = src in ("i64", "f64")
+        elif dst == "i64":
+            ok = src in ("i64", "f64", "bool", "char")
+        elif dst == "char":
+            ok = src == "char"
+        if not ok:
+            raise CompileError(
+                f"cannot cast `{src}` as `{dst}`", code="E0605", span=e.span,
+                labels=[Label(e.span, f"non-primitive cast: `{src}` as `{dst}`", True)],
+                note="this toy supports `as` casts between `i64`, `f64`, `bool` and `char` "
+                     "(numeric/bool/char to `i64`, `i64`/`f64` to `f64`, identity for `char`/`bool`)")
+        return dst
 
     def _check_binary(self, e):
         op = e.op
@@ -234,13 +271,18 @@ class ExprMixin:
                 code="E0277", span=e.span,
                 labels=[Label(e.span, f"`{rt}` cannot be sliced", True)])
         it = base(self.check_expr(e.index))
-        if not (rt.startswith("Vec<") and rt.endswith(">")):
-            raise CompileError(
-                f"type `{rt}` cannot be indexed (only `Vec<T>` supports indexing in this toy)",
-                span=e.span)
-        if it != "i64":
-            self.type_mismatch("i64", it, e.index.span)
-        return rt[4:-1]
+        if rt.startswith("Vec<") and rt.endswith(">"):
+            if it != "i64":
+                self.type_mismatch("i64", it, e.index.span)
+            return rt[4:-1]
+        ap = array_parts(rt)
+        if ap is not None:
+            if it != "i64":
+                self.type_mismatch("i64", it, e.index.span)
+            return ap[0]
+        raise CompileError(
+            f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this toy)",
+            span=e.span)
 
     def _check_closure(self, e, hint=None, params=None):
         """Check a closure literal. Parameter types come from the annotation,
@@ -279,7 +321,7 @@ class ExprMixin:
                 if p.pat is not None:
                     self._check_pattern(p.pat, pty)
                 else:
-                    self.scopes[-1][p.name] = Var(pty, False)
+                    self.scopes[-1][p.name] = self.bind_var(p.name, pty, False, p.span)
             if isinstance(e.body, A.BlockExpr):
                 rt = self.check_block(e.body.block)
             else:
@@ -375,7 +417,15 @@ class ExprMixin:
 
     def _check_macro_inner(self, e):
         name = e.name
-        if name in ("assert", "assert_eq"):
+        if name == "matches":
+            t = base(self.check_expr(e.args[0]))
+            self.scopes.append({})
+            try:
+                self._check_pattern(e.args[1], t)
+            finally:
+                self.scopes.pop()
+            return "bool"
+        if name in ("assert", "assert_eq", "assert_ne"):
             offset = 1 if name == "assert" else 2
             if name == "assert":
                 ct = base(self.check_expr(e.args[0]))
@@ -412,7 +462,7 @@ class ExprMixin:
                 for a in fmt_args:
                     self.check_expr(a)
             return "()"
-        if name in ("println", "print", "format", "panic", "unreachable"):
+        if name in ("println", "print", "eprintln", "eprint", "format", "panic", "unreachable"):
             fmt = e.fmt or ""
             for a in e.args:
                 self.check_expr(a)      # no moves: formatting borrows its args
@@ -638,6 +688,52 @@ class ExprMixin:
             self.move_if_needed(it)
         return "(" + ",".join(ts) + ")"
 
+    def _check_array(self, e, hint=None):
+        if e.repeat:
+            vt = self.check_expr(e.items[0])
+            nt = base(self.check_expr(e.items[1]))
+            if nt != "i64":
+                self.type_mismatch("i64", nt, e.items[1].span)
+            if not isinstance(e.items[1], A.IntLit):
+                raise CompileError(
+                    "array repeat count must be a constant integer literal in this toy",
+                    code="E0435", span=e.items[1].span,
+                    labels=[Label(e.items[1].span, "not a constant", True)])
+            n = e.items[1].value
+            if n < 0:
+                raise CompileError(
+                    "array repeat count must be non-negative", span=e.items[1].span,
+                    labels=[Label(e.items[1].span, "negative repeat count", True)])
+            if not self.type_is_copy(vt):
+                raise CompileError(
+                    f"the trait bound `{base(vt)}: Copy` is not satisfied",
+                    code="E0277", span=e.items[0].span,
+                    labels=[Label(e.items[0].span,
+                                  f"the trait `Copy` is not implemented for `{base(vt)}`", True),
+                            Label(e.span, "required by a repeat expression", False)],
+                    note="the repeat expression `[value; n]` requires `Copy`",
+                    help=f"add `#[derive(Copy)]` to `{base(vt)}` or build a `Vec` with `vec![...]`")
+            return f"[{base(vt)};{n}]"
+        if not e.items:
+            if hint is not None:
+                hap = array_parts(base(hint))
+                if hap is not None:
+                    return f"[{hap[0]};0]"
+            raise CompileError(
+                "type annotations needed", code="E0282", span=e.span,
+                labels=[Label(e.span, "cannot infer the element type of an empty array", True)],
+                help="annotate the binding, e.g. `let a: [i64; 0] = [];` (or use `Vec` for an empty list)")
+        ts = []
+        for a in e.items:
+            ts.append(self.check_expr(a))
+        first = base(ts[0])
+        for a, t in zip(e.items[1:], ts[1:]):
+            if not compat(first, t):
+                self.type_mismatch(first, base(t), a.span)
+        for a in e.items:
+            self.move_if_needed(a)
+        return f"[{first};{len(e.items)}]"
+
     def _check_match(self, e):
         st = base(self.check_expr(e.scrut))
         st_head = type_head(st)[0]
@@ -710,6 +806,8 @@ class ExprMixin:
                     code="E0384", span=place.span,
                     labels=[Label(place.span, "cannot assign twice to immutable variable", True)],
                     help=f"consider changing this to be mutable: `let mut {place.name} = ...`")
+            var.mut_used = True
+            var.used = True
             if not self.unsafe_depth:
                 for b in self.borrows:
                     if b.name == place.name:
@@ -744,7 +842,7 @@ class ExprMixin:
                 raise CompileError(
                     f"no field `{place.name}` on type `{rt}`", code="E0609", span=place.span)
             root = place.recv
-            while isinstance(root, A.Field):
+            while isinstance(root, (A.Field, A.Index)):
                 root = root.recv
             if isinstance(root, A.Ident):
                 v = self.lookup(root.name)
@@ -754,6 +852,9 @@ class ExprMixin:
                         code="E0594", span=place.span,
                         labels=[Label(place.span, "cannot assign to this expression", True)],
                         help=f"consider changing this to be mutable: `let mut {root.name} = ...`")
+                if v is not None:
+                    v.mut_used = True
+                    v.used = True
             vt = self.check_expr(value)
             if not compat(fty, vt):
                 self.type_mismatch(fty, base(vt), value.span)
@@ -762,20 +863,29 @@ class ExprMixin:
         if isinstance(place, A.Index):
             rt = base(self.check_expr(place.recv))
             it = base(self.check_expr(place.index))
-            if not (rt.startswith("Vec<") and rt.endswith(">")):
-                raise CompileError(
-                    f"type `{rt}` cannot be indexed (only `Vec<T>` supports indexing in this toy)",
-                    span=place.span)
+            if rt.startswith("Vec<") and rt.endswith(">"):
+                elem = rt[4:-1]
+            else:
+                ap = array_parts(rt)
+                if ap is None:
+                    raise CompileError(
+                        f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this toy)",
+                        span=place.span)
+                elem = ap[0]
             if it != "i64":
                 self.type_mismatch("i64", it, place.index.span)
             root = place.recv
+            while isinstance(root, (A.Field, A.Index)):
+                root = root.recv
             if isinstance(root, A.Ident):
                 v = self.lookup(root.name)
                 if v is not None and not v.mutable:
                     raise CompileError(
                         f"cannot borrow `{root.name}` as mutable, as it is not declared as mutable",
                         code="E0596", span=place.span)
-            elem = rt[4:-1]
+                if v is not None:
+                    v.mut_used = True
+                    v.used = True
             vt = self.check_expr(value)
             if not compat(elem, vt):
                 self.type_mismatch(elem, base(vt), value.span)

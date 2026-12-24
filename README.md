@@ -45,12 +45,15 @@ calls), median of 5 runs, on rustc 1.98.1 vs CPython 3.13.14:
 
 | Implementation | fib(32) | hello world | loop 2M | string 20k |
 |---|---|---|---|---|
-| `rustc -O` | 0.0317 s | 0.0240 s | 0.0324 s | 0.0252 s |
-| `rustinpeace` (CPython backend) | 0.9609 s | 0.5153 s | 0.6157 s | 0.5027 s |
-| **slowdown** | **30x** | **22x** | **19x** | **20x** |
+| `rustc -O` | 0.0320 s | 0.0227 s | 0.0227 s | 0.0231 s |
+| `rustinpeace` (CPython backend) | 1.7723 s | 0.5088 s | 0.9113 s | 0.5129 s |
+| **slowdown** | **55x** | **22x** | **40x** | **22x** |
 
 Machine: Windows 10, AMD64. Total compile time for the whole program: **0.001 s**.
 We compile 100x faster because we're not doing very much. Pick your battles.
+
+Since v0.5.0 every `i64` `+ - *` goes through an overflow-checked runtime helper (just like
+Rust's dev profile), so fib and tight loops got measurably slower. We consider that a feature.
 
 ```
 $ python -m rustinpeace run examples/fib.rs
@@ -78,7 +81,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 127 tests, all passing (slowly)
+python -m unittest discover -s tests           # 140 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -93,7 +96,7 @@ python -m rustinpeace run -O <file.rs>   # run with CPython -OO ("optimizations"
 python -m rustinpeace --emit tokens <file.rs>   # token stream dump
 python -m rustinpeace --emit ast <file.rs>      # AST dump
 python -m rustinpeace explain E0382     # explain an error code
-python -m rustinpeace --version          # rustinpeace 0.4.0 (blazingly slow)
+python -m rustinpeace --version          # rustinpeace 0.5.0 (blazingly slow)
 ```
 
 ## The borrow checker (yes, really)
@@ -178,14 +181,21 @@ Error codes implemented (each with rustc-flavoured diagnostics):
 `fn` (typed params, optional return type) ·
 `if` / `else if` / `else` · `if let` / `else if let` / `else` · `while` · `while let` ·
 block / `if` / `if let` / `match` in any value position (arguments, operators, `let` bindings) ·
-`loop` · `break` · `continue` · `for x in 0..n` / `0..=n` / `&v` / `v.iter()` / `s.chars()` ·
+`loop` · `break` · `continue` · `for x in 0..n` / `0..=n` / `&v` / `v.iter()` / `s.chars()` /
+arrays / custom `Iterator` types ·
 `for (i, x) in v.iter().enumerate()` tuple destructuring (also `_` targets) ·
 `return` and tail expressions · `?` operator in functions returning `Result` or `Option` ·
 operators `+ - * / % == != < > <= >= && || !` ·
+true `i64` literals with range checking (`-9223372036854775808..=9223372036854775807`; out-of-range is a
+compile error), overflow checks on `+ - * / % -x` that panic in dev and wrap in `run -O` (release) ·
+`as` casts: `f64`→`i64` (truncate/saturate), `bool`/`char`→`i64`, `i64`→`f64`, identity `bool`/`char`
+(wrong casts are E0054 / E0605) ·
 `struct` + `impl` (`&self`, `&mut self`, associated functions) · `enum` (unit and payload variants) ·
 `match` with literal / identifier / `_` / `Some(v)` / `None` / `Ok(v)` / `Err(e)` / `Enum::Variant(x, y)` /
 nested patterns (`Some(Some(x))`) / or-patterns (`1 | 2`, `A(x) | B(x)`) / `@` bindings / guards
 (`pat if cond =>`), plus exhaustiveness checking (guarded arms don't count) ·
+fixed-size arrays `[T; N]`: type syntax (nested too), `[a, b, c]`, `[value; n]` (requires `Copy` and a literal count),
+indexing/assignment, `len`, `is_empty`, `iter` / `into_iter`, `clone`, `for x in arr` ·
 tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
 `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`) ·
@@ -197,8 +207,12 @@ slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` 
 `char` literals (`'a'`, `'\n'`, `'\''` …), `chars()` yields `char`, pattern literals like `'0' | '1'` ·
 closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|`, block bodies, zero-arg `|| ...`,
 `fn(i64) -> i64` types (closures stored in variables, called, passed to functions) ·
-eager iterator adapters on `Iter<T>` / `Chars`: `map`, `filter`, `enumerate`, `sum`, `collect`, `count`,
-`take`, `skip`, `rev` (chained freely; `.collect()` gives a `Vec<T>`) ·
+**lazy** iterator adapters on `Iter<T>` / `Chars` / arrays / types implementing `Iterator`: `map`, `filter`,
+`enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
+`collect()` → `Vec<T>`, `sum()` → number, `count()` → `i64`) ·
+built-in `Iterator` trait (`fn next(&mut self) -> Option<Self::Item>` written as `-> Option<T>`):
+`impl Iterator for Counter { fn next(&mut self) -> Option<i64> { ... } }`, then `.next()`, adapters, `collect()`
+and `for x in counter` all work; `while let Some(v) = it.next()` too ·
 generics: `fn id<T>(x: T) -> T`, bounds `T: Copy` / `Clone` / `PartialOrd` / `Ord` / `Eq`,
 generic structs `struct Pair<T>` and enums `enum List<T>` / `Either<L, R>`, generic impls
 `impl<T> Pair<T>` (methods + associated fns, `Self` works), type inference from arguments,
@@ -207,32 +221,44 @@ traits: `trait Name { fn m(&self) -> T; }` signatures, `impl Trait for Type`, `T
 (mixable with builtin bounds, e.g. `T: Area + Copy`), static dispatch through type parameters,
 trait methods on generic structs/impls, `&self` / `&mut self` receivers, requirement checks
 (missing/extra methods, signature mismatches, conflicting impls, ambiguous methods) ·
-`#[derive(Debug, Clone, PartialEq)]` (and `Eq`) on structs/enums: generated `__eq__`, `.clone()`
-available, `{:?}` formatting; `#[allow(...)]` accepted and ignored ·
-`assert!(cond)` / `assert_eq!(a, b)` with optional format message, readable panic showing
+`#[derive(Debug, Clone, Copy, PartialEq)]` (and `Eq`; `Eq` implies `PartialEq`, `Copy` implies `Clone`) on
+structs/enums: generated `__eq__`, `.clone()`, `copy` value semantics (independent copies on binding, passing,
+returning, struct fields, arrays, `for` loops, pattern bindings), `{:?}` formatting; `#[derive(Copy)]` on a
+type with non-Copy fields is E0204 ·
+`#[allow(...)]` actually works (`unused_variables`, `unused_mut`, `unused_imports`, `dead_code`,
+`unreachable_code`; groups `unused`, `warnings`, `all`) ·
+warnings with spans + help: unused variable / unused `mut` / unused import / dead code / unreachable code,
+deduplicated and summarised (`warning: \`crate\` (bin "crate") generated N warnings`) ·
+`assert!(cond)` / `assert_eq!(a, b)` / `assert_ne!(a, b)` with optional format message, readable panic showing
 `left` / `right`, exit code 101 ·
+`panic!` modern rustc-style output: `thread 'main' panicked at file.rs:line:col:` with message, exit 101,
+and `RUST_BACKTRACE=1` adds a (pretend) `stack backtrace:`; `panic!()` → "explicit panic",
+`unreachable!()` → "internal error: entered unreachable code" ·
+`matches!(expr, pattern)` → `bool` ·
 mini-std + `use`: `use std::cmp::max;`, `use std::cmp::{max, min};`, `std::cmp::max/min`
 (also `f64`/`char`/strings), `Vec::from(vec)` ·
 multiple diagnostics per run (sorted by line, `aborting due to N previous errors`) ·
 `i64`, `f64`, `bool`, `char`, `str`, `clone()` on everything ·
-`println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
+`println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
 inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
-Not supported (a non-exhaustive list, ironically): lifetimes, `mod`, fixed-size arrays,
-slice *views* (slicing copies into a new `Vec`/`str`, and string indices count chars, not UTF-8
-bytes), `let-else`, refutable `let` patterns, struct update syntax, `as`, positional index
-arguments (`{0}`), and any macro that isn't one of the seven above.
-`?` only keeps compatible error types (no `From`).
+Not supported (a non-exhaustive list, ironically): lifetimes, `mod`, slice *views*
+(slicing copies into a new `Vec`/`str`, and string indices count chars, not UTF-8
+bytes; arrays cannot be sliced or turned into `&[T]`), array repeat counts that are not integer literals
+(`[0; N]` with a `const` is out — only `[0; 5]`), `let-else`, refutable `let` patterns, struct update
+syntax, positional index arguments (`{0}`), casts outside the i64/f64/bool/char table, and any macro
+that isn't one of the eleven above.
+`?` only keeps compatible error types (no `From`). `matches!` takes patterns only (no guards, as in std).
 
 Mini-std is tiny: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec` can be imported
 (or called by path); `use std::...` aliases (`as`) are supported but glob/brace aliases and
-other std paths are E0432. `#[derive(...)]` knows only `Debug`, `Clone`, `PartialEq`, `Eq`
-(no `Copy`, no `Hash`, no `Default`, no custom derives); `#[allow(...)]` is parsed and
-ignored; other attributes are rejected. `assert!` / `assert_eq!` type-check like normal
-calls; the message must be a string literal. Multi-error checking recovers at statement and
-item boundaries, so an error in one expression can produce follow-up errors in later
-statements, and lex/parse errors still abort at the first one.
+other std paths are E0432. `#[derive(...)]` knows only `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`
+(no `Hash`, no `Default`, no custom derives, no manual `impl Copy`); `#[allow(...)]` suppresses the
+built-in lints above (unknown lint names are accepted and ignored); other attributes are rejected.
+`assert!` / `assert_eq!` / `assert_ne!` type-check like normal calls; the message must be a string literal.
+Multi-error checking recovers at statement and item boundaries, so an error in one expression can produce
+follow-up errors in later statements, and lex/parse errors still abort at the first one.
 
 Generics are simplified: no turbofish (`id::<i64>(x)` — annotate the binding or the
 parameter instead), no generic methods (`impl<T> Pair<T>` may only hold methods on
@@ -255,11 +281,20 @@ shadow trait methods; two trait methods with the same name on one type are ambig
 no `Trait::method` UFCS disambiguation). At runtime trait impl methods are attached as
 `_rp_t...` class attributes, so the "static dispatch" genuinely is Python's dynamic lookup.
 
-Iterator adapters are eager Python lists (not lazy), and closures capture variables
-by Python reference (a later reassignment is visible to an already-created closure;
-`move` closures are not modelled). `split` returns a `Vec<str>` directly, `parse()`
-only targets `i64`, and `{:?}` prints a `char` like a short string. There is no full
-stdlib; the mini-std is three paths and vibes. `mod` still does not exist.
+Iterator chains are lazy pull-based Python iterators (`_RpListIter`, `_RpMap`, `_RpFilter`,
+`_RpTake`, `_RpSkip`, `_RpRev`, `_RpEnumerate`); `rev` materializes its input, and `split` still
+returns a `Vec<str>` directly. Closures capture variables by Python reference (a later
+reassignment is visible to an already-created closure; `move` closures are not modelled).
+`parse()` only targets `i64`, and `{:?}` prints a `char` like a short string. There is no
+full stdlib; the mini-std is three paths and vibes. `mod` still does not exist.
+
+`#[derive(Copy)]` gives real value semantics at the boundaries that matter: bindings, arguments,
+returns, struct-literal fields, array/`vec!` elements and pattern/`for` bindings are copied with
+`_rp_cp` (which passes non-Copy values through unchanged), so mutating a copy never changes the
+original. Copy types still live on the Python heap; interior references taken with `&`/`&mut`
+are not copied. `#[allow(...)]` covers the five built-in lints (`unused_variables`, `unused_mut`,
+`unused_imports`, `dead_code`, `unreachable_code`); warnings are printed during `check`/`run`
+and count towards the `generated N warnings` summary.
 
 ## How it works
 
@@ -280,7 +315,8 @@ stdlib; the mini-std is three paths and vibes. `mod` still does not exist.
 ```
 
 The generated `.py` is **self-contained**: a small runtime (`_RpSome`, `_RpOk`,
-`_RpErr`, `println!` formatting, integer division, `Vec` helpers) is embedded at
+`_RpErr`, lazy iterator classes, `println!` formatting, integer division and overflow
+helpers, `_rp_cp` for `Copy` values, `Vec` helpers) is embedded at
 the top, so `python target/debug/fib.py` runs with nothing installed.
 
 Try it: `python -m rustinpeace build examples/fib.rs && head -50 target/debug/fib.py`

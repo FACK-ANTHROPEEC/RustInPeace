@@ -30,7 +30,8 @@ COMMANDS:
     --version         print the version and a confession
 
 OPTIONS:
-    -O                (run) pass -OO to CPython: removes docstrings, can't get slower
+    -O                (run) release mode: disable i64 overflow checks (wrapping) and
+                      pass -OO to CPython (removes docstrings, can't get slower)
     --emit tokens     dump the token stream instead of compiling
     --emit ast        dump the parsed AST instead of compiling
     --                stop option parsing
@@ -78,7 +79,7 @@ def _resolve(arg):
     return p, arg, p.stem, "0.1.0"
 
 
-def _compile(source):
+def _compile_checked(source, filename="<source>"):
     tokens = lex(source)
     program = Parser(tokens).parse_program()
     checker = Checker(program)
@@ -104,7 +105,11 @@ def _compile(source):
         if len(unique) == 1:
             raise unique[0]
         raise CompileErrors(unique)
-    return CodeGen(program).gen()
+    return CodeGen(program, filename=filename).gen(), list(getattr(checker, "warnings", []))
+
+
+def _compile(source, filename="<source>"):
+    return _compile_checked(source, filename)[0]
 
 
 def _emit(what, arg):
@@ -151,7 +156,7 @@ def _do(mode, arg, extra, opt=False, emit=None):
 
     try:
         t0 = time.perf_counter()
-        py = _compile(source)
+        py, warnings = _compile_checked(source, display)
         elapsed = time.perf_counter() - t0
     except CompileError as err:
         print(render_all(err, source, display), file=sys.stderr)
@@ -165,8 +170,17 @@ def _do(mode, arg, extra, opt=False, emit=None):
                   file=sys.stderr)
         return 1
 
+    from .diagnostics import render_warning
+    if warnings:
+        for w in warnings:
+            print(render_warning(w, source, display), file=sys.stderr)
+        print(file=sys.stderr)
     print(f"    Finished `dev` profile [unoptimized + debuginfo] target(s) in {elapsed:.3f}s",
           file=sys.stderr)
+    if warnings:
+        n = len(warnings)
+        print(f"warning: `{name}` (bin \"{name}\") generated {n} warning{'s' if n != 1 else ''}",
+              file=sys.stderr)
 
     if mode == "check":
         return 0
@@ -181,11 +195,15 @@ def _do(mode, arg, extra, opt=False, emit=None):
 
     # run: build then hand it to CPython (the only backend that matters)
     cpython_args = []
+    env = None
     if opt:
         cpython_args.append("-OO")
+        import os
+        env = dict(os.environ)
+        env["RUSTINPEACE_RELEASE"] = "1"
         print("    Running with -O: passing -OO to CPython "
               "(removes docstrings, can't get slower)", file=sys.stderr)
-    return subprocess.call([sys.executable, *cpython_args, str(out)] + list(extra))
+    return subprocess.call([sys.executable, *cpython_args, str(out)] + list(extra), env=env)
 
 
 def main(argv=None):

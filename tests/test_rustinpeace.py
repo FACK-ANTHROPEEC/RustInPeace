@@ -176,6 +176,44 @@ class ExamplesRunTest(unittest.TestCase):
             "bump: 1 then 2",
         ])
 
+    def test_arrays(self):
+        self.assertRun("arrays.rs", [
+            "nums = [10, 20, 30, 40]",
+            "len = 4, sum = 100",
+            "nums[1] = 20",
+            "zeros = [0, 0, 0, 0, 0], empty = false",
+            "buf = [6, 2, 99, 4, 5]",
+            "grid[1][0] = 3",
+            "for total = 100",
+            "doubled = [20, 40, 60, 80]",
+            'words = ["hi", "there"]',
+            "joined = hi-there",
+            "matches some = true",
+            "matches none = false",
+            "matches range = true",
+        ])
+
+    def test_iter_trait(self):
+        self.assertRun("iter_trait.rs", [
+            "manual next = [0, 1, 2]",
+            "mapped = [0, 2, 4]",
+            "for total = 3",
+            "evens = [0, 2]",
+            "count = 3",
+        ])
+
+    def test_copy_semantics(self):
+        self.assertRun("copy_semantics.rs", [
+            "a = Point { x: 1, y: 2 }, b = Point { x: 10, y: 2 }",
+            "a == Point(1,2): true",
+            "after bump a = Point { x: 1, y: 2 }, c = Point { x: 2, y: 3 }",
+            "p.x = 3, q.x = 3",
+            "d = Left(5), d2 = Up, label(d2) = up",
+            "arr = [Point { x: 7, y: 8 }, Point { x: 7, y: 8 }]",
+            "first = Point { x: 1, y: 1 }, pts[0] = Point { x: 100, y: 1 }",
+            "total = 102",
+        ])
+
 
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
@@ -443,14 +481,14 @@ class ErrorsTest(unittest.TestCase):
             "fn main() { let v: Vec<i64> = vec![1]; for (a, b) in v.iter() { } }",
             "E0308")
 
-    def run_source(self, src):
+    def run_source(self, src, *args):
         import tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False,
                                          encoding="utf-8") as f:
             f.write(src)
             path = f.name
         try:
-            return run_cli("run", path)
+            return run_cli("run", *args, path)
         finally:
             Path(path).unlink()
 
@@ -793,6 +831,172 @@ class ErrorsTest(unittest.TestCase):
         )
         py = _compile(src)
         self.assertIn("def _rp_closure", py)
+
+    def test_modern_panic_format(self):
+        r = self.run_source("fn main() { let x: Option<i64> = None; let y = x.unwrap(); }")
+        self.assertEqual(r.returncode, 101, msg=r.stdout + r.stderr)
+        self.assertIn("thread 'main' panicked at ", r.stderr)
+        self.assertIn(".rs:1:", r.stderr)
+        self.assertIn("called `Option::unwrap()` on a `None` value", r.stderr)
+        self.assertIn("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+                      r.stderr)
+
+        r = self.run_source("fn main() { panic!(); }")
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("thread 'main' panicked at ", r.stderr)
+        self.assertIn("explicit panic", r.stderr)
+
+        r = self.run_source("fn main() { unreachable!(); }")
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("internal error: entered unreachable code", r.stderr)
+
+        r = self.run_source('fn main() { panic!("boom {}", 7); }')
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("boom 7", r.stderr)
+
+    def test_rust_backtrace_env(self):
+        import os
+        import tempfile
+        src = "fn main() { panic!(\"trace me\"); }"
+        with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False,
+                                         encoding="utf-8") as f:
+            f.write(src)
+            path = f.name
+        try:
+            env = dict(os.environ)
+            env["RUST_BACKTRACE"] = "1"
+            r = subprocess.run(
+                [sys.executable, "-m", "rustinpeace", "run", path],
+                cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", env=env)
+        finally:
+            Path(path).unlink()
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("stack backtrace:", r.stderr)
+        self.assertIn("rust_begin_unwind", r.stderr)
+        self.assertNotIn("environment variable to display a backtrace", r.stderr)
+
+    def test_i64_literal_range_and_overflow(self):
+        self.inline_error("fn main() { let x = 9223372036854775808; }",
+                          "literal out of range for `i64`")
+        src = 'fn main() { let x = 9223372036854775807; println!("{}", x + 1); }'
+        r = self.run_source(src)
+        self.assertEqual(r.returncode, 101, msg=r.stdout + r.stderr)
+        self.assertIn("attempt to add with overflow", r.stderr)
+        self.assertIn("panicked at", r.stderr)
+        r = self.run_source(src, "-O")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "-9223372036854775808")
+        r = self.run_source("fn main() { let x = -9223372036854775808; println!(\"{}\", x); }")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "-9223372036854775808")
+        r = self.run_source("fn main() { let x = 10000000000; println!(\"{}\", x * x); }")
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("attempt to multiply with overflow", r.stderr)
+
+    def test_cast_rules(self):
+        self.inline_error("fn main() { let x = 5 as bool; }", "E0054")
+        self.inline_error('fn main() { let x = "a" as i64; }', "E0605")
+        r = self.run_source(
+            "fn main() { let a = 3.9; let b = -3.9; let t = true; let c = 'A'; "
+            'println!("{} {} {} {}", a as i64, b as i64, t as i64, c as i64); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "3 -3 1 65")
+
+    def test_warnings_and_allow(self):
+        from rustinpeace.cli import _compile_checked
+        src = (
+            "use std::cmp::min;\n"
+            "fn helper() {}\n"
+            "fn main() {\n"
+            "    let boxed = 5;\n"
+            "    let mut count = 1;\n"
+            '    println!("{}", count);\n'
+            "    return;\n"
+            '    println!("never");\n'
+            "}\n"
+        )
+        _py, warnings = _compile_checked(src)
+        titles = [w.title for w in warnings]
+        for needle in (
+            "unused variable: `boxed`",
+            "variable does not need to be mutable",
+            "unused import: `std::cmp::min`",
+            "function `helper` is never used",
+            "unreachable statement",
+        ):
+            self.assertTrue(any(needle in t for t in titles), msg=(needle, titles))
+
+        allowed = (
+            "#[allow(unused)]\n"
+            "fn main() {\n"
+            "    let boxed = 5;\n"
+            "    let mut count = 1;\n"
+            '    println!("{}", count);\n'
+            "}\n"
+        )
+        _py, warnings = _compile_checked(allowed)
+        self.assertEqual([w.title for w in warnings], [])
+
+        r = self.run_source("fn main() { let lonely = 1; }")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("warning: unused variable: `lonely`", r.stderr)
+        self.assertIn("generated 1 warning", r.stderr)
+
+    def test_matches_macro(self):
+        self.inline_error("fn main() { let x = matches!(Some(1), Some(true)); }", "E0308")
+        self.inline_error("fn main() { let x = matches!(1); }", "E0061")
+        self.inline_error("fn main() { let x = matches!(); }", "E0061")
+        r = self.run_source(
+            "fn main() { let o: Option<i64> = Some(3); "
+            'println!("{} {} {}", matches!(o, Some(_)), matches!(o, None), matches!(5, 1 | 5)); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "true false true")
+
+    def test_assert_ne_assert_msg_and_eprintln(self):
+        r = self.run_source(
+            "fn main() { assert_ne!(3, 4); eprintln!(\"warn {}\", 7); "
+            'eprint!("tail"); println!("ok"); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("ok", r.stdout)
+        self.assertIn("warn 7", r.stderr)
+        self.assertTrue(r.stderr.rstrip().endswith("tail"), msg=r.stderr)
+
+        r = self.run_source("fn main() { assert_ne!(5, 5); }")
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("assertion `left != right` failed", r.stderr)
+        self.assertIn("left: 5", r.stderr)
+        self.assertIn("right: 5", r.stderr)
+
+        r = self.run_source('fn main() { assert!(1 == 2, "math is broken: {}", 1 + 1); }')
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("assertion failed: math is broken: 2", r.stderr)
+
+    def test_array_errors_and_runtime_bounds(self):
+        self.inline_error("fn main() { let a = []; }", "E0282")
+        self.inline_error("fn main() { let a: [i64; 2] = [1, 2, 3]; }", "E0308")
+        self.inline_error("fn main() { let a: [i64; 2] = []; }", "E0308")
+        self.inline_error('fn main() { let a = [String::from("x"); 2]; }', "E0277")
+        self.inline_error("fn main() { let n = 2; let a = [0; n]; }", "E0435")
+        self.inline_error("fn main() { let a = [1, 2]; a[0] = 5; }", "E0596")
+        self.inline_error("fn main() { let a = [1, 2]; a.push(3); }", "E0599")
+        r = self.run_source("fn main() { let a = [1, 2, 3]; let x = a[3]; }")
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("index out of bounds: the len is 3 but the index is 3", r.stderr)
+        r = self.run_source('fn main() { let a = [1, 2]; let mut s = 0; '
+                            'for x in a { s = s + x; } println!("{}", s); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "3")
+
+    def test_copy_derive(self):
+        self.inline_error("#[derive(Copy)] struct S { s: String }\nfn main() {}",
+                          "E0204")
+        r = self.run_source(
+            "#[derive(Copy, Clone, Debug, PartialEq)]\n"
+            "struct P { x: i64 }\n"
+            "fn main() { let a = P { x: 1 }; let b = a; "
+            'println!("{} {:?} {}", a.x, b, a == b); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("1 P { x: 1 } true", r.stdout)
 
 
 class CliTest(unittest.TestCase):

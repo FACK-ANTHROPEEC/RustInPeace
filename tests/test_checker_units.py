@@ -27,7 +27,7 @@ class TypeHelperTests(unittest.TestCase):
     def test_checker_reexports_types_module(self):
         for name in ("base", "parse_format", "trait_attr", "compat", "subst_type",
                      "type_head", "is_copy", "split_args", "COPY_PRIMS", "Var",
-                     "FnInfo", "Borrow"):
+                     "FnInfo", "Borrow", "array_parts", "is_array"):
             self.assertIs(getattr(checker, name), getattr(checker_types, name), name)
 
     def test_base_strips_references(self):
@@ -89,6 +89,22 @@ class TypeHelperTests(unittest.TestCase):
         self.assertEqual(checker.trait_attr("To", "from"), "_rp_t2_To_from_")
         self.assertTrue(checker.trait_attr("Show", "show").startswith("_rp_"))
 
+    def test_array_type_helpers(self):
+        self.assertEqual(checker.array_parts("[i64;3]"), ("i64", 3))
+        self.assertEqual(checker.array_parts("[[i64;2];4]"), ("[i64;2]", 4))
+        self.assertEqual(checker.array_parts("[String;0]"), ("String", 0))
+        self.assertIsNone(checker.array_parts("[i64]"))
+        self.assertIsNone(checker.array_parts("Vec<i64>"))
+        self.assertTrue(checker.is_array("[bool;2]"))
+        self.assertFalse(checker.is_array("&[bool;2]"))
+        self.assertTrue(checker.is_copy("[i64;3]"))
+        self.assertFalse(checker.is_copy("[String;3]"))
+        self.assertTrue(checker.is_copy("[[i64;2];3]"))
+        self.assertEqual(checker.subst_type("[T;2]", {"T": "bool"}), "[bool;2]")
+        self.assertTrue(checker.compat("[i64;2]", "[i64;2]"))
+        self.assertFalse(checker.compat("[i64;2]", "[i64;3]"))
+        self.assertTrue(checker.compat("[String;1]", "[str;1]"))
+
 
 class CheckerSplitTests(unittest.TestCase):
     def test_mro_contains_every_mixin(self):
@@ -101,7 +117,8 @@ class CheckerSplitTests(unittest.TestCase):
             BorrowMixin: {"move_if_needed", "borrow_shared", "snapshot_moved", "_expire_borrows"},
             StmtMixin: {"check_fn", "check_block", "check_stmt", "check_for"},
             PatternMixin: {"_pat_moves", "_check_pattern"},
-            ExprMixin: {"_check_binary", "_check_macro", "_check_match", "_check_assign"},
+            ExprMixin: {"_check_binary", "_check_macro", "_check_match", "_check_assign",
+                        "_check_array"},
             CallMixin: {"_check_call_inner", "_check_method_inner", "_check_mini_std_call"},
         }
         for mixin, names in expected.items():

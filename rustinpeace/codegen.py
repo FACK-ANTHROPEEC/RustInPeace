@@ -8,7 +8,9 @@ import builtins
 import keyword
 
 from . import ast_nodes as A
-from .checker import base, parse_format, trait_attr
+from .checker import (
+    array_parts, base, is_tuple, parse_format, split_args, trait_attr, tuple_elems, type_head,
+)
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
 
@@ -39,8 +41,9 @@ def py_type(t):
 
 
 class CodeGen:
-    def __init__(self, program):
+    def __init__(self, program, filename="<source>"):
         self.program = program
+        self.filename = filename
         self.lines = []
         self.ind = 0
         self.scopes = []
@@ -53,6 +56,37 @@ class CodeGen:
         self.assoc_py = {}
         self.method_attr = {}       # (target, method) -> python attribute name
         self.has_main = False
+        self.copy_types = {it.name for it in program.items
+                           if isinstance(it, (A.StructDecl, A.EnumDecl))
+                           and "Copy" in (getattr(it, "derives", []) or [])}
+
+    def needs_cp(self, t):
+        """Does this static type contain a user type that derives `Copy`?"""
+        t = (t or "").strip()
+        if not t or t.startswith("&"):
+            return False
+        if t in self.copy_types:
+            return True
+        ap = array_parts(t)
+        if ap is not None:
+            return self.needs_cp(ap[0])
+        if is_tuple(t):
+            return any(self.needs_cp(x) for x in tuple_elems(t))
+        if t.startswith("Option<") and t.endswith(">"):
+            return self.needs_cp(t[7:-1])
+        if t.startswith("Result<") and t.endswith(">"):
+            parts = split_args(t[7:-1])
+            return len(parts) == 2 and any(self.needs_cp(x) for x in parts)
+        head, args = type_head(t)
+        if head in self.copy_types:
+            return True
+        return args is not None and any(self.needs_cp(a) for a in args)
+
+    def gen_typed_value(self, e, ty=None):
+        code = self.gen_expr(e)
+        if self.needs_cp(ty or getattr(e, "ty", "")):
+            return f"_rp_cp({code})"
+        return code
 
     # ------------------------------------------------------------- helpers
     def emit(self, s):
@@ -61,6 +95,13 @@ class CodeGen:
     def fresh(self, base_="t"):
         self.tmp += 1
         return f"_rp_{base_}{self.tmp}"
+
+    def loc(self, node):
+        """Source location string for panic sites: `file.rs:line:col`."""
+        sp = getattr(node, "span", node)
+        if sp is None:
+            return repr(self.filename)
+        return repr(f"{self.filename}:{sp.line}:{sp.col}")
 
     def push_scope(self):
         self.scopes.append({})
@@ -126,6 +167,8 @@ class CodeGen:
         fields = [(f, sanitize(f)) for f, _ in item.fields]
         self.emit(f"class {cls}:")
         self.ind += 1
+        if "Copy" in (getattr(item, "derives", []) or []):
+            self.emit("_rp_copy = True")
         if fields:
             slots = ", ".join(f'"{pyf}"' for _, pyf in fields)
             if len(fields) == 1:
@@ -177,6 +220,8 @@ class CodeGen:
         cls = self.enum_py[item.name] = sanitize(item.name)
         self.emit(f"class {cls}:")
         self.ind += 1
+        if "Copy" in (getattr(item, "derives", []) or []):
+            self.emit("_rp_copy = True")
         self.emit("__slots__ = ()")
         self.emit("def __repr__(self):")
         self.ind += 1
@@ -255,6 +300,20 @@ class CodeGen:
             attr = trait_attr(trait, m.name)
             self.emit(f"{cls}.{attr} = {pyfn}")
             self.emit("")
+            if trait == "Iterator" and m.name == "next":
+                bridge = f"_rp_iter_next_{cls}"
+                self.emit(f"def {bridge}(self):")
+                self.ind += 1
+                self.emit(f"_r = self.{attr}()")
+                self.emit("if _r is None:")
+                self.ind += 1
+                self.emit("raise StopIteration")
+                self.ind -= 1
+                self.emit("return _r.value")
+                self.ind -= 1
+                self.emit(f"{cls}.__next__ = {bridge}")
+                self.emit(f"{cls}.__iter__ = lambda self: self")
+                self.emit("")
 
     def program_fields(self, target):
         for item in self.program.items:
@@ -313,6 +372,8 @@ class CodeGen:
                     self.gen_expr_stmt(block.tail)
                 else:
                     val = self.gen_expr(block.tail)
+                    if self.needs_cp(getattr(block.tail, "ty", "")):
+                        val = f"_rp_cp({val})"
                     self.emit(f"{target} = {val}")
             if len(self.lines) == start:
                 self.emit("pass")
@@ -324,7 +385,7 @@ class CodeGen:
         if ret == "()":
             self.gen_expr_stmt(expr)
             return
-        self.emit(f"return {self.gen_expr(expr)}")
+        self.emit(f"return {self.gen_typed_value(expr)}")
 
     # ---------------------------------------------------------- statements
     def gen_stmt(self, s):
@@ -336,7 +397,7 @@ class CodeGen:
             if s.expr is None:
                 self.emit("return")
             else:
-                self.emit(f"return {self.gen_expr(s.expr)}")
+                self.emit(f"return {self.gen_typed_value(s.expr)}")
         elif isinstance(s, A.While):
             self.gen_while(s)
         elif isinstance(s, A.WhileLet):
@@ -358,7 +419,7 @@ class CodeGen:
             raise CompileError(f"internal codegen error: unhandled statement {type(s).__name__}")
 
     def gen_let(self, s):
-        val = self.gen_expr(s.value)
+        val = self.gen_typed_value(s.value, s.ty)
         if s.pat is not None:
             if s.pat.items is None:
                 if s.pat.name == "_":
@@ -411,18 +472,18 @@ class CodeGen:
         self.ind -= 1
         for name, acc in binds:
             pyn = self.declare(name)
-            self.emit(f"{pyn} = {acc}")
+            self.emit(f"{pyn} = _rp_cp({acc})")
         self.gen_block(s.body, "void")
         self.ind -= 1
         self.pop_scope()
 
     def gen_expr_stmt(self, e):
         if isinstance(e, A.Assign):
-            val = self.gen_expr(e.value)
+            val = self.gen_typed_value(e.value)
             if isinstance(e.place, A.Index):
                 recv = self.gen_expr(e.place.recv)
                 idx = self.gen_expr(e.place.index)
-                self.emit(f"_rp_set_index({recv}, {idx}, {val})")
+                self.emit(f"_rp_set_index({recv}, {idx}, {val}, {self.loc(e.place)})")
             else:
                 place = self.gen_place(e.place)
                 self.emit(f"{place} = {val}")
@@ -467,11 +528,6 @@ class CodeGen:
                 rng = f"range({a}, ({b}) + 1)"
             else:
                 rng = f"range({a}, {b})"
-        elif isinstance(it, A.Unary) and it.op in ("&", "&mut"):
-            rng = self.gen_expr(it.expr)
-        elif (isinstance(it, A.MethodCall) and getattr(it, "call_kind", None) != "method"
-              and it.name in ("chars", "iter")):
-            rng = self.gen_expr(it.recv)
         else:
             rng = self.gen_expr(it)
         if s.pat is not None:
@@ -480,6 +536,8 @@ class CodeGen:
             target = self.declare(s.var)
         self.emit(f"for {target} in {rng}:")
         self.ind += 1
+        if s.pat is None and self.needs_cp(getattr(s, "elem_ty", "")):
+            self.emit(f"{target} = _rp_cp({target})")
         self.gen_block(s.body, "void")
         self.ind -= 1
         self.pop_scope()
@@ -513,7 +571,7 @@ class CodeGen:
             self.push_scope()
             for name, acc in binds:
                 pyn = self.declare(name)
-                self.emit(f"{pyn} = {acc}")
+                self.emit(f"{pyn} = _rp_cp({acc})")
             self._gen_branch(e.then, target)
             self.pop_scope()
             self.ind -= 1
@@ -571,7 +629,7 @@ class CodeGen:
             try:
                 for name, acc in binds:
                     pyn = self.declare(name)
-                    self.emit(f"{pyn} = {acc}")
+                    self.emit(f"{pyn} = _rp_cp({acc})")
                 for st in arm.body.stmts:
                     self.gen_stmt(st)
                 if arm.body.tail is not None:
@@ -665,9 +723,14 @@ class CodeGen:
             if len(parts) == 2 and (parts[0], parts[1]) in self.variant_cls:
                 return f"{self.variant_cls[(parts[0], parts[1])]}()"
             raise CompileError(f"internal codegen error: unhandled path `{'::'.join(parts)}`")
+        if isinstance(e, A.Cast):
+            return self.gen_cast(e)
         if isinstance(e, A.Unary):
             inner = self.gen_expr(e.expr)
             if e.op == "-":
+                if (base(getattr(e.expr, "ty", "")) == "i64"
+                        and not isinstance(e.expr, A.IntLit)):
+                    return f"_rp_ineg({inner}, {self.loc(e)})"
                 return f"(-{inner})"
             if e.op == "!":
                 return f"(not {inner})"
@@ -685,14 +748,14 @@ class CodeGen:
         if isinstance(e, A.Index):
             if isinstance(e.index, A.Range):
                 return self.gen_slice(e)
-            return f"_rp_index({self.gen_expr(e.recv)}, {self.gen_expr(e.index)})"
+            return f"_rp_index({self.gen_expr(e.recv)}, {self.gen_expr(e.index)}, {self.loc(e)})"
         if isinstance(e, A.Macro):
             return self.gen_macro(e)
         if isinstance(e, A.StructLit):
             cls = self.struct_py[e.name]
             if not e.fields:
                 return f"{cls}()"
-            parts = [f"{sanitize(f)}={self.gen_expr(v)}" for f, v in e.fields]
+            parts = [f"{sanitize(f)}={self.gen_typed_value(v)}" for f, v in e.fields]
             return f"{cls}({', '.join(parts)})"
         if isinstance(e, (A.IfExpr, A.IfLetExpr)):
             tmp = self.fresh("v")
@@ -718,6 +781,13 @@ class CodeGen:
             if len(parts) == 1:
                 return f"({parts[0]},)"
             return "(" + ", ".join(parts) + ")"
+        if isinstance(e, A.ArrayLit):
+            if e.repeat:
+                tmp = self.fresh("arr")
+                self.emit(f"{tmp} = {self.gen_expr(e.items[0])}")
+                cnt = self.gen_expr(e.items[1])
+                return f"[_rp_cp({tmp}) for _ in range({cnt})]"
+            return "[" + ", ".join(self.gen_typed_value(x) for x in e.items) + "]"
         if isinstance(e, A.Assign):
             raise CompileError("assignment is not an expression here (it's a statement, like Rust)", span=e.span)
         if isinstance(e, A.Closure):
@@ -753,7 +823,7 @@ class CodeGen:
                 elif ret_ty == "()":
                     self.gen_expr_stmt(e.body)
                 else:
-                    self.emit(f"return {self.gen_expr(e.body)}")
+                    self.emit(f"return {self.gen_typed_value(e.body)}")
             finally:
                 self.ret_stack.pop()
             self.ind -= 1
@@ -768,7 +838,7 @@ class CodeGen:
         end = self.gen_expr(rng.end) if rng.end is not None else "None"
         incl = "True" if rng.inclusive else "False"
         helper = "_rp_slice_str" if getattr(e, "slice_kind", "vec") == "str" else "_rp_slice"
-        return f"{helper}({recv}, {start}, {end}, {incl})"
+        return f"{helper}({recv}, {start}, {end}, {incl}, {self.loc(e)})"
 
     def gen_try(self, e):
         tmp = self.fresh("try")
@@ -787,6 +857,24 @@ class CodeGen:
             self.ind -= 1
         return f"{tmp}.value"
 
+    def gen_cast(self, e):
+        src = base(getattr(e.expr, "ty", ""))
+        dst = e.ty
+        inner = self.gen_expr(e.expr)
+        if dst == "i64":
+            if src == "f64":
+                return f"_rp_f2i({inner})"
+            if src == "bool":
+                return f"(1 if {inner} else 0)"
+            if src == "char":
+                return f"ord({inner})"
+            return inner
+        if dst == "f64":
+            if src == "i64":
+                return f"float({inner})"
+            return inner
+        return inner
+
     def gen_binary(self, e):
         op = e.op
         left = self.gen_expr(e.left)
@@ -795,15 +883,24 @@ class CodeGen:
             return f"({left} and {right})"
         if op == "||":
             return f"({left} or {right})"
-        if op == "/" and base(getattr(e.left, "ty", "")) == "i64":
-            return f"_rp_idiv({left}, {right})"
-        if op == "%" and base(getattr(e.left, "ty", "")) == "i64":
-            return f"_rp_imod({left}, {right})"
+        lt = base(getattr(e.left, "ty", ""))
+        if lt == "i64":
+            loc = self.loc(e)
+            if op == "+":
+                return f"_rp_iadd({left}, {right}, {loc})"
+            if op == "-":
+                return f"_rp_isub({left}, {right}, {loc})"
+            if op == "*":
+                return f"_rp_imul({left}, {right}, {loc})"
+            if op == "/":
+                return f"_rp_idiv({left}, {right}, {loc})"
+            if op == "%":
+                return f"_rp_imod({left}, {right}, {loc})"
         return f"({left} {op} {right})"
 
     def gen_call(self, e):
         kind = getattr(e, "call_kind", None)
-        args = ", ".join(self.gen_expr(a) for a in e.args)
+        args = ", ".join(self.gen_typed_value(a) for a in e.args)
         if kind == "fn":
             return f"{self.fn_py[e.callee.name]}({args})"
         if kind == "some":
@@ -832,12 +929,16 @@ class CodeGen:
                            span=getattr(e, "span", None))
 
     def gen_method(self, e):
-        args = ", ".join(self.gen_expr(a) for a in e.args)
+        args = ", ".join(self.gen_typed_value(a) for a in e.args)
         if getattr(e, "call_kind", None) == "trait_method":
             recv = self.gen_expr(e.recv)
+            if getattr(e, "recv_copy", False):
+                recv = f"_rp_cp({recv})"
             return f"{recv}.{trait_attr(e.trait_name, e.name)}({args})"
         if getattr(e, "call_kind", None) == "method":
             recv = self.gen_expr(e.recv)
+            if getattr(e, "recv_copy", False):
+                recv = f"_rp_cp({recv})"
             attr = self.method_attr.get(
                 (getattr(e, "method_target", None), e.name), sanitize(e.name))
             return f"{recv}.{attr}({args})"
@@ -858,11 +959,15 @@ class CodeGen:
         if name == "to_string":
             return f"_rp_to_string({rcv()})"
         if name == "chars":
-            return f"list({rcv()})"
-        if name == "iter":
-            return rcv()
+            return f"_rp_chars({rcv()})"
+        if name in ("iter", "into_iter"):
+            return f"_rp_iter({rcv()})"
+        if name == "next":
+            return f"_rp_next({rcv()}, {self.loc(e)})"
         if name == "unwrap":
-            return f"_rp_unwrap({rcv()})"
+            return f"_rp_unwrap({rcv()}, {self.loc(e)})"
+        if name == "expect":
+            return f"_rp_expect({rcv()}, {args}, {self.loc(e)})"
         if name == "unwrap_or":
             return f"_rp_unwrap_or({rcv()}, {args})"
         if name == "is_some":
@@ -889,7 +994,7 @@ class CodeGen:
         if name == "ends_with":
             return f"{rcv()}.endswith({args})"
         if name == "split":
-            return f"_rp_split({rcv()}, {args})"
+            return f"_rp_split({rcv()}, {args}, {self.loc(e)})"
         if name == "replace":
             return f"{rcv()}.replace({args})"
         if name == "parse":
@@ -900,7 +1005,10 @@ class CodeGen:
             "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
         }
         if name in adapters:
-            suffix = f", {args}" if args else ""
+            if name == "sum":
+                suffix = f", {self.loc(e)}" if not args else f", {args}"
+            else:
+                suffix = f", {args}" if args else ""
             return f"{adapters[name]}({rcv()}{suffix})"
         raise CompileError(f"internal codegen error: unhandled method `{name}`",
                            span=getattr(e, "span", None))
@@ -928,7 +1036,14 @@ class CodeGen:
 
     def gen_macro(self, e):
         n = e.name
-        if n in ("assert", "assert_eq"):
+        loc = self.loc(e)
+        if n == "matches":
+            val = self.gen_expr(e.args[0])
+            tmp = self.fresh("mch")
+            self.emit(f"{tmp} = {val}")
+            cond, _binds = self.gen_pattern(e.args[1], tmp)
+            return f"({cond})"
+        if n in ("assert", "assert_eq", "assert_ne"):
             if n == "assert":
                 cond = self.gen_expr(e.args[0])
                 msg_nodes = e.args[1:]
@@ -937,13 +1052,17 @@ class CodeGen:
                 left = self.gen_expr(e.args[0])
                 right = self.gen_expr(e.args[1])
                 msg_nodes = e.args[2:]
-                base_call = f"_rp_assert_eq({left}, {right}"
+                helper = "_rp_assert_eq" if n == "assert_eq" else "_rp_assert_ne"
+                base_call = f"{helper}({left}, {right}"
             if e.fmt is None:
-                return f"{base_call}, None)"
+                return f"{base_call}, None, {loc})"
             new_fmt, arg_list = self._format_parts(e.fmt, msg_nodes)
             msg = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
-            return f"{base_call}, {msg})"
-        if n in ("println", "print", "format", "panic", "unreachable"):
+            return f"{base_call}, {msg}, {loc})"
+        if n in ("println", "print", "eprintln", "eprint", "format", "panic", "unreachable"):
+            if n in ("panic", "unreachable") and e.fmt is None:
+                msg = "explicit panic" if n == "panic" else "internal error: entered unreachable code"
+                return f"_rp_panic({msg!r}, {loc})"
             new_fmt, arg_list = self._format_parts(e.fmt, e.args)
             arg_suffix = "".join(", " + a for a in arg_list)
             if n == "println":
@@ -952,14 +1071,21 @@ class CodeGen:
                 return f"_rp_println({new_fmt!r}{arg_suffix})"
             if n == "print":
                 return f"_rp_print({new_fmt!r}{arg_suffix})"
+            if n == "eprintln":
+                if e.fmt is None:
+                    return "_rp_eprintln_raw()"
+                return f"_rp_eprintln({new_fmt!r}{arg_suffix})"
+            if n == "eprint":
+                return f"_rp_eprint({new_fmt!r}{arg_suffix})"
             if n == "format":
                 return f"_rp_format({new_fmt!r}{arg_suffix})"
-            return f"_rp_panic(_rp_format({new_fmt!r}{arg_suffix}))"
+            return f"_rp_panic(_rp_format({new_fmt!r}{arg_suffix}), {loc})"
         if n == "vec":
             if e.repeat:
-                v = self.gen_expr(e.args[0])
+                tmp = self.fresh("arr")
+                self.emit(f"{tmp} = {self.gen_expr(e.args[0])}")
                 cnt = self.gen_expr(e.args[1])
-                return f"[_rp_clone({v}) for _ in range({cnt})]"
-            return "[" + ", ".join(self.gen_expr(a) for a in e.args) + "]"
+                return f"[_rp_cp({tmp}) for _ in range({cnt})]"
+            return "[" + ", ".join(self.gen_typed_value(a) for a in e.args) + "]"
         raise CompileError(f"internal codegen error: unhandled macro `{n}!`",
                            span=getattr(e, "span", None))

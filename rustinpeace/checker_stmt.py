@@ -2,7 +2,8 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Borrow, Var, base, compat, is_tuple, norm_unknown, subst_type, tuple_elems, unknown,
+    Borrow, Var, array_parts, base, compat, is_tuple, norm_unknown, subst_type,
+    tuple_elems, type_head, unknown,
 )
 
 
@@ -16,13 +17,16 @@ class StmtMixin:
         self.borrow_target = None
         self.closure_outer = []
         self.cur_tbounds = {tp.name: list(tp.bounds) for tp in (fn.tparams or [])}
+        self.fn_vars = {}
+        self.cur_allows = self.expand_allows(getattr(fn, "allows", None) or [])
         self_type = getattr(fn, "self_type", None)
         if fn.self_kind is not None:
             self.scopes[0]["self"] = Var(
                 self_type or fn.target, mutable=fn.self_kind in ("mut", "value"))
         selfmap = {"Self": self_type} if self_type else {}
         for p in fn.params:
-            self.scopes[0][p.name] = Var(subst_type(p.ty, selfmap), mutable=p.mutable)
+            self.scopes[0][p.name] = self.bind_var(
+                p.name, subst_type(p.ty, selfmap), p.mutable, p.span)
         ret_ty = subst_type(fn.ret, selfmap)
         self.cur_ret = ret_ty
         err_before = len(self.errors)
@@ -43,8 +47,13 @@ class StmtMixin:
                     labels=[Label(fn.body.span, f"expected `{ret_ty}`, found `()`", True)],
                     note="function has no tail expression and not all control paths return a value")
         finally:
-            self.cur_tbounds = {}
-            self.cur_ret = None
+            try:
+                self.emit_fn_warnings(fn)
+            finally:
+                self.cur_tbounds = {}
+                self.cur_ret = None
+                self.fn_vars = {}
+                self.cur_allows = set()
 
     def block_diverges(self, block):
         if block.tail is not None:
@@ -100,13 +109,26 @@ class StmtMixin:
         depth = len(self.scopes)
         uses = self._block_uses(block)
         try:
+            diverged = False
+            warned = False
             for i, s in enumerate(block.stmts):
+                if diverged and not warned:
+                    warned = True
+                    self.warn("unreachable_code", "unreachable statement",
+                              getattr(s, "span", block.span),
+                              label="any code following this expression is unreachable")
                 try:
                     self.check_stmt(s)
                 except CompileError as err:
                     self.errors.append(err)
                 self._expire_borrows(uses, i)
+                if self.stmt_diverges(s):
+                    diverged = True
             if block.tail is not None:
+                if diverged:
+                    self.warn("unreachable_code", "unreachable expression",
+                              block.tail.span,
+                              label="any code following this expression is unreachable")
                 try:
                     return self.check_expr(block.tail)
                 except CompileError as err:
@@ -180,13 +202,13 @@ class StmtMixin:
                     self.borrows.append(
                         Borrow(b.name, b.kind, len(self.scopes), b.span, holder=s.name))
         self.move_if_needed(s.value)
-        self.scopes[-1][s.name] = Var(t, s.mutable)
+        self.scopes[-1][s.name] = self.bind_var(s.name, t, s.mutable, s.span)
 
     def _bind_let_pat(self, pat, t):
         if pat.items is None:
             if pat.name == "_":
                 return
-            self.scopes[-1][pat.name] = Var(t, pat.mutable)
+            self.scopes[-1][pat.name] = self.bind_var(pat.name, t, pat.mutable, pat.span)
             return
         elems = tuple_elems(t)
         if not is_tuple(t) and t != "()":
@@ -203,7 +225,7 @@ class StmtMixin:
                     span=item.span)
             if item.name == "_":
                 continue
-            self.scopes[-1][item.name] = Var(et, item.mutable)
+            self.scopes[-1][item.name] = self.bind_var(item.name, et, item.mutable, item.span)
 
     def check_return(self, s):
         ret = getattr(self, "cur_ret", None) or self.fn_info.ret
@@ -282,15 +304,16 @@ class StmtMixin:
             t = self.check_expr(it)
             bt = base(t)
             elem = self._iter_elem(bt, it.span)
-            if bt.startswith("Vec<") or bt == "String":
+            if isinstance(it, A.Ident):
                 self.move_if_needed(it)
+        s.elem_ty = elem
         entry = self.snapshot_moved()
         self.scopes.append({})
         try:
             if s.pat is not None:
                 self._check_pattern(s.pat, elem)
             else:
-                self.scopes[-1][s.var] = Var(elem, False)
+                self.scopes[-1][s.var] = self.bind_var(s.var, elem, False, s.span)
             entry, after = self._loop_two_passes(
                 lambda: self.check_block(s.body), entry=entry)
         finally:
@@ -307,6 +330,13 @@ class StmtMixin:
             return bt[5:-1]
         if bt == "Chars":
             return "char"
+        ap = array_parts(bt)
+        if ap is not None:
+            return ap[0]
+        head, _args = type_head(bt)
+        if head in getattr(self, "iter_items", {}):
+            return self.iter_items[head]
         raise CompileError(
             f"`{bt}` is not an iterator", code="E0277", span=span,
-            note="this toy iterates over ranges, Vec<T>, strings, &v, v.iter(), v.chars() and iterator adapters")
+            note="this toy iterates over ranges, Vec<T>, arrays, strings, &v, v.iter(), v.chars(), "
+                 "iterator adapters and types implementing `Iterator`")

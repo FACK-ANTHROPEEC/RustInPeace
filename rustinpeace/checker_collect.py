@@ -6,7 +6,7 @@ other mixins read (`fns`, `methods`, `structs`, `enums`, `traits`, ...).
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, base, compat, is_fn_type, is_tuple,
+    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, is_fn_type, is_tuple,
     mentions_typevar, split_args, subst_type, tuple_elems, type_head, unknown,
 )
 
@@ -51,6 +51,11 @@ class CollectMixin:
 
     def _collect_traits(self):
         """First pass: trait declarations (so later bounds/impls can refer to them)."""
+        # `Iterator` is built in: `trait Iterator { fn next(&mut self) -> Option<Self::Item>; }`
+        # is modelled as `Option<?>`, and the concrete item type comes from the impl.
+        self.traits.setdefault("Iterator", {
+            "next": FnInfo("next", [], "Option<?>", self_kind="mut", body=None, tparams=[])
+        })
         for item in self.program.items:
             if not isinstance(item, A.TraitDecl):
                 continue
@@ -83,6 +88,7 @@ class CollectMixin:
         else:
             local = item.alias or path[-1]
         self.uses[local] = path
+        self.use_decls.append((local, path, item.span, list(getattr(item, "allows", []) or [])))
 
     def collect(self):
         for item in self.program.items:
@@ -92,6 +98,12 @@ class CollectMixin:
                 self._collect_one(item)
             except CompileError as e:
                 self.errors.append(e)
+        for item in self.program.items:
+            if isinstance(item, (A.StructDecl, A.EnumDecl)):
+                try:
+                    self._validate_derives(item)
+                except CompileError as e:
+                    self.errors.append(e)
 
     def _collect_one(self, item):
         if isinstance(item, A.UseDecl):
@@ -103,7 +115,8 @@ class CollectMixin:
             self._validate_tparams(item.tparams)
             self.fns[item.name] = FnInfo(
                 item.name, [p for p in item.params], item.ret, body=item.body,
-                tparams=list(item.tparams))
+                tparams=list(item.tparams), span=item.span,
+                allows=list(getattr(item, "allows", []) or []))
         elif isinstance(item, A.StructDecl):
             self._validate_tparams(item.tparams)
             self.structs[item.name] = list(item.fields)
@@ -160,11 +173,13 @@ class CollectMixin:
                     kind = "ref" if st == "&Self" else ("mut" if st == "&mut Self" else "value")
                     info = FnInfo(m.name, list(m.params[1:]), m.ret,
                                   self_kind=kind, target=item.target, body=m.body,
-                                  tparams=impl_tps, self_type=self_type)
+                                  tparams=impl_tps, self_type=self_type, span=m.span,
+                                  allows=list(getattr(m, "allows", []) or []))
                 else:
                     info = FnInfo(m.name, list(m.params), m.ret,
                                   target=item.target, body=m.body,
-                                  tparams=impl_tps, self_type=self_type)
+                                  tparams=impl_tps, self_type=self_type, span=m.span,
+                                  allows=list(getattr(m, "allows", []) or []))
                 key = (item.target, m.name)
                 table = self.methods if has_self else self.assoc
                 if key in table or key in (self.methods if not has_self else self.assoc):
@@ -245,7 +260,8 @@ class CollectMixin:
                     note=f"return type of `{m.name}` in `impl {trait} for {target}`")
             methods[m.name] = FnInfo(m.name, rest, m.ret, self_kind=tm.self_kind,
                                      target=target, body=m.body, tparams=[],
-                                     self_type=target, trait_name=trait)
+                                     self_type=target, trait_name=trait, span=m.span,
+                                     allows=list(getattr(m, "allows", []) or []))
         missing = [name for name in sig if name not in methods]
         if missing:
             names = ", ".join(f"`{x}`" for x in missing)
@@ -254,6 +270,16 @@ class CollectMixin:
                 code="E0046", span=item.span,
                 labels=[Label(item.span, f"missing {names} in implementation of `{trait}` for `{target}`", True)])
         by_type[target] = methods
+        if trait == "Iterator":
+            nxt = methods.get("next")
+            ret = nxt.ret if nxt is not None else ""
+            if ret.startswith("Option<") and ret.endswith(">"):
+                self.iter_items[target] = ret[7:-1]
+            else:
+                raise CompileError(
+                    f"`impl Iterator for {target}` must define `fn next(&mut self) -> Option<T>`",
+                    code="E0046", span=item.span,
+                    labels=[Label(item.span, "missing a usable `next` method", True)])
 
     def dup_error(self, name, span):
         raise CompileError(
@@ -262,7 +288,10 @@ class CollectMixin:
             labels=[Label(span, f"`{name}` redefined here", True)])
 
     def type_is_copy(self, t):
-        """`is_copy`, but aware of `T: Copy` bounds in the fn being checked."""
+        """`is_copy`, aware of `T: Copy` bounds and user types that derive `Copy`."""
+        return self._is_copy_deep(t, set())
+
+    def _is_copy_deep(self, t, seen):
         if t in self.cur_tbounds:
             return "Copy" in self.cur_tbounds[t]
         if t.startswith("&"):
@@ -270,12 +299,68 @@ class CollectMixin:
         if t in COPY_PRIMS or is_fn_type(t):
             return True
         if is_tuple(t):
-            return all(self.type_is_copy(x) for x in tuple_elems(t))
+            return all(self._is_copy_deep(x, seen) for x in tuple_elems(t))
+        ap = array_parts(t)
+        if ap is not None:
+            return self._is_copy_deep(ap[0], seen)
         if t.startswith("Option<") and t.endswith(">"):
-            return self.type_is_copy(t[7:-1])
+            return self._is_copy_deep(t[7:-1], seen)
         if t.startswith("Result<") and t.endswith(">"):
-            return all(self.type_is_copy(x) for x in split_args(t[7:-1]))
+            return all(self._is_copy_deep(x, seen) for x in split_args(t[7:-1]))
+        head, args = type_head(t)
+        if head in self.structs:
+            if "Copy" not in self.struct_derives.get(head, set()):
+                return False
+            if head in seen:
+                return False
+            seen = seen | {head}
+            decl_tps = self.struct_tparams.get(head) or []
+            sargs = args if args is not None else ["?" for _ in decl_tps]
+            subst = {tp.name: a for tp, a in zip(decl_tps, sargs)} if len(sargs) == len(decl_tps) else {}
+            return all(self._is_copy_deep(subst_type(fty, subst), seen)
+                       for _fn, fty in self.structs[head])
+        if head in self.enums:
+            if "Copy" not in self.enum_derives.get(head, set()):
+                return False
+            if head in seen:
+                return False
+            seen = seen | {head}
+            decl_tps = self.enum_tparams.get(head) or []
+            sargs = args if args is not None else ["?" for _ in decl_tps]
+            subst = {tp.name: a for tp, a in zip(decl_tps, sargs)} if len(sargs) == len(decl_tps) else {}
+            for _vn, fts in self.enums[head].items():
+                if fts and not all(self._is_copy_deep(subst_type(fty, subst), seen) for fty in fts):
+                    return False
+            return True
         return False
+
+    def _validate_derives(self, item):
+        derives = set(getattr(item, "derives", []) or [])
+        if "Copy" not in derives:
+            return
+        old = self.cur_tbounds
+        self.cur_tbounds = {tp.name: list(tp.bounds) for tp in item.tparams}
+        try:
+            if isinstance(item, A.StructDecl):
+                for fname, fty in item.fields:
+                    if not self.type_is_copy(fty):
+                        raise CompileError(
+                            "the trait `Copy` cannot be implemented for this type",
+                            code="E0204", span=item.span,
+                            labels=[Label(item.span, f"field `{fname}` does not implement `Copy`", True)],
+                            note=f"field `{fname}` has type `{fty}`, which does not implement `Copy`",
+                            help=f"add `#[derive(Copy)]` to `{fty}` or remove `Copy` from `{item.name}`")
+            else:
+                for vname, fts in item.variants:
+                    for fty in fts or []:
+                        if not self.type_is_copy(fty):
+                            raise CompileError(
+                                "the trait `Copy` cannot be implemented for this type",
+                                code="E0204", span=item.span,
+                                labels=[Label(item.span, f"field `{vname}` does not implement `Copy`", True)],
+                                note=f"variant `{vname}` has a field of type `{fty}`, which does not implement `Copy`")
+        finally:
+            self.cur_tbounds = old
 
     def satisfies_bound(self, ty, bound):
         ty = base(ty)

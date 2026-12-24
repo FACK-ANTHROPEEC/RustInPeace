@@ -54,29 +54,30 @@ class Parser:
         items = []
         while not self.at("EOF"):
             self.skip_pub()
-            derives = self.parse_attrs()
+            attrs = self.parse_attrs()
+            derives, allows = attrs["derives"], attrs["allows"]
             self.skip_pub()
             t = self.peek()
             if t.kind == "FN":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
-                items.append(self.parse_fn())
+                items.append(self.parse_fn(allows=allows))
             elif t.kind == "STRUCT":
-                items.append(self.parse_struct(derives))
+                items.append(self.parse_struct(derives, allows))
             elif t.kind == "ENUM":
-                items.append(self.parse_enum(derives))
+                items.append(self.parse_enum(derives, allows))
             elif t.kind == "IMPL":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
-                items.append(self.parse_impl())
+                items.append(self.parse_impl(allows=allows))
             elif t.kind == "TRAIT":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
-                items.append(self.parse_trait())
+                items.append(self.parse_trait(allows=allows))
             elif t.kind == "USE":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
-                items.extend(self.parse_use())
+                items.extend(self.parse_use(allows=allows))
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
@@ -85,8 +86,11 @@ class Parser:
         return A.Program(items)
 
     def parse_attrs(self):
-        """Parse `#[derive(...)]` / `#[allow(...)]`; returns the derive list."""
+        """Parse `#[derive(...)]` / `#[allow(...)]`.
+
+        Returns {"derives": [...], "allows": [...]}."""
         derives = []
+        allows = []
         while self.at("#"):
             self.eat("#")
             self.expect("[")
@@ -109,26 +113,37 @@ class Parser:
             self.expect("]")
             if attr == "derive":
                 for nm in names:
-                    if nm not in ("Debug", "Clone", "PartialEq", "Eq"):
+                    if nm not in ("Debug", "Clone", "Copy", "PartialEq", "Eq"):
                         raise CompileError(
                             f"cannot find derive macro `{nm}` in this scope",
                             code="E0425", span=attr_tok.span,
                             labels=[Label(attr_tok.span, "not a derive known to this toy", True)],
-                            note="this toy only knows `Debug`, `Clone`, `PartialEq` and `Eq` (Eq implies PartialEq)")
+                            note="this toy only knows `Debug`, `Clone`, `Copy`, `PartialEq` and `Eq` (Eq implies PartialEq, Copy implies Clone)")
                     if nm == "Eq" and "PartialEq" not in derives:
                         derives.append("PartialEq")
+                    if nm == "Copy" and "Clone" not in derives:
+                        derives.append("Clone")
                     if nm not in derives:
                         derives.append(nm)
             elif attr == "allow":
-                continue
+                for nm in names:
+                    if nm not in allows:
+                        allows.append(nm)
             else:
                 raise CompileError(
                     f"cannot find attribute `{attr}` in this scope", span=attr_tok.span,
                     note="this toy only knows `#[derive(...)]` and `#[allow(...)]`")
-        return derives
+        return {"derives": derives, "allows": allows}
 
     # ---------------------------------------------------------------- types
     def parse_type(self):
+        if self.at("["):
+            self.eat("[")
+            elem = self.parse_type()
+            self.expect(";")
+            n_tok = self.expect("INT")
+            self.expect("]")
+            return f"[{elem};{n_tok.value}]"
         if self.at("&"):
             self.eat("&")
             if self.at("MUT"):
@@ -220,7 +235,7 @@ class Parser:
         return out
 
     # ------------------------------------------------------------------- fn
-    def parse_fn(self):
+    def parse_fn(self, allows=None):
         start = self.expect("FN")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
@@ -241,7 +256,8 @@ class Parser:
             self.eat("->")
             ret = self.parse_type()
         body = self.parse_block()
-        return A.FnDecl(name, params, ret, body, span=_span(start), tparams=tparams)
+        return A.FnDecl(name, params, ret, body, span=_span(start), tparams=tparams,
+                        allows=list(allows or []))
 
     def parse_param(self):
         start = self.peek()
@@ -272,7 +288,7 @@ class Parser:
         return A.Param(name_tok.text, ty, mutable=mut, span=_span(start))
 
     # -------------------------------------------------------------- struct
-    def parse_struct(self, derives=None):
+    def parse_struct(self, derives=None, allows=None):
         start = self.expect("STRUCT")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
@@ -289,10 +305,10 @@ class Parser:
             break
         self.expect("}")
         return A.StructDecl(name, fields, span=_span(start), tparams=tparams,
-                            derives=list(derives or []))
+                            derives=list(derives or []), allows=list(allows or []))
 
     # ---------------------------------------------------------------- enum
-    def parse_enum(self, derives=None):
+    def parse_enum(self, derives=None, allows=None):
         start = self.expect("ENUM")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
@@ -318,10 +334,10 @@ class Parser:
             break
         self.expect("}")
         return A.EnumDecl(name, variants, span=_span(start), tparams=tparams,
-                          derives=list(derives or []))
+                          derives=list(derives or []), allows=list(allows or []))
 
     # ------------------------------------------------------------------ use
-    def parse_use(self):
+    def parse_use(self, allows=None):
         start = self.expect("USE")
         segments = [self.expect("IDENT").text]
         while self.at("::"):
@@ -339,17 +355,17 @@ class Parser:
                     break
                 self.expect("}")
                 self.expect(";")
-                return [A.UseDecl(segments + [nm], span=_span(start)) for nm in names]
+                return [A.UseDecl(segments + [nm], span=_span(start), allows=list(allows or [])) for nm in names]
             segments.append(self.expect("IDENT").text)
         alias = None
         if self.at("AS"):
             self.eat("AS")
             alias = self.expect("IDENT").text
         self.expect(";")
-        return [A.UseDecl(segments, span=_span(start), alias=alias)]
+        return [A.UseDecl(segments, span=_span(start), alias=alias, allows=list(allows or []))]
 
     # ---------------------------------------------------------------- trait
-    def parse_trait(self):
+    def parse_trait(self, allows=None):
         start = self.expect("TRAIT")
         name = self.expect("IDENT").text
         if self.at("<"):
@@ -387,10 +403,10 @@ class Parser:
             self.expect(";")
             methods.append(A.FnDecl(mname, params, ret, None, span=_span(mstart), tparams=[]))
         self.expect("}")
-        return A.TraitDecl(name, methods, span=_span(start))
+        return A.TraitDecl(name, methods, span=_span(start), allows=list(allows or []))
 
     # ---------------------------------------------------------------- impl
-    def parse_impl(self):
+    def parse_impl(self, allows=None):
         start = self.expect("IMPL")
         tparams = self.parse_tparams()
         first_tok = self.expect("IDENT")
@@ -420,18 +436,21 @@ class Parser:
             self.expect("{")
             methods = []
             while not self.at("}"):
+                mattrs = self.parse_attrs()
                 self.skip_pub()
-                methods.append(self.parse_fn())
+                methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"]))
             self.expect("}")
             return A.ImplBlock(target, methods, span=_span(start), tparams=[],
-                               args=[], trait_name=first)
+                               args=[], trait_name=first, allows=list(allows or []))
         self.expect("{")
         methods = []
         while not self.at("}"):
+            mattrs = self.parse_attrs()
             self.skip_pub()
-            methods.append(self.parse_fn())
+            methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"]))
         self.expect("}")
-        return A.ImplBlock(first, methods, span=_span(start), tparams=tparams, args=first_args)
+        return A.ImplBlock(first, methods, span=_span(start), tparams=tparams,
+                           args=first_args, allows=list(allows or []))
 
     # --------------------------------------------------------------- blocks
     def parse_block(self):
@@ -654,17 +673,29 @@ class Parser:
         return e
 
     def parse_mul(self, allow_struct):
-        e = self.parse_unary(allow_struct)
+        e = self.parse_cast(allow_struct)
         while self.peek().kind in ("*", "/", "%"):
             op = self.eat().kind
-            r = self.parse_unary(allow_struct)
+            r = self.parse_cast(allow_struct)
             e = A.Binary(op, e, r, span=e.span)
+        return e
+
+    def parse_cast(self, allow_struct):
+        e = self.parse_unary(allow_struct)
+        while self.at("AS"):
+            tok = self.eat("AS")
+            ty = self.parse_type()
+            e = A.Cast(e, ty, span=_span(tok))
         return e
 
     def parse_unary(self, allow_struct):
         t = self.peek()
         if t.kind == "-":
             self.eat("-")
+            nxt = self.peek()
+            if nxt.kind == "INT" and nxt.value == 1 << 63:
+                self.eat("INT")
+                return A.IntLit(-(1 << 63), span=_span(t))
             return A.Unary("-", self.parse_unary(allow_struct), span=_span(t))
         if t.kind == "!":
             self.eat("!")
@@ -680,8 +711,6 @@ class Parser:
             return A.Unary("&", self.parse_unary(allow_struct), span=_span(t))
         if t.kind in ("|", "||"):
             return self.parse_closure()
-        if t.kind == "AS":
-            self.error("`as` casts are not supported in this toy")
         return self.parse_postfix(allow_struct)
 
     def parse_closure(self):
@@ -791,6 +820,25 @@ class Parser:
         if t.kind in ("TRUE", "FALSE"):
             self.eat()
             return A.BoolLit(t.kind == "TRUE", span=_span(t))
+        if t.kind == "[":
+            self.eat("[")
+            if self.at("]"):
+                close = self.eat("]")
+                return A.ArrayLit([], False, span=_span(t, close))
+            first = self.parse_expr()
+            if self.at(";"):
+                self.eat(";")
+                n = self.parse_expr()
+                close = self.expect("]")
+                return A.ArrayLit([first, n], True, span=_span(t, close))
+            items = [first]
+            while self.at(","):
+                self.eat(",")
+                if self.at("]"):
+                    break
+                items.append(self.parse_expr())
+            close = self.expect("]")
+            return A.ArrayLit(items, False, span=_span(t, close))
         if t.kind == "(":
             self.eat("(")
             if self.at(")"):
@@ -1018,14 +1066,36 @@ class Parser:
             self.expect(close_k)
             return A.Macro("vec", None, items, False, span=_span(start))
 
-        if name not in ("println", "print", "format", "panic", "unreachable",
-                        "assert", "assert_eq"):
+        if name == "matches":
+            self.expect("(")
+            if self.at(")"):
+                self.eat(")")
+                raise CompileError(
+                    "this macro takes 2 arguments but 0 were supplied",
+                    code="E0061", span=_span(start),
+                    labels=[Label(_span(start), "expected 2 arguments, found 0", True)])
+            val = self.parse_expr()
+            if not self.at(","):
+                if self.at(")"):
+                    self.eat(")")
+                    raise CompileError(
+                        "this macro takes 2 arguments but 1 was supplied",
+                        code="E0061", span=_span(start),
+                        labels=[Label(_span(start), "expected 2 arguments, found 1", True)])
+                self.error("expected `,`")
+            self.eat(",")
+            pat = self.parse_pattern()
+            close = self.expect(")")
+            return A.Macro("matches", None, [val, pat], False, span=_span(start))
+
+        if name not in ("println", "print", "eprintln", "eprint", "format", "panic",
+                        "unreachable", "assert", "assert_eq", "assert_ne"):
             raise CompileError(f"cannot find macro `{name}!` in this scope",
                                span=_span(start))
         if not self.at("("):
             self.error(f"expected `(` after `{name}!`")
         self.eat("(")
-        if name in ("assert", "assert_eq"):
+        if name in ("assert", "assert_eq", "assert_ne"):
             need = 1 if name == "assert" else 2
             exps = []
             if not self.at(")"):

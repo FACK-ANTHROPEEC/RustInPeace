@@ -70,6 +70,13 @@ class Unary:
 
 
 @dataclass
+class Cast:
+    expr: object
+    ty: str
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class Binary:
     op: str
     left: object
@@ -171,6 +178,13 @@ class BlockExpr:
 @dataclass
 class TryExpr:
     expr: object
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class ArrayLit:
+    items: list                # [a, b, c] -> items; [v; n] -> [v, n]
+    repeat: bool = False
     span: Span = field(default_factory=_default_span)
 
 
@@ -358,6 +372,7 @@ class FnDecl:
     body: Block
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)     # list[TypeParam]
+    allows: list = field(default_factory=list)      # #[allow(...)] lints
 
 
 @dataclass
@@ -367,6 +382,7 @@ class StructDecl:
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)
     derives: list = field(default_factory=list)   # e.g. ['Debug', 'Clone', 'PartialEq']
+    allows: list = field(default_factory=list)
 
 
 @dataclass
@@ -376,6 +392,7 @@ class EnumDecl:
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)
     derives: list = field(default_factory=list)
+    allows: list = field(default_factory=list)
 
 
 @dataclass
@@ -383,6 +400,7 @@ class TraitDecl:
     name: str
     methods: list              # list[FnDecl] (bodies are None: signatures only)
     span: Span = field(default_factory=_default_span)
+    allows: list = field(default_factory=list)
 
 
 @dataclass
@@ -393,6 +411,7 @@ class ImplBlock:
     tparams: list = field(default_factory=list)
     args: list = field(default_factory=list)        # target type args, e.g. ['T']
     trait_name: Optional[str] = None                # `impl Trait for Type`
+    allows: list = field(default_factory=list)
 
 
 @dataclass
@@ -400,6 +419,7 @@ class UseDecl:
     path: list                 # list[str], e.g. ['std', 'cmp', 'max']
     span: Span = field(default_factory=_default_span)
     alias: Optional[str] = None
+    allows: list = field(default_factory=list)
 
 
 @dataclass

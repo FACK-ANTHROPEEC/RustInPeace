@@ -109,6 +109,7 @@ class BorrowMixin:
                 code="E0596",
                 labels=[Label(span, f"cannot borrow `{name}` as mutable", True)],
                 help=f"consider changing this to be mutable: `let mut {name} = ...`")
+        var.mut_used = True
         active = [b for b in self.borrows if b.name == name]
         if active:
             if any(b.kind == "mut" for b in active):
@@ -144,6 +145,7 @@ class BorrowMixin:
                     code="E0596",
                     labels=[Label(recv.span, f"cannot borrow `{name}` as mutable", True)],
                     help=f"consider changing this to be mutable: `let mut {name} = ...`")
+            var.mut_used = True
             active = [b for b in self.borrows if b.name == name]
             for b in active:
                 if b.kind == "mut":
