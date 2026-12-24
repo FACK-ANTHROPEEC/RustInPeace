@@ -44,16 +44,41 @@ class _RpErr:
         return "Err(" + _rp_debug(self.value) + ")"
 
 
+class _RpChar(str):
+    """A single Rust char: behaves like a Python str everywhere except Debug."""
+
+    def __repr__(self):
+        s = str(self)
+        if s == "\\":
+            return "'\\\\'"
+        if s == "'":
+            return "'\\''"
+        if s == "\n":
+            return "'\\n'"
+        if s == "\r":
+            return "'\\r'"
+        if s == "\t":
+            return "'\\t'"
+        if s == "\0":
+            return "'\\0'"
+        return "'" + s + "'"
+
+
 def _rp_debug(val):
     if val is True:
         return "true"
     if val is False:
         return "false"
+    if isinstance(val, _RpChar):
+        return repr(val)
     if isinstance(val, str):
         return '"' + val.replace("\\", "\\\\").replace('"', '\\"') \
             .replace("\n", "\\n").replace("\t", "\\t") + '"'
     if isinstance(val, list):
         return "[" + ", ".join(_rp_debug(x) for x in val) + "]"
+    if isinstance(val, tuple):
+        inner = ", ".join(_rp_debug(x) for x in val)
+        return "(" + inner + ("," if len(val) == 1 else "") + ")"
     if isinstance(val, (_RpSome, _RpOk, _RpErr)):
         return repr(val)
     return repr(val)
@@ -447,7 +472,7 @@ class _RpChars(_RpIterBase):
         self._it = iter(s)
 
     def __next__(self):
-        return next(self._it)
+        return _RpChar(next(self._it))
 
 
 class _RpMap(_RpIterBase):

@@ -178,6 +178,36 @@ def subst_type(t, mapping):
     return t
 
 
+def subst_assoc(t, assoc_map):
+    """Substitute `Self::Assoc` references in a type string using `assoc_map`."""
+    if not assoc_map or "Self::" not in t:
+        return t
+    if t.startswith("Self::"):
+        name = t[6:]
+        if name in assoc_map:
+            return assoc_map[name]
+    if t.startswith("&mut "):
+        return "&mut " + subst_assoc(t[5:], assoc_map)
+    if t.startswith("&"):
+        return "&" + subst_assoc(t[1:], assoc_map)
+    if is_tuple(t):
+        return "(" + ",".join(subst_assoc(x, assoc_map) for x in tuple_elems(t)) + ")"
+    ap = array_parts(t)
+    if ap is not None:
+        return "[" + subst_assoc(ap[0], assoc_map) + ";" + str(ap[1]) + "]"
+    se = slice_elem(t)
+    if se is not None:
+        return "[" + subst_assoc(se, assoc_map) + "]"
+    if is_fn_type(t):
+        ptys, rt = fn_type_parts(t)
+        return ("fn(" + ",".join(subst_assoc(x, assoc_map) for x in ptys)
+                + ")->" + subst_assoc(rt, assoc_map))
+    head, args = type_head(t)
+    if args is not None:
+        return head + "<" + ",".join(subst_assoc(a, assoc_map) for a in args) + ">"
+    return t
+
+
 def mentions_typevar(t, names):
     """True if identifier `t` mentions any of the type-parameter names."""
     cur = []

@@ -143,6 +143,14 @@ class CheckerSplitTests(unittest.TestCase):
             ("std", "fs", "File"), ("std", "io", "Read")})
         self.assertTrue(hasattr(Checker, "MINI_STD"))
 
+    def test_subst_assoc(self):
+        self.assertEqual(checker.subst_assoc("Option<Self::Output>", {"Output": "i64"}), "Option<i64>")
+        self.assertEqual(checker.subst_assoc("(Self::K,&mut [Self::V])", {"K": "String", "V": "i64"}),
+                         "(String,&mut [i64])")
+        self.assertEqual(checker.subst_assoc("Self::ItemFoo", {"Item": "i64"}), "Self::ItemFoo")
+        self.assertEqual(checker.subst_assoc("fn(Self::In)->Self::Out", {"In": "i64", "Out": "bool"}),
+                         "fn(i64)->bool")
+
 
 if __name__ == "__main__":
     unittest.main()

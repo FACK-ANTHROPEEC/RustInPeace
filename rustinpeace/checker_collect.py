@@ -8,7 +8,7 @@ from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
     BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple,
-    mentions_typevar, slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
+    mentions_typevar, slice_elem, split_args, subst_assoc, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -275,11 +275,11 @@ class CollectMixin:
 
     def _collect_traits(self):
         """First pass: trait declarations (so later bounds/impls can refer to them)."""
-        # `Iterator` is built in: `trait Iterator { fn next(&mut self) -> Option<Self::Item>; }`
-        # is modelled as `Option<?>`, and the concrete item type comes from the impl.
+        # `Iterator` is built in: `trait Iterator { type Item; fn next(&mut self) -> Option<Self::Item>; }`
         self.traits.setdefault("Iterator", {
-            "next": FnInfo("next", [], "Option<?>", self_kind="mut", body=None, tparams=[])
+            "next": FnInfo("next", [], "Option<Self::Item>", self_kind="mut", body=None, tparams=[])
         })
+        self.trait_assoc.setdefault("Iterator", ["Item"])
         for item in self.program.items:
             if not isinstance(item, A.TraitDecl):
                 continue
@@ -299,6 +299,7 @@ class CollectMixin:
                 sig[m.name] = FnInfo(m.name, list(m.params[1:]), m.ret,
                                      self_kind=kind, body=None, tparams=[])
             self.traits[item.name] = sig
+            self.trait_assoc[item.name] = list(getattr(item, "assoc", []) or [])
 
     def _collect_use(self, item):
         path = tuple(item.path)
@@ -440,12 +441,36 @@ class CollectMixin:
                 labels=[Label(item.span, "conflicting implementation in this scope", True)])
         sig = self.traits[trait]
         subst = {"Self": target}
-        assoc = getattr(item, "assoc", {}) or {}
-        if trait == "Iterator" and "Item" in assoc:
-            item_ty = self.norm_type(assoc["Item"]) if hasattr(self, "norm_type") else assoc["Item"]
+        expected_assoc = list(self.trait_assoc.get(trait, []))
+        raw_assoc = getattr(item, "assoc", {}) or {}
+        for aname in raw_assoc:
+            if aname not in expected_assoc:
+                raise CompileError(
+                    f"type `{aname}` is not a member of trait `{trait}`",
+                    code="E0437", span=item.span,
+                    labels=[Label(item.span, f"not a member of trait `{trait}`", True)])
+        resolved_assoc = {
+            aname: (self.norm_type(aty) if hasattr(self, "norm_type") else aty)
+            for aname, aty in raw_assoc.items()
+        }
+        # Backwards compatibility for `impl Iterator for T { fn next(&mut self) -> Option<E> }`
+        # written without an explicit `type Item = E;`.
+        if trait == "Iterator" and "Item" not in resolved_assoc:
             for m in item.methods:
-                if "Self::Item" in m.ret:
-                    m.ret = m.ret.replace("Self::Item", item_ty)
+                if m.name == "next" and m.ret.startswith("Option<") and m.ret.endswith(">"):
+                    resolved_assoc["Item"] = m.ret[7:-1]
+                    break
+        missing_assoc = [a for a in expected_assoc if a not in resolved_assoc]
+        if missing_assoc:
+            names = ", ".join(f"`{x}`" for x in missing_assoc)
+            raise CompileError(
+                f"not all trait items implemented, missing: {names}",
+                code="E0046", span=item.span,
+                labels=[Label(item.span, f"missing {names} in implementation of `{trait}` for `{target}`", True)])
+        for m in item.methods:
+            for p in m.params:
+                p.ty = subst_assoc(p.ty, resolved_assoc)
+            m.ret = subst_assoc(m.ret, resolved_assoc)
         methods = {}
         for m in item.methods:
             if m.name not in sig:
@@ -477,13 +502,13 @@ class CollectMixin:
                                   f"expected {len(tm.params)} argument{'s' if len(tm.params) != 1 else ''}, "
                                   f"found {len(rest)}", True)])
             for ip, tp in zip(rest, tm.params):
-                exp = subst_type(tp.ty, subst)
+                exp = subst_assoc(subst_type(tp.ty, subst), resolved_assoc)
                 if exp != ip.ty:
                     raise CompileError(
                         f"method `{m.name}` has an incompatible type for trait `{trait}`",
                         code="E0053", span=ip.span,
                         labels=[Label(ip.span, f"expected `{exp}`, found `{ip.ty}`", True)])
-            exp_ret = subst_type(tm.ret, subst)
+            exp_ret = subst_assoc(subst_type(tm.ret, subst), resolved_assoc)
             if exp_ret != m.ret and not (compat(exp_ret, m.ret) and compat(m.ret, exp_ret)):
                 raise CompileError(
                     "mismatched types", code="E0308", span=m.span,
@@ -501,16 +526,10 @@ class CollectMixin:
                 code="E0046", span=item.span,
                 labels=[Label(item.span, f"missing {names} in implementation of `{trait}` for `{target}`", True)])
         by_type[target] = methods
+        if resolved_assoc:
+            self.trait_impl_assoc[(trait, target)] = dict(resolved_assoc)
         if trait == "Iterator":
-            nxt = methods.get("next")
-            ret = nxt.ret if nxt is not None else ""
-            if ret.startswith("Option<") and ret.endswith(">"):
-                self.iter_items[target] = ret[7:-1]
-            else:
-                raise CompileError(
-                    f"`impl Iterator for {target}` must define `fn next(&mut self) -> Option<T>`",
-                    code="E0046", span=item.span,
-                    labels=[Label(item.span, "missing a usable `next` method", True)])
+            self.iter_items[target] = resolved_assoc["Item"]
 
     def dup_error(self, name, span):
         raise CompileError(

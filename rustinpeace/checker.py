@@ -29,7 +29,7 @@ end of the block that created it.
 from .checker_types import (  # re-exported for codegen and callers
     BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, Var, _py_ident, array_parts, base, compat,
     count_placeholders, fn_type_parts, is_array, is_copy, is_fn_type, is_tuple, mentions_typevar,
-    norm_unknown, parse_format, slice_elem, split_args, subst_type, trait_attr, tuple_elems,
+    norm_unknown, parse_format, slice_elem, split_args, subst_assoc, subst_type, trait_attr, tuple_elems,
     type_head, unknown,
 )
 from .diagnostics import CompileError, Label, Warning
@@ -63,7 +63,15 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.struct_derives = {}   # name -> set of derives
         self.enum_derives = {}     # name -> set of derives
         self.traits = {}           # trait name -> {method name: FnInfo (signature)}
+        self.trait_assoc = {}      # trait name -> [assoc type names]
+        self.trait_impl_assoc = {} # (trait name, target type) -> {assoc name: concrete type}
         self.iter_items = {}       # type name -> Item type for `impl Iterator for Type`
+        self.from_iter_impls = {   # (target_head, elem_type_or_None) -> runtime helper
+            ("Vec", None): "_rp_collect",
+            ("String", "char"): "_rp_collect_string",
+            ("String", "String"): "_rp_collect_string",
+            ("String", "str"): "_rp_collect_string",
+        }
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.uses = {}             # local name -> full path tuple (mini-std imports)
         self.consts = {}           # const name -> (type, evaluated value)
@@ -110,6 +118,16 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             if name in scope:
                 return scope[name]
         return None
+
+    def resolve_from_iter(self, target_ty, elem_ty):
+        """Look up a `FromIterator<elem_ty>` implementation for `target_ty`."""
+        t = base(target_ty)
+        el = base(elem_ty)
+        exact = self.from_iter_impls.get((t, el))
+        if exact is not None:
+            return exact
+        head, _ = type_head(t)
+        return self.from_iter_impls.get((head, None))
 
     # ------------------------------------------------------------- warnings
     UNUSED_GROUPS = {

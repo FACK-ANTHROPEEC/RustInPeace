@@ -37,7 +37,7 @@ class ExprMixin:
         if isinstance(e, A.BoolLit):
             return "bool"
         if isinstance(e, A.Ident):
-            return self._check_ident(e)
+            return self._check_ident(e, hint=hint)
         if isinstance(e, A.Path):
             return self._check_path(e, hint)
         if isinstance(e, A.Unary):
@@ -88,7 +88,7 @@ class ExprMixin:
             return "Iter<i64>"
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
 
-    def _check_ident(self, e):
+    def _check_ident(self, e, hint=None):
         var = self.lookup(e.name)
         if var is not None:
             var.used = True
@@ -101,6 +101,23 @@ class ExprMixin:
             return self.consts[e.name][0]
         if e.name in self.statics:
             return self.statics[e.name][0]
+        if e.name in ("Some", "Ok", "Err"):
+            arg_ty = "?"
+            if hint and is_fn_type(hint):
+                hpt, _ = fn_type_parts(hint)
+                if len(hpt) == 1:
+                    arg_ty = hpt[0]
+            e.fn_item_kind = "builtin_ctor"
+            if e.name == "Some":
+                return f"fn({arg_ty})->Option<{arg_ty}>"
+            if e.name == "Ok":
+                return f"fn({arg_ty})->Result<{arg_ty},?>"
+            return f"fn({arg_ty})->Result<?, {arg_ty}>".replace(" ", "")
+        if e.name in self.tuple_structs and e.name in self.structs:
+            fields = self.structs[e.name]
+            ftys = [fty for _, fty in fields]
+            e.fn_item_kind = "tuple_struct"
+            return f"fn({','.join(ftys)})->{e.name}"
         if e.name in self.fns:
             fn = self.fns[e.name]
             if fn.self_kind is None:
@@ -120,12 +137,17 @@ class ExprMixin:
                 raise CompileError(
                     f"no variant named `{parts[1]}` found for enum `{parts[0]}`",
                     code="E0599", span=e.span)
-            if variants[parts[1]] is not None:
-                n = len(variants[parts[1]])
-                raise CompileError(
-                    f"enum variant `{parts[0]}::{parts[1]}` takes {n} field{'s' if n != 1 else ''}, not zero",
-                    code="E0061", span=e.span)
+            payload = variants[parts[1]]
             decl_tps = self.enum_tparams.get(parts[0]) or []
+            if payload is not None:
+                # Tuple enum variant used as a constructor function item (e.g. `.map(Msg::Num)`).
+                e.fn_item_kind = "variant"
+                if decl_tps:
+                    names = [tp.name for tp in decl_tps]
+                    ret_ty = f"{parts[0]}<{','.join('?' for _ in names)}>"
+                else:
+                    ret_ty = parts[0]
+                return f"fn({','.join(payload)})->{ret_ty}"
             if decl_tps:
                 names = [tp.name for tp in decl_tps]
                 if hint is not None:
@@ -390,15 +412,23 @@ class ExprMixin:
         def closure_arg(what):
             self._arity(1, args, e, f"method `{what}`")
             cl = args[0]
-            if isinstance(cl, A.Ident) and cl.name == "Some":
-                cl.ty = f"fn({elem})->Option<{elem}>"
-                return cl, f"Option<{elem}>"
             if not isinstance(cl, A.Closure):
-                t = base(self.check_expr(cl))
+                t = self.check_expr(cl, hint=f"fn({elem})->?")
+                if is_fn_type(t):
+                    ptys, ret = fn_type_parts(t)
+                    if len(ptys) != 1:
+                        raise CompileError(
+                            f"the method `{what}` expects a 1-argument function, found `{t}`",
+                            code="E0593", span=cl.span)
+                    if not compat(ptys[0], elem):
+                        self.type_mismatch(ptys[0], base(elem), cl.span)
+                    cl.ty = t
+                    return cl, ret
+                bt = base(t)
                 raise CompileError(
-                    f"the method `{what}` expects a closure here, found `{t}`",
+                    f"the method `{what}` expects a closure here, found `{bt}`",
                     code="E0277", span=cl.span,
-                    labels=[Label(cl.span, f"`{t}` is not a closure", True)],
+                    labels=[Label(cl.span, f"`{bt}` is not a closure", True)],
                     help="write a closure like `|x| x * 2`")
             t = self._check_closure(cl, params=[elem])
             cl.ty = t
@@ -487,9 +517,15 @@ class ExprMixin:
         if name == "collect":
             self._arity(0, args, e, "method `collect`")
             e.call_kind = "builtin"
-            if hint is not None and base(hint) == "String" and elem in ("String", "char"):
-                e.collect_string = True
-                return "String"
+            target = self.norm_type(e.turbofish[0]) if e.turbofish else (base(hint) if hint is not None else None)
+            if target is not None:
+                helper = self.resolve_from_iter(target, elem)
+                if helper is not None:
+                    e.from_iter_fn = helper
+                    if type_head(target)[0] == "Vec":
+                        return f"Vec<{elem}>"
+                    return target
+            e.from_iter_fn = self.resolve_from_iter(f"Vec<{elem}>", elem)
             return f"Vec<{elem}>"
         if name == "count":
             self._arity(0, args, e, "method `count`")

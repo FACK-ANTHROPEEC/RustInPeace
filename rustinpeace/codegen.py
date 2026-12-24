@@ -203,7 +203,15 @@ class CodeGen:
             self.ind -= 1
         self.emit("def __repr__(self):")
         self.ind += 1
-        if fields:
+        if fields and getattr(item, "tuple", False):
+            pieces = []
+            for i, (_, pyf) in enumerate(fields):
+                pieces.append(f"_rp_debug(self.{pyf})")
+                if i < len(fields) - 1:
+                    pieces.append(repr(", "))
+            self.emit("return " + repr(item.name + "(") + " + "
+                      + " + ".join(pieces) + " + " + repr(")"))
+        elif fields:
             pieces = []
             for i, (rf, pyf) in enumerate(fields):
                 pieces.append(repr(rf + ": "))
@@ -783,14 +791,17 @@ class CodeGen:
         if isinstance(e, A.StrLit):
             return repr(e.value)
         if isinstance(e, A.CharLit):
-            return repr(e.value)
+            return f"_RpChar({e.value!r})"
         if isinstance(e, A.BoolLit):
             return "True" if e.value else "False"
         if isinstance(e, A.Ident):
             if e.name == "None":
                 return "None"
-            if e.name == "Some":
-                return "_RpSome"
+            builtin_ctors = {"Some": "_RpSome", "Ok": "_RpOk", "Err": "_RpErr"}
+            if e.name in builtin_ctors and getattr(e, "fn_item_kind", None) == "builtin_ctor":
+                return builtin_ctors[e.name]
+            if getattr(e, "fn_item_kind", None) == "tuple_struct" and e.name in self.struct_py:
+                return self.struct_py[e.name]
             if e.name in self.fn_py and not any(e.name in s for s in self.scopes):
                 return self.fn_py[e.name]
             if e.name in self.consts:
@@ -803,7 +814,10 @@ class CodeGen:
         if isinstance(e, A.Path):
             parts = e.parts
             if len(parts) == 2 and (parts[0], parts[1]) in self.variant_cls:
-                return f"{self.variant_cls[(parts[0], parts[1])]}()"
+                cls_name = self.variant_cls[(parts[0], parts[1])]
+                if getattr(e, "fn_item_kind", None) == "variant":
+                    return cls_name
+                return f"{cls_name}()"
             raise CompileError(f"internal codegen error: unhandled path `{'::'.join(parts)}`")
         if isinstance(e, A.Cast):
             return self.gen_cast(e)
@@ -1201,8 +1215,8 @@ class CodeGen:
             "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
             "chain": "_rp_chain", "scan": "_rp_scan",
         }
-        if name == "collect" and getattr(e, "collect_string", False):
-            return f"_rp_collect_string({rcv()})"
+        if name == "collect" and getattr(e, "from_iter_fn", None):
+            return f"{e.from_iter_fn}({rcv()})"
         if name in adapters:
             if name == "sum":
                 suffix = f", {self.loc(e)}" if not args else f", {args}"

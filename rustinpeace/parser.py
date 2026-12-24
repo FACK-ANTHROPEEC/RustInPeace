@@ -125,42 +125,59 @@ class Parser:
         close = self.expect("}")
         return A.ModDecl(name_tok.text, items, span=_span(start, close))
 
-    def parse_attrs(self):
-        """Parse `#[derive(...)]` / `#[allow(...)]`.
+    # Attributes accepted as no-ops (optimizer/lint hints that do not affect semantics here).
+    HINT_ATTRS = frozenset(("inline", "cold", "must_use", "doc"))
 
-        Returns {"derives": [...], "allows": [...]}."""
-        derives = []
-        allows = []
+    def parse_attrs(self):
+        """Parse any `#[name]`, `#[name(a, b, ...)]` or `#[name = "val"]` attributes.
+
+        Returns {"derives": [...], "allows": [...], "attrs": [Attr, ...]}."""
+        raw = []
         while self.at("#"):
-            self.eat("#")
+            start = self.eat("#")
             self.expect("[")
             attr_tok = self.expect("IDENT")
             attr = attr_tok.text
-            if not self.at("("):
-                if attr in ("inline", "cold", "must_use"):
-                    self.expect("]")
-                    continue
-                self.error(f"attribute `{attr}` needs arguments, e.g. `#[{attr}(...)]`")
-            self.eat("(")
-            names = []
-            if not self.at(")"):
-                while True:
-                    names.append(self.expect("IDENT").text)
-                    if self.at(","):
-                        self.eat(",")
-                        if self.at(")"):
-                            break
-                        continue
-                    break
-            self.expect(")")
+            args = []
+            value = None
+            if self.at("="):
+                self.eat("=")
+                tok = self.peek()
+                if tok.kind in ("STR", "INT", "FLOAT", "CHAR", "IDENT"):
+                    value = self.eat(tok.kind).value if tok.kind != "IDENT" else self.eat("IDENT").text
+                else:
+                    self.error("expected literal value after `=` in attribute")
+            elif self.at("("):
+                self.eat("(")
+                if not self.at(")"):
+                    while True:
+                        args.append(self.expect("IDENT").text)
+                        if self.at(","):
+                            self.eat(",")
+                            if self.at(")"):
+                                break
+                            continue
+                        break
+                self.expect(")")
             self.expect("]")
-            if attr == "derive":
-                for nm in names:
+            raw.append(A.Attr(attr, args, value, span=_span(start)))
+        return self._apply_attrs(raw)
+
+    def _apply_attrs(self, raw):
+        derives = []
+        allows = []
+        for a in raw:
+            if a.name == "derive":
+                if not a.args and a.value is None:
+                    raise CompileError(
+                        f"attribute `{a.name}` needs arguments, e.g. `#[{a.name}(...)]`",
+                        span=a.span)
+                for nm in a.args:
                     if nm not in ("Debug", "Clone", "Copy", "PartialEq", "Eq"):
                         raise CompileError(
                             f"cannot find derive macro `{nm}` in this scope",
-                            code="E0425", span=attr_tok.span,
-                            labels=[Label(attr_tok.span, "not a derive known to this compiler", True)],
+                            code="E0425", span=a.span,
+                            labels=[Label(a.span, "not a derive known to this compiler", True)],
                             note="this compiler only knows `Debug`, `Clone`, `Copy`, `PartialEq` and `Eq` (Eq implies PartialEq, Copy implies Clone)")
                     if nm == "Eq" and "PartialEq" not in derives:
                         derives.append("PartialEq")
@@ -168,15 +185,21 @@ class Parser:
                         derives.append("Clone")
                     if nm not in derives:
                         derives.append(nm)
-            elif attr == "allow":
-                for nm in names:
+            elif a.name == "allow":
+                if not a.args and a.value is None:
+                    raise CompileError(
+                        f"attribute `{a.name}` needs arguments, e.g. `#[{a.name}(...)]`",
+                        span=a.span)
+                for nm in a.args:
                     if nm not in allows:
                         allows.append(nm)
+            elif a.name in self.HINT_ATTRS:
+                continue
             else:
                 raise CompileError(
-                    f"cannot find attribute `{attr}` in this scope", span=attr_tok.span,
+                    f"cannot find attribute `{a.name}` in this scope", span=a.span,
                     note="this compiler only knows `#[derive(...)]` and `#[allow(...)]`")
-        return {"derives": derives, "allows": allows}
+        return {"derives": derives, "allows": allows, "attrs": raw}
 
     # ---------------------------------------------------------------- types
     def parse_type(self):
@@ -559,8 +582,15 @@ class Parser:
             self.error("trait supertraits (`trait A: B`) are not supported in this compiler", self.peek())
         self.expect("{")
         methods = []
+        assoc = []
         while not self.at("}"):
             self.skip_pub()
+            if self.at("IDENT") and self.peek().text == "type":
+                self.eat("IDENT")
+                aname = self.expect("IDENT").text
+                self.expect(";")
+                assoc.append(aname)
+                continue
             mstart = self.expect("FN")
             mname = self.expect("IDENT").text
             if self.at("<"):
@@ -588,7 +618,7 @@ class Parser:
             self.expect(";")
             methods.append(A.FnDecl(mname, params, ret, None, span=_span(mstart), tparams=[]))
         self.expect("}")
-        return A.TraitDecl(name, methods, span=_span(start), allows=list(allows or []))
+        return A.TraitDecl(name, methods, span=_span(start), allows=list(allows or []), assoc=assoc)
 
     # ---------------------------------------------------------------- impl
     def parse_impl(self, allows=None):

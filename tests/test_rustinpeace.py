@@ -1258,6 +1258,88 @@ class ErrorsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertIn("1 P { x: 1 } true", r.stdout)
 
+    def test_generic_attrs_and_assoc_types(self):
+        src = (
+            '#[doc = "returns seven"]\n'
+            '#[inline]\n'
+            'trait Getter {\n'
+            '    type Output;\n'
+            '    fn get(&self) -> Self::Output;\n'
+            '}\n'
+            'struct BoxNum { v: i64 }\n'
+            'impl Getter for BoxNum {\n'
+            '    type Output = i64;\n'
+            '    fn get(&self) -> Self::Output { self.v }\n'
+            '}\n'
+            'fn main() {\n'
+            '    let b = BoxNum { v: 7 };\n'
+            '    println!("{}", b.get());\n'
+            '}\n'
+        )
+        r = self.run_source(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "7")
+        self.inline_error(
+            '#[derive]\nstruct S { x: i64 }\nfn main() {}', "needs arguments")
+        self.inline_error(
+            'trait T { type A; fn f(&self); }\nstruct S {}\n'
+            'impl T for S { type A = i64; type B = i64; fn f(&self) {} }\nfn main() {}',
+            "E0437")
+        self.inline_error(
+            'trait T { type A; fn f(&self); }\nstruct S {}\n'
+            'impl T for S { fn f(&self) {} }\nfn main() {}',
+            "E0046")
+
+    def test_char_debug_formatting(self):
+        src = (
+            "fn main() {\n"
+            "    let c = 'a';\n"
+            "    let nl = '\\n';\n"
+            "    let q = '\\'';\n"
+            '    println!("{:?}", c);\n'
+            '    println!("{:?}", nl);\n'
+            '    println!("{:?}", q);\n'
+            '    println!("{:?}", Some(\'z\'));\n'
+            '    let cs: Vec<char> = "hi".chars().collect();\n'
+            '    println!("{:?}", cs);\n'
+            '    println!("{:?}", (\'x\', 3));\n'
+            '    println!("{}", c);\n'
+            "}\n"
+        )
+        r = self.run_source(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout.splitlines(),
+            ["'a'", "'\\n'", "'\\''", "Some('z')", "['h', 'i']", "('x', 3)", "a"],
+        )
+
+    def test_constructor_fn_items_and_from_iter(self):
+        src = (
+            "#[derive(Debug)]\n"
+            "struct Meter(i64);\n"
+            "#[derive(Debug)]\n"
+            "enum Msg { Num(i64) }\n"
+            "fn double(x: i64) -> i64 { x * 2 }\n"
+            "fn main() {\n"
+            "    let a: Vec<Option<i64>> = vec![1, 2].iter().map(|&x| x).map(Some).collect();\n"
+            "    let b: Vec<i64> = vec![1, 2, 3].iter().map(|&x| x).map(double).collect();\n"
+            "    let c: Vec<Meter> = vec![4, 5].iter().map(|&x| x).map(Meter).collect();\n"
+            "    let d: Vec<Msg> = vec![6].iter().map(|&x| x).map(Msg::Num).collect();\n"
+            '    let s = "abc".chars().collect::<String>();\n'
+            '    println!("{:?}", a);\n'
+            '    println!("{:?}", b);\n'
+            '    println!("{:?}", c);\n'
+            '    println!("{:?}", d);\n'
+            '    println!("{}", s);\n'
+            "}\n"
+        )
+        r = self.run_source(src)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            r.stdout.splitlines(),
+            ["[Some(1), Some(2)]", "[2, 4, 6]", "[Meter(4), Meter(5)]", "[Num(6)]", "abc"],
+        )
+
 
 class CliTest(unittest.TestCase):
     def test_version(self):

@@ -407,11 +407,20 @@ class EnumDecl:
 
 
 @dataclass
+class Attr:
+    name: str
+    args: list = field(default_factory=list)   # e.g. #[derive(Debug, Clone)] -> ['Debug', 'Clone']
+    value: Optional[str] = None                # e.g. #[doc = "..."]
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class TraitDecl:
     name: str
     methods: list              # list[FnDecl] (bodies are None: signatures only)
     span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
+    assoc: list = field(default_factory=list)  # list[str], e.g. ['Item']
 
 
 @dataclass
