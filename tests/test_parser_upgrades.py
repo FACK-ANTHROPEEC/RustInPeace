@@ -252,5 +252,34 @@ class UseTreeTests(unittest.TestCase):
             self.assertEqual((u.span.end_line, u.span.end_col), (1, 28))
 
 
+class RefPatternAndCfgAttrTests(unittest.TestCase):
+    def test_ref_and_ref_mut_patterns(self):
+        b = parse_fn_body("""
+        match x {
+            ref a => a,
+            ref mut b => b,
+            Enum::Var(ref mut v_iter) => v_iter,
+            _ => x,
+        };
+        """)
+        arms = b.stmts[0].expr.arms
+        p0, p1, p2 = arms[0].pattern, arms[1].pattern, arms[2].pattern
+        self.assertIsInstance(p0, A.PatIdent)
+        self.assertEqual((p0.name, p0.is_ref, p0.is_mut), ("a", True, False))
+        self.assertIsInstance(p1, A.PatIdent)
+        self.assertEqual((p1.name, p1.is_ref, p1.is_mut), ("b", True, True))
+        self.assertIsInstance(p2, A.PatPath)
+        self.assertEqual(p2.parts, ["Enum", "Var"])
+        sub = p2.sub[0]
+        self.assertIsInstance(sub, A.PatIdent)
+        self.assertEqual((sub.name, sub.is_ref, sub.is_mut), ("v_iter", True, True))
+
+    def test_cfg_test_attribute_accepted(self):
+        prog = parse("#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n")
+        self.assertEqual(len(prog.items), 1)
+        self.assertIsInstance(prog.items[0], A.ModDecl)
+        self.assertEqual(prog.items[0].name, "tests")
+
+
 if __name__ == "__main__":
     unittest.main()

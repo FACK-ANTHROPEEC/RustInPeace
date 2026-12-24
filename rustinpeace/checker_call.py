@@ -210,6 +210,21 @@ class CallMixin:
                 self.move_if_needed(args[0])
                 e.call_kind = "vec_from"
                 return res_t
+            if full in (("Box", "new"), ("std", "boxed", "Box", "new")):
+                self._arity(1, args, e, "function `Box::new`")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "box_new"
+                return f"Box<{base(t)}>"
+            if full in (("Box", "into_inner"), ("std", "boxed", "Box", "into_inner")):
+                self._arity(1, args, e, "function `Box::into_inner`")
+                t = self.resolve_ty(base(self.check_expr(args[0])))
+                if not (t.startswith("Box<") and t.endswith(">")):
+                    self.type_mismatch("Box<_>", t, args[0].span)
+                    return "?"
+                self.move_if_needed(args[0])
+                e.call_kind = "box_into_inner"
+                return t[4:-1]
             if parts == ["String", "new"]:
                 self._arity(0, args, e, "function `String::new`")
                 e.call_kind = "string_new"
@@ -359,7 +374,11 @@ class CallMixin:
             pty = subst_type(p.ty, subst or {})
             t = self.check_expr(a, hint=pty)
             if not compat(pty, t):
-                self.type_mismatch(pty, base(t), a.span)
+                bt = base(t)
+                if bt.startswith("Box<") and bt.endswith(">") and compat(pty, bt[4:-1]):
+                    pass
+                else:
+                    self.type_mismatch(pty, bt, a.span)
             if not p.ty.startswith("&"):
                 self.move_if_needed(a)
 
@@ -1009,6 +1028,14 @@ class CallMixin:
                 return "i64"
             if name == "pow":
                 self._arity(1, args, e, "method `pow`")
+                it = base(self.check_expr(args[0]))
+                if it != "i64":
+                    self.type_mismatch("i64", it, args[0].span)
+                e.call_kind = "builtin"
+                return "i64"
+            if name in ("wrapping_add", "wrapping_sub", "wrapping_mul",
+                        "saturating_add", "saturating_sub"):
+                self._arity(1, args, e, f"method `{name}`")
                 it = base(self.check_expr(args[0]))
                 if it != "i64":
                     self.type_mismatch("i64", it, args[0].span)

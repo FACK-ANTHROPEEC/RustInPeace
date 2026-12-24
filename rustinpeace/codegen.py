@@ -1183,6 +1183,8 @@ class CodeGen:
             return "{}"
         if kind == "hashset_new":
             return "set()"
+        if kind in ("box_new", "box_into_inner"):
+            return args
         if kind == "vec_new":
             return "[]"
         if kind == "enum_variant":
@@ -1303,6 +1305,16 @@ class CodeGen:
             return f"_rp_option_unwrap_or_else({rcv()}, {args})"
         if name == "into_string":
             return f"_rp_into_string({rcv()})"
+        if name == "into_inner":
+            return rcv()
+        if name in ("wrapping_add", "wrapping_sub", "wrapping_mul"):
+            op = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}[name]
+            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            return f"_rp_wrap_int(({rcv()}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
+        if name in ("saturating_add", "saturating_sub"):
+            op = "+" if name == "saturating_add" else "-"
+            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            return f"_rp_sat_int(({rcv()}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
         if name == "nth":
             return f"_rp_nth({rcv()}, {args}, {self.loc(e)})"
         if name == "next":

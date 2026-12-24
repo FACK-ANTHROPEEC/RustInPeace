@@ -303,6 +303,29 @@ def _rp_wrap_i64(x):
     return ((x + (1 << 63)) % (1 << 64)) - (1 << 63)
 
 
+def _rp_wrap_int(v, bits=64, signed=True):
+    mask = (1 << bits) - 1
+    u = int(v) & mask
+    if signed and u >= (1 << (bits - 1)):
+        return u - (1 << bits)
+    return u
+
+
+def _rp_sat_int(v, bits=64, signed=True):
+    if signed:
+        lo = -(1 << (bits - 1))
+        hi = (1 << (bits - 1)) - 1
+    else:
+        lo = 0
+        hi = (1 << bits) - 1
+    iv = int(v)
+    if iv < lo:
+        return lo
+    if iv > hi:
+        return hi
+    return iv
+
+
 def _rp_iadd(a, b, loc=None):
     r = a + b
     if not _RP_OVERFLOW:

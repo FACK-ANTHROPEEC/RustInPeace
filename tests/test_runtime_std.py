@@ -541,6 +541,31 @@ fn main() {
         self.assertEqual(get(m, "a").value, 10)
         self.assertIsNone(get(m, "missing"))
 
+    def test_wrap_and_sat_int_helpers(self):
+        wrap = self.rt["_rp_wrap_int"]
+        sat = self.rt["_rp_sat_int"]
+        self.assertEqual(wrap((1 << 63) - 1 + 1, 64, True), -(1 << 63))
+        self.assertEqual(wrap(-(1 << 63) - 1, 64, True), (1 << 63) - 1)
+        self.assertEqual(wrap(255 + 2, 8, False), 1)
+        self.assertEqual(wrap(127 + 1, 8, True), -128)
+        self.assertEqual(wrap(0 - 1, 8, False), 255)
+        self.assertEqual(sat((1 << 63) + 99, 64, True), (1 << 63) - 1)
+        self.assertEqual(sat(-(1 << 63) - 99, 64, True), -(1 << 63))
+        self.assertEqual(sat(250 + 20, 8, False), 255)
+        self.assertEqual(sat(5 - 20, 8, False), 0)
+
+    def test_box_new_lowering_codegen(self):
+        from rustinpeace import ast_nodes as A
+        from rustinpeace.codegen import CodeGen
+        prog = A.Program(items=[])
+        cg = CodeGen(prog, "<box>")
+        call = A.Call(callee=A.Path(parts=["Box", "new"]), args=[A.IntLit(42)])
+        call.call_kind = "box_new"
+        self.assertEqual(cg.gen_call(call), "42")
+        unwrap_call = A.Call(callee=A.Path(parts=["Box", "into_inner"]), args=[A.IntLit(7)])
+        unwrap_call.call_kind = "box_into_inner"
+        self.assertEqual(cg.gen_call(unwrap_call), "7")
+
 
 if __name__ == "__main__":
     unittest.main()

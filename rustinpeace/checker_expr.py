@@ -180,9 +180,13 @@ class ExprMixin:
         if op == "*":
             t = self.check_expr(e.expr)
             if t.startswith("&mut "):
-                return t[5:]
+                inner = t[5:]
+                return inner[4:-1] if (inner.startswith("Box<") and inner.endswith(">")) else inner
             if t.startswith("&"):
-                return t[1:]
+                inner = t[1:]
+                return inner[4:-1] if (inner.startswith("Box<") and inner.endswith(">")) else inner
+            if t.startswith("Box<") and t.endswith(">"):
+                return t[4:-1]
             raise CompileError(f"type `{t}` cannot be dereferenced", code="E0614", span=e.span)
         if op == "&":
             inner = e.expr

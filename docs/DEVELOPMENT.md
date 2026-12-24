@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 168 tests, ~30s on modern Python
+python -m unittest discover -s tests -v      # 340 tests across 12 test files, ~48s on modern Python
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -42,10 +42,12 @@ rustinpeace/
   checker_pattern.py PatternMixin: pattern checking (let / for / match / if-let / while-let)
   checker_expr.py    ExprMixin: expressions, macros, closures/adapters, if/match/try, assignment
   checker_call.py    CallMixin: calls, generic inference, methods, trait dispatch, mini-std
-  diagnostics.py     CompileError + Label, rustc-style render(), EXPLAIN texts
+  diagnostics.py     CompileError + Label, rustc-style render(), to_dict(), EXPLANATIONS (47 codes)
+  types.py           immutable structured Type IR & InferCtx unification engine (occurs check, cycle-safe)
+  macro_expand.py    pure-stdlib declarative `macro_rules!` pattern matcher, transcriber & hygiene gensym
   codegen.py         AST → self-contained Python source (target/debug/<name>.py)
   runtime_source.py  the runtime shim embedded at the top of every generated .py
-  cli.py             check / build / run / explain, Cargo.toml sniffing, cargo-ish output
+  cli.py             check / build / run / explain, --error-format json, --explain, Cargo.toml sniffing
   modules.py         `mod` file loading + module flattening/renaming for multi-file crates
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
@@ -54,9 +56,10 @@ examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_im
                      bench_string)
                      plus intentional failure cases: ownership_fail.rs (E0382), borrow_fail.rs
                      (E0502), multi_error.rs (three E0308s)
-tests/               unittest suite (examples, every error code branch, CLI behaviour,
-                     unmodified corpus programs checked against rustc output;
-                     test_checker_units.py: pure type/format helpers + mixin layout)
+tests/               unittest suite (12 files, 340 tests): test_rustinpeace.py, test_checker_units.py,
+                     test_types_ir.py, test_runtime_std.py, test_parser_upgrades.py, test_borrow_unit.py,
+                     test_diagnostics_cli.py, test_macro_rules.py, test_macro_expand.py,
+                     test_macro_pipeline.py, test_generic_trait_impl.py, test_real_programs.py
 corpus/              real-world Rust kept unmodified (Benchmarks Game + Rosetta Code) + provenance
 benchmarks/bench.py  real measurement harness (median of 5)
 docs/                this file
@@ -539,6 +542,13 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   `split(...)` returning a lazy `Iter<str>` (`Vec<&str>::join` works too), `where` clauses and
   `Display` / `Fn(...)->...` bounds, function items as values, lazy range expressions (`(1..)`),
   tuple structs, and `type Item = ...` / `Self::Item` in trait impls.
+- **Wave 1–9 hardening highlights** (`69e8b5c`, 340/340 tests passing):
+  - **Type IR & inference (`types.py`)**: frozen `Type` hierarchy + `InferCtx` with occurs check and cycle-safe resolution; automatic unification on `BTreeMap`/`HashMap`/`HashSet`/`Entry` methods and `let` wildcard annotations (`HashSet<_>`, `&mut [_]`).
+  - **Standard I/O & error model**: real `_RpIoError` (`io::Error` with `raw_os_error()`), `io::Result<T>` -> `Result<T, io::Error>`, `Stdout`/`Stderr`/`File` `.flush()`, `File::read_to_string`, `Stdin::read_line`, `write!`/`writeln!`, `try!` desugaring, `env::args()` returning `Iter<String>`, `process::exit(code)` diverging as `!`.
+  - **Semantics & fidelity**: `E0601` missing `fn main()` (with `require_main=False` for library snippets), IEEE 754 float div/mod by zero (`_rp_fdiv`/`_rp_fmod`), UTF-8 byte `str::len()`, `for x in &mut v` writeback (`try/finally`), `BTreeMap::get`, `HashMap`/`BTreeMap`/`HashSet` iteration, `str::parse` with sized target types, generic trait impl parsing/collection with `where` clauses, NLL-lite self/cross-shadow borrow fixes.
+  - **Declarative macros (`macro_expand.py`)**: pure-stdlib `macro_rules!` parser/expander supporting all 8 fragment specifiers, `*`/`+`/`?` repetitions, multi-arm dispatch, recursion limits, and gensym hygiene (`__rip_m{id}_{name}`) for template-local `let` bindings — wired into `cli.py`.
+  - **Diagnostics & CLI**: aligned multi-line/tab/Unicode/multi-file rendering, `to_dict()`, `--error-format json`, `--explain E0xxx`, and `EXPLANATIONS` covering all 47 emitted `E0xxx` codes.
+  - **Real-world parity**: `caesar-cipher.rs` matches `rustc --edition 2015`; `palindrome-detection-1.rs` and `letter-frequency.rs` compile and run end-to-end.
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 

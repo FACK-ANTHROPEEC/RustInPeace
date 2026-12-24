@@ -415,5 +415,48 @@ class TestWave9CheckerFixes(unittest.TestCase):
         self.assertEqual(self._check(src), [])
 
 
+class TestWave10CheckerFeatures(unittest.TestCase):
+    def _check(self, src):
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        prog = Parser(lex(src)).parse_program()
+        c = Checker(prog)
+        c.check()
+        return [(e.code, str(e)) for e in c.errors]
+
+    def test_box_new_recursive_enum_and_deref_coercion(self):
+        src = """
+        enum List { Cons(i64, Box<List>), Nil }
+        fn sum(l: &List) -> i64 {
+            match l {
+                List::Cons(v, rest) => v + sum(rest),
+                List::Nil => 0,
+            }
+        }
+        fn main() {
+            let l = List::Cons(1, Box::new(List::Cons(2, Box::new(List::Nil))));
+            let _s = sum(&l);
+            let b = Box::new(42);
+            let _x: i64 = *b;
+            let _y: i64 = Box::into_inner(b);
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_integer_wrapping_and_saturating_methods(self):
+        src = """
+        fn main() {
+            let x: i64 = 10;
+            let _a: i64 = x.wrapping_add(1);
+            let _b: i64 = x.wrapping_sub(2);
+            let _c: i64 = x.wrapping_mul(3);
+            let _d: i64 = x.saturating_add(4);
+            let _e: i64 = x.saturating_sub(5);
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+
 if __name__ == "__main__":
     unittest.main()

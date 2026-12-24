@@ -210,7 +210,7 @@ class Parser:
         return A.ModDecl(name_tok.text, items, span=_span(start, close))
 
     # Attributes accepted as no-ops (optimizer/lint hints that do not affect semantics here).
-    HINT_ATTRS = frozenset(("inline", "cold", "must_use", "doc"))
+    HINT_ATTRS = frozenset(("inline", "cold", "must_use", "doc", "cfg"))
 
     def parse_attrs(self):
         """Parse any `#[name]`, `#[name(a, b, ...)]` or `#[name = "val"]` attributes.
@@ -1356,7 +1356,22 @@ class Parser:
                 self.eat("MUT")
                 mut = True
             return A.PatRef(self.parse_pat_single(), mutable=mut, span=_span(t))
+        if t.kind == "MUT":
+            self.eat("MUT")
+            name_tok = self.expect("IDENT")
+            return A.PatIdent(name_tok.text, span=_span(t, name_tok), is_ref=False, is_mut=True)
         if t.kind == "IDENT":
+            if t.text == "ref" and (
+                self.peek(1).kind == "MUT"
+                or self.peek(1).kind == "IDENT"
+            ):
+                self.eat("IDENT")
+                is_mut = False
+                if self.at("MUT"):
+                    self.eat("MUT")
+                    is_mut = True
+                name_tok = self.expect("IDENT")
+                return A.PatIdent(name_tok.text, span=_span(t, name_tok), is_ref=True, is_mut=is_mut)
             if t.text == "_":
                 self.eat()
                 return A.PatWild(span=_span(t))
