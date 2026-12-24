@@ -187,6 +187,12 @@ class ExprMixin:
                 return inner[4:-1] if (inner.startswith("Box<") and inner.endswith(">")) else inner
             if t.startswith("Box<") and t.endswith(">"):
                 return t[4:-1]
+            if (
+                isinstance(e.expr, A.Ident)
+                and e.expr.name == "self"
+                and getattr(self.fn_info, "self_kind", None) in ("ref", "mut")
+            ):
+                return base(t)
             raise CompileError(f"type `{t}` cannot be dereferenced", code="E0614", span=e.span)
         if op == "&":
             inner = e.expr
@@ -495,7 +501,10 @@ class ExprMixin:
         def unwrap_iter_elem(ty):
             if ty == "Chars":
                 return "char"
-            for prefix in ("Iter<", "Once<", "IntoIter<", "vec::IntoIter<", "std::vec::IntoIter<"):
+            for prefix in (
+                "Iter<", "Once<", "iter::Once<", "std::iter::Once<",
+                "IntoIter<", "vec::IntoIter<", "std::vec::IntoIter<",
+            ):
                 if ty.startswith(prefix) and ty.endswith(">"):
                     return ty[len(prefix):-1]
             return None

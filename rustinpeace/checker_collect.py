@@ -19,7 +19,7 @@ class CollectMixin:
 
     MINI_STD = {
         ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
-        ("std", "vec", "Vec"), ("std", "vec", "IntoIter"),
+        ("std", "vec"), ("std", "vec", "Vec"), ("std", "vec", "IntoIter"),
         ("std", "mem"), ("std", "mem", "swap"),
         ("std", "iter"), ("std", "iter", "once"), ("std", "iter", "Once"),
         ("std", "iter", "IntoIterator"),
@@ -311,6 +311,11 @@ class CollectMixin:
             "next": FnInfo("next", [], "Option<Self::Item>", self_kind="mut", body=None, tparams=[])
         })
         self.trait_assoc.setdefault("Iterator", ["Item"])
+        # `IntoIterator` is built in: `trait IntoIterator { type Item; type IntoIter; fn into_iter(self) -> Self::IntoIter; }`
+        self.traits.setdefault("IntoIterator", {
+            "into_iter": FnInfo("into_iter", [], "Self::IntoIter", self_kind="value", body=None, tparams=[])
+        })
+        self.trait_assoc.setdefault("IntoIterator", ["Item", "IntoIter"])
         for item in self.program.items:
             if not isinstance(item, A.TraitDecl):
                 continue
@@ -336,6 +341,19 @@ class CollectMixin:
         path = tuple(item.path)
         if len(path) >= 2 and path[-1] == "self":
             path = path[:-1]
+        # Local enum glob import: `use MyEnum::*;`
+        if len(path) == 2 and path[1] == "*":
+            enum_name = path[0]
+            enum_decl = next(
+                (it for it in self.program.items
+                 if isinstance(it, A.EnumDecl) and it.name == enum_name),
+                None,
+            )
+            if enum_decl is not None:
+                for var in enum_decl.variants:
+                    vname = var[0] if isinstance(var, tuple) else var.name
+                    self.uses[vname] = (enum_name, vname)
+                return
         if path not in self.MINI_STD:
             raise CompileError(
                 f"unresolved import `{'::'.join(path)}`", code="E0432", span=item.span,

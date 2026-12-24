@@ -529,5 +529,62 @@ class TestWave11Features(unittest.TestCase):
         self.assertEqual([(e.code, str(e)) for e in c.errors], [])
 
 
+class TestWave12Features(unittest.TestCase):
+    def _check(self, src):
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        prog = Parser(lex(src)).parse_program()
+        c = Checker(prog)
+        c.check()
+        return [(e.code, str(e)) for e in c.errors]
+
+    def test_enum_glob_import(self):
+        src = """
+        enum Color { Red, Rgb(i64, i64, i64) }
+        use Color::*;
+        fn main() {
+            let _a = Rgb(1, 2, 3);
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_match_deref_self(self):
+        src = """
+        enum Boxed { Val(i64), Empty }
+        impl Boxed {
+            fn take(&mut self) -> i64 {
+                match *self {
+                    Boxed::Val(v) => v,
+                    Boxed::Empty => 0,
+                }
+            }
+        }
+        fn main() {
+            let mut b = Boxed::Val(7);
+            let _ = b.take();
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_generic_into_iterator_impl(self):
+        src = """
+        struct Wrap<T> { val: T }
+        struct WrapIter<T> { cur: Option<T> }
+        impl<T> IntoIterator for Wrap<T> {
+            type Item = T;
+            type IntoIter = WrapIter<T>;
+            fn into_iter(self) -> WrapIter<T> {
+                WrapIter { cur: Some(self.val) }
+            }
+        }
+        fn main() {
+            let w = Wrap { val: 42 };
+            let _it = w.into_iter();
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+
 if __name__ == "__main__":
     unittest.main()

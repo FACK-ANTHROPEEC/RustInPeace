@@ -65,6 +65,7 @@ class CodeGen:
         self.struct_py = {}
         self.enum_py = {}
         self.variant_cls = {}
+        self.glob_variant_cls = {}
         self.assoc_py = {}
         self.method_attr = {}       # (target, method) -> python attribute name
         self.has_main = False
@@ -163,6 +164,14 @@ class CodeGen:
                 self.gen_struct(item)
             elif isinstance(item, A.EnumDecl):
                 self.gen_enum(item)
+        for item in self.program.items:
+            if isinstance(item, A.UseDecl):
+                parts = getattr(item, "path", None) or []
+                if len(parts) == 2 and parts[1] == "*":
+                    ename = parts[0]
+                    for (ev_enum, ev_name), vcls in self.variant_cls.items():
+                        if ev_enum == ename:
+                            self.glob_variant_cls[ev_name] = vcls
         for item in self.program.items:
             if isinstance(item, A.ImplBlock):
                 if item.trait_name is not None:
@@ -868,6 +877,11 @@ class CodeGen:
                 return builtin_ctors[e.name]
             if getattr(e, "fn_item_kind", None) == "tuple_struct" and e.name in self.struct_py:
                 return self.struct_py[e.name]
+            if e.name in self.glob_variant_cls and not any(e.name in s for s in self.scopes):
+                vcls = self.glob_variant_cls[e.name]
+                if getattr(e, "fn_item_kind", None) == "variant":
+                    return vcls
+                return f"{vcls}()"
             if e.name in self.fn_py and not any(e.name in s for s in self.scopes):
                 return self.fn_py[e.name]
             if e.name in self.consts:
@@ -1213,8 +1227,12 @@ class CodeGen:
         if kind == "vec_new":
             return "[]"
         if kind == "enum_variant":
-            parts = e.callee.parts
-            return f"{self.variant_cls[(parts[0], parts[1])]}({args})"
+            if isinstance(e.callee, A.Path):
+                parts = e.callee.parts
+                if len(parts) == 2:
+                    return f"{self.variant_cls[(parts[0], parts[1])]}({args})"
+                return f"{self.glob_variant_cls[parts[0]]}({args})"
+            return f"{self.glob_variant_cls[e.callee.name]}({args})"
         if kind == "assoc":
             parts = e.callee.parts
             return f"{self.assoc_py[(parts[0], parts[1])]}({args})"

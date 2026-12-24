@@ -287,6 +287,16 @@ def normalize_type_alias(t):
             inner = t[len(prefix):-1]
             if len(split_args(inner)) == 1:
                 return f"Result<{inner},io::Error>"
+    for prefix in ("vec::IntoIter<", "std::vec::IntoIter<", "IntoIter<"):
+        if t.startswith(prefix) and t.endswith(">"):
+            inner = t[len(prefix):-1]
+            if len(split_args(inner)) == 1:
+                return f"Iter<{inner}>"
+    for prefix in ("iter::Once<", "std::iter::Once<"):
+        if t.startswith(prefix) and t.endswith(">"):
+            inner = t[len(prefix):-1]
+            if len(split_args(inner)) == 1:
+                return f"Once<{inner}>"
     return t
 
 
@@ -345,7 +355,7 @@ def compat(expected, actual):
         if ape is None or apa is None:
             return False
         return ape[1] == apa[1] and compat(ape[0], apa[0])
-    for ctor in ("Vec", "Option"):
+    for ctor in ("Vec", "Option", "Iter", "Once"):
         p = ctor + "<"
         if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
             return compat(e[len(p):-1], a[len(p):-1])

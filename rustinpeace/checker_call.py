@@ -94,6 +94,9 @@ class CallMixin:
                 path = self.uses.get(name)
                 if path is not None:
                     self.used_imports.add(name)
+                    if len(path) == 2 and path[0] in self.enums and path[1] in self.enums[path[0]]:
+                        e.callee = A.Path([path[0], path[1]], callee.span)
+                        return self._check_call_inner(e, hint=hint)
                     return self._check_mini_std_call(path, args, e)
                 raise CompileError(
                     f"cannot find function `{name}` in this scope", code="E0425", span=callee.span)
@@ -297,11 +300,19 @@ class CallMixin:
                                        tmap, tnames, e.span)
                     missing = [n for n in tnames if n not in tmap]
                     if missing:
-                        names = ", ".join(f"`{m}`" for m in missing)
-                        raise CompileError(
-                            "type annotations needed", code="E0282", span=e.span,
-                            labels=[Label(e.span, f"cannot infer type parameter {names}", True)],
-                            help=f"this compiler has no turbofish; annotate the binding, e.g. `let x: {en}<i64> = ...`")
+                        if any(
+                            a_ty.startswith("Vec<") and a_ty.endswith(">")
+                            and (a_ty[4:-1] == "?" or a_ty[4:-1] == "_" or is_infer_var(a_ty[4:-1]))
+                            for a_ty in (self.resolve_ty(base(getattr(a, "ty", "") or "")) for a in args)
+                        ) or (hint is None and args and all(isinstance(a, A.Macro) and a.name == "vec" and not a.args for a in args)):
+                            for m in missing:
+                                tmap[m] = self.fresh_infer()
+                        else:
+                            names = ", ".join(f"`{m}`" for m in missing)
+                            raise CompileError(
+                                "type annotations needed", code="E0282", span=e.span,
+                                labels=[Label(e.span, f"cannot infer type parameter {names}", True)],
+                                help=f"this compiler has no turbofish; annotate the binding, e.g. `let x: {en}<i64> = ...`")
                     self.check_tp_bounds(decl_tps, tmap, e.span)
                     res_t = en + "<" + ",".join(subst_type(n, tmap) for n in tnames) + ">"
                     self.check_type_bounds(en, type_head(res_t)[1], e.span)
@@ -504,7 +515,12 @@ class CallMixin:
                 e.recv_copy = True
             if trait_name == "Iterator" and name == "next" and head in getattr(self, "iter_items", {}):
                 return f"Option<{self.iter_items[head]}>"
-            return subst_type(tm.ret, subst)
+            assoc = self.trait_impl_assoc.get((trait_name, head)) or {}
+            ret = subst_type(tm.ret, subst)
+            if assoc:
+                from .checker_types import subst_assoc as _subst_assoc
+                ret = _subst_assoc(ret, assoc)
+            return ret
         if head in self.structs or head in self.enums:
             if name == "clone":
                 self._arity(0, args, e, "method `clone`")
@@ -669,6 +685,8 @@ class CallMixin:
         if (
             (rt.startswith("Iter<") and rt.endswith(">"))
             or (rt.startswith("Once<") and rt.endswith(">"))
+            or (rt.startswith("iter::Once<") and rt.endswith(">"))
+            or (rt.startswith("std::iter::Once<") and rt.endswith(">"))
             or (rt.startswith("IntoIter<") and rt.endswith(">"))
             or (rt.startswith("vec::IntoIter<") and rt.endswith(">"))
             or (rt.startswith("std::vec::IntoIter<") and rt.endswith(">"))
@@ -678,6 +696,10 @@ class CallMixin:
                 elem = rt[5:-1]
             elif rt.startswith("Once<"):
                 elem = rt[5:-1]
+            elif rt.startswith("iter::Once<"):
+                elem = rt[11:-1]
+            elif rt.startswith("std::iter::Once<"):
+                elem = rt[16:-1]
             elif rt.startswith("IntoIter<"):
                 elem = rt[9:-1]
             elif rt.startswith("vec::IntoIter<"):
