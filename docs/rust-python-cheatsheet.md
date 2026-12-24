@@ -88,4 +88,4 @@ Warnings (not errors, exit code stays 0): `unused_variables`, `unused_mut`, `unu
 `dead_code`, `unreachable_code` — suppress with `#[allow(...)]` (`unused`, `warnings`, `all`
 groups also work).
 
-Run `python -m rustinpeace explain E0382` for the toy's explanation of a code.
+Run `python -m rustinpeace explain E0382` for the compiler's explanation of a code.

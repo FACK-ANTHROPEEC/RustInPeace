@@ -306,7 +306,7 @@ and count towards the `generated N warnings` summary.
       │  rustinpeace/parser.py     hand-written recursive-descent parser
       ▼
    AST  (rustinpeace/ast_nodes.py)
-      │  rustinpeace/checker.py    type checker + toy borrow checker (facade over checker_*.py mixins)
+      │  rustinpeace/checker.py    type checker + borrow checker (facade over checker_*.py mixins)
       ▼
   typed AST
       │  rustinpeace/codegen.py    lowers everything to Python source

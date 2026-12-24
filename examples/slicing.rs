@@ -1,5 +1,5 @@
 // Slicing: v[1..3], &v[..], &s[1..3], open-ended and inclusive ranges.
-// Slices are copies here (a new Vec / str), because this toy has no unsized
+// Slices are copies here (a new Vec / str), because this compiler has no unsized
 // types and no views. String indices count characters, not UTF-8 bytes.
 
 fn main() {

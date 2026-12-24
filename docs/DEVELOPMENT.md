@@ -1,8 +1,8 @@
 # RustInPeace — Development Guide & Roadmap
 
-This is the developer-facing document: how the toy is put together, how to add a
+This is the developer-facing document: how the compiler is put together, how to add a
 language feature to it, what it deliberately does *not* do yet, and the ordered
-plan for making it less of a toy.
+plan for expanding it toward the full language.
 
 Status line: `rustinpeace 0.5.0` — Rust subset → Python source → CPython.
 Everything here is stdlib-only Python. The v0.2.0 (P0), v0.3.0 (P1) and v0.4.0 (P2) roadmap items,
@@ -237,7 +237,7 @@ Worked recipe — the same order every time:
 1. **Lexer**: add any new keyword/operator to `KEYWORDS` / `MULTI` in `lexer.py`.
 2. **AST**: add a node dataclass in `ast_nodes.py` (field `span` last, default).
 3. **Parser**: parse it in `parser.py`; keep spans from the tokens; prefer a
-   specific `CompileError("...is not supported in this toy")` over a generic
+   specific `CompileError("... is not supported yet")` over a generic
    "expected X" when something is out of scope.
 4. **Checker**: give it a type in `_check_expr` (set `e.call_kind` / `e.ty` if
    codegen needs it). Use existing helpers: `type_mismatch`, `move_if_needed`,
@@ -350,7 +350,7 @@ Language / checker:
   `PartialOrd`, `Ord`, or custom derive macros. `#[allow(...)]` suppresses the built-in
   lints (`unused_variables`, `unused_mut`, `unused_imports`, `dead_code`, `unreachable_code`;
   groups `unused`, `warnings`, `all`); unknown lint names are accepted and ignored, and
-  `#[deny]`/`#[warn]`/`#[forbid]` are not attributes this toy knows (error). `Debug` output is
+  `#[deny]`/`#[warn]`/`#[forbid]` are not attributes this compiler recognizes (error). `Debug` output is
   the always-generated `__repr__`. Warnings are only the five built-in lints; `unused_mut`
   is tracked via `Var.mut_used`, `unused_variables` skips `_`-prefixed names and `self`.
 - Mini-std: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec`; `max`/`min`
@@ -364,7 +364,8 @@ Language / checker:
 ## 6. Roadmap
 
 Order is priority order. Every item ships with: code + example + test + README
-list update. Milestones are suggestions, not promises (this is a toy).
+list update. Milestones are suggestions, not promises: this compiler grows by
+shipping one honest slice at a time.
 
 ### v0.2.0 — Language foundations (P0) — implemented
 

@@ -305,7 +305,7 @@ def _rp_contains(haystack, needle):
 def _rp_split(s, sep, loc=None):
     sep = _rp_to_string(sep)
     if sep == "":
-        _rp_panic("cannot split by an empty separator in this toy", loc)
+        _rp_panic("cannot split by an empty separator in this compiler", loc)
     return s.split(sep)
 
 
@@ -499,7 +499,7 @@ def _rp_next(it, loc=None):
         return None
 
 
-# indexing + slicing. slices are copies (a new list / str): this toy has no
+# indexing + slicing. slices are copies (a new list / str): this compiler has no
 # unsized types and no views.
 def _rp_index(v, i, loc=None):
     n = len(v)

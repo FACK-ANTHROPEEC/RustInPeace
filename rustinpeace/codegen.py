@@ -554,7 +554,7 @@ class CodeGen:
                 return f"({parts[0]},)"
             return "(" + ", ".join(parts) + ")"
         raise CompileError(
-            "this pattern is not supported in a binding position in this toy",
+            "this pattern is not supported in a binding position in this compiler",
             span=getattr(pat, "span", None))
 
     # ------------------------------------------------------- if / if let

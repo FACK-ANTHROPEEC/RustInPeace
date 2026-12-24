@@ -256,7 +256,7 @@ def parse_format(fmt):
             else:
                 name, spec = content, ""
             if name.isdigit():
-                raise ValueError("positional index arguments like `{0}` are not supported in this toy")
+                raise ValueError("positional index arguments like `{0}` are not supported in this compiler")
             if name and (not (name[0].isalpha() or name[0] == "_")
                          or any(not (ch.isalnum() or ch == "_") for ch in name)):
                 raise ValueError(f"invalid format placeholder `{{{content}}}`")

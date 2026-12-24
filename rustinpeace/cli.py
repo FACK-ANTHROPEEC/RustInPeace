@@ -26,7 +26,7 @@ COMMANDS:
     check <file.rs>   type-check and borrow-check; builds nothing
     build <file.rs>   "compile" to target/debug/<name>.py (yes, a Python file)
     run <file.rs>     build, then run the "binary" with CPython
-    explain <E0382>   explain an error code (the toy keeps a short list)
+    explain <E0382>   explain an error code (the compiler keeps a short list)
     --version         print the version and a confession
 
 OPTIONS:
@@ -165,9 +165,8 @@ def _do(mode, arg, extra, opt=False, emit=None):
         print(f'error: could not compile `{name}` (bin "{name}") due to {n} previous error'
               f'{"s" if n != 1 else ""}', file=sys.stderr)
         if n == 1:
-            print("note: this is a toy compiler; it recovers at statement and item boundaries "
-                  "and reports what it collected (rustc's 100-error cap is not modelled)",
-                  file=sys.stderr)
+            print("note: the checker recovers at statement and item boundaries "
+                  "and reports every error it collected", file=sys.stderr)
         return 1
 
     from .diagnostics import render_warning

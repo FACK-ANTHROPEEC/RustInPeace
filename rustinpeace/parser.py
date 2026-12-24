@@ -60,7 +60,7 @@ class Parser:
             t = self.peek()
             if t.kind == "FN":
                 if derives:
-                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.append(self.parse_fn(allows=allows))
             elif t.kind == "STRUCT":
                 items.append(self.parse_struct(derives, allows))
@@ -68,15 +68,15 @@ class Parser:
                 items.append(self.parse_enum(derives, allows))
             elif t.kind == "IMPL":
                 if derives:
-                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.append(self.parse_impl(allows=allows))
             elif t.kind == "TRAIT":
                 if derives:
-                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.append(self.parse_trait(allows=allows))
             elif t.kind == "USE":
                 if derives:
-                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.extend(self.parse_use(allows=allows))
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
@@ -117,8 +117,8 @@ class Parser:
                         raise CompileError(
                             f"cannot find derive macro `{nm}` in this scope",
                             code="E0425", span=attr_tok.span,
-                            labels=[Label(attr_tok.span, "not a derive known to this toy", True)],
-                            note="this toy only knows `Debug`, `Clone`, `Copy`, `PartialEq` and `Eq` (Eq implies PartialEq, Copy implies Clone)")
+                            labels=[Label(attr_tok.span, "not a derive known to this compiler", True)],
+                            note="this compiler only knows `Debug`, `Clone`, `Copy`, `PartialEq` and `Eq` (Eq implies PartialEq, Copy implies Clone)")
                     if nm == "Eq" and "PartialEq" not in derives:
                         derives.append("PartialEq")
                     if nm == "Copy" and "Clone" not in derives:
@@ -132,7 +132,7 @@ class Parser:
             else:
                 raise CompileError(
                     f"cannot find attribute `{attr}` in this scope", span=attr_tok.span,
-                    note="this toy only knows `#[derive(...)]` and `#[allow(...)]`")
+                    note="this compiler only knows `#[derive(...)]` and `#[allow(...)]`")
         return {"derives": derives, "allows": allows}
 
     # ---------------------------------------------------------------- types
@@ -369,9 +369,9 @@ class Parser:
         start = self.expect("TRAIT")
         name = self.expect("IDENT").text
         if self.at("<"):
-            self.error("generic traits are not supported in this toy", self.peek())
+            self.error("generic traits are not supported in this compiler", self.peek())
         if self.at(":"):
-            self.error("trait supertraits (`trait A: B`) are not supported in this toy", self.peek())
+            self.error("trait supertraits (`trait A: B`) are not supported in this compiler", self.peek())
         self.expect("{")
         methods = []
         while not self.at("}"):
@@ -379,7 +379,7 @@ class Parser:
             mstart = self.expect("FN")
             mname = self.expect("IDENT").text
             if self.at("<"):
-                self.error("generic trait methods are not supported in this toy", self.peek())
+                self.error("generic trait methods are not supported in this compiler", self.peek())
             self.expect("(")
             params = []
             if not self.at(")"):
@@ -398,7 +398,7 @@ class Parser:
                 ret = self.parse_type()
             if self.at("{"):
                 self.error(
-                    "default trait method bodies are not supported in this toy; "
+                    "default trait method bodies are not supported in this compiler; "
                     "write a signature ending in `;` and implement it for each type")
             self.expect(";")
             methods.append(A.FnDecl(mname, params, ret, None, span=_span(mstart), tparams=[]))
@@ -424,14 +424,14 @@ class Parser:
         if self.at("FOR"):
             self.eat("FOR")
             if tparams:
-                self.error("generic trait impls are not supported in this toy", start)
+                self.error("generic trait impls are not supported in this compiler", start)
             if first_args:
-                self.error("traits do not take type parameters in this toy", first_tok)
+                self.error("traits do not take type parameters in this compiler", first_tok)
             target_tok = self.expect("IDENT")
             target = target_tok.text
             if self.at("<"):
                 self.error(
-                    "trait impls for generic types are not supported in this toy "
+                    "trait impls for generic types are not supported in this compiler "
                     "(implement the trait for a plain struct/enum)")
             self.expect("{")
             methods = []
@@ -549,7 +549,7 @@ class Parser:
                 m = True
             t = self.expect("IDENT")
             if self.at("("):
-                self.error("nested tuple patterns in `let` are not supported in this toy", self.peek())
+                self.error("nested tuple patterns in `let` are not supported in this compiler", self.peek())
             items.append(A.LetPat(name=t.text, mutable=m, span=_span(t)))
             if self.at(","):
                 self.eat(",")
@@ -590,7 +590,7 @@ class Parser:
         if self.at("("):
             pat = self.parse_pat_single()
             if not isinstance(pat, (A.PatTuple, A.PatIdent, A.PatWild)):
-                self.error("this `for` pattern is not supported in this toy (use `x`, `_` or `(a, b)`)", start)
+                self.error("this `for` pattern is not supported in this compiler (use `x`, `_` or `(a, b)`)", start)
             var = None
         else:
             var_tok = self.expect("IDENT")
@@ -1135,7 +1135,7 @@ class Parser:
             self.expect(")")
             return A.Macro("unreachable", fmt, [], False, span=_span(start))
         if not self.at("STR"):
-            self.error("the format string must be a string literal (this is the toy version; no runtime format strings)")
+            self.error("the format string must be a string literal (no runtime format strings)")
         fmt = self.eat().value
         args = []
         while self.at(","):

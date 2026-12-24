@@ -79,8 +79,8 @@ class CallMixin:
                     raise CompileError(
                         f"the trait bound `Vec<_>: From<{t}>` is not satisfied",
                         code="E0277", span=e.span,
-                        labels=[Label(e.span, f"`{t}` cannot be converted into a `Vec` in this toy", True)],
-                        note="this toy only supports `Vec::from` on another `Vec`")
+                        labels=[Label(e.span, f"`{t}` cannot be converted into a `Vec` in this compiler", True)],
+                        note="this compiler only supports `Vec::from` on another `Vec`")
                 self.move_if_needed(args[0])
                 e.call_kind = "vec_from"
                 return t
@@ -127,7 +127,7 @@ class CallMixin:
                         raise CompileError(
                             "type annotations needed", code="E0282", span=e.span,
                             labels=[Label(e.span, f"cannot infer type parameter {names}", True)],
-                            help=f"this toy has no turbofish; annotate the binding, e.g. `let x: {en}<i64> = ...`")
+                            help=f"this compiler has no turbofish; annotate the binding, e.g. `let x: {en}<i64> = ...`")
                     self.check_tp_bounds(decl_tps, tmap, e.span)
                     res_t = en + "<" + ",".join(subst_type(n, tmap) for n in tnames) + ">"
                     self.check_type_bounds(en, type_head(res_t)[1], e.span)

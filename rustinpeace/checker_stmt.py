@@ -221,7 +221,7 @@ class StmtMixin:
         for item, et in zip(pat.items, elems):
             if item.items is not None:
                 raise CompileError(
-                    "nested tuple patterns in `let` are not supported in this toy",
+                    "nested tuple patterns in `let` are not supported in this compiler",
                     span=item.span)
             if item.name == "_":
                 continue
@@ -338,5 +338,5 @@ class StmtMixin:
             return self.iter_items[head]
         raise CompileError(
             f"`{bt}` is not an iterator", code="E0277", span=span,
-            note="this toy iterates over ranges, Vec<T>, arrays, strings, &v, v.iter(), v.chars(), "
+            note="this compiler iterates over ranges, Vec<T>, arrays, strings, &v, v.iter(), v.chars(), "
                  "iterator adapters and types implementing `Iterator`")

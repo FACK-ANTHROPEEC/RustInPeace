@@ -181,7 +181,7 @@ A `match` did not cover every possibility: for an enum, all variants must be
 covered; for bool, `true` and `false`; for Option, `Some` and `None`; for
 Result, `Ok` and `Err`; anything else needs a `_` arm.
 
-Exhaustiveness in this toy is checked syntactically (variants by name), not by
+Exhaustiveness in this compiler is checked syntactically (variants by name), not by
 rustc's full pattern-matching usefulness machinery.
 """,
     "E0277": """\
@@ -190,7 +190,7 @@ error[E0277]: the trait bound / `?` usage is not satisfied
 Two common ways to hit this here:
 
 1. `expr?` needs the enclosing function to return `Option<T>` or `Result<T, E>`
-   (and for `Result`, the error types must be compatible, because this toy has
+   (and for `Result`, the error types must be compatible, because this compiler has
    no `From` conversions). In a function returning `i64`, `?` is a hard error.
    It also only works on `Option`/`Result` values, not plain ones.
 2. A `for` loop needs an iterable: a range, `Vec<T>`, `&v`, `v.iter()`, a
@@ -224,7 +224,7 @@ the top level; `use` does not exist here.
 error[E0046]: not all trait items implemented
 
 `impl Trait for Type` must provide every method the trait declares. Trait
-methods in this toy have no default bodies, so each one needs a `fn` in the
+methods in this compiler have no default bodies, so each one needs a `fn` in the
 impl with a matching signature (`&self` / `&mut self` / `self`, same argument
 types, same return type).
 """,
@@ -240,7 +240,7 @@ error[E0034]: multiple applicable items in scope
 
 Two traits implemented for the same type both declare a method with this name
 (and no inherent method shadows them). Rust requires disambiguating syntax;
-this toy simply refuses -- rename one of the trait methods, or add an inherent
+this compiler simply refuses -- rename one of the trait methods, or add an inherent
 method with that name to the type to pick it.
 """,
     "E0053": """\
@@ -255,7 +255,7 @@ argument type that differs from the trait declaration (after substituting
 error[E0119]: conflicting implementations of trait for type
 
 The same trait is implemented for the same type twice. Each `(trait, type)`
-pair may only have one `impl Trait for Type` block in this toy.
+pair may only have one `impl Trait for Type` block in this compiler.
 """,
     "E0369": """\
 error[E0369]: binary operation cannot be applied to a type parameter
@@ -280,7 +280,7 @@ def explain(code: str) -> str:
         return EXPLAIN[code]
     return (
         f"error: no explanation for `{code}`\n"
-        "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596, E0004,\n"
+        "note: this compiler knows E0382, E0502, E0499, E0505, E0506, E0596, E0004,\n"
         "      E0277, E0405, E0408, E0593, E0369, E0046, E0407, E0034, E0053 and E0119.\n"
         "      rustc knows all of them, and also every other one.\n"
         "      Try `rustc --explain`."

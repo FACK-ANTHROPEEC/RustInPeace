@@ -21,7 +21,7 @@ class ExprMixin:
                     "literal out of range for `i64`", span=e.span,
                     labels=[Label(e.span, "this integer literal is too large for `i64`", True)],
                     note="the `i64` range is -9223372036854775808..=9223372036854775807",
-                    help="this toy has only one integer type; pick a smaller number")
+                    help="this compiler has only one integer type; pick a smaller number")
             return "i64"
         if isinstance(e, A.FloatLit):
             return "f64"
@@ -73,7 +73,7 @@ class ExprMixin:
             return self._check_assign(e)
         if isinstance(e, A.Range):
             raise CompileError(
-                "range expressions are only supported as the iterable of a `for` loop in this toy",
+                "range expressions are only supported as the iterable of a `for` loop in this compiler",
                 span=e.span)
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
 
@@ -182,7 +182,7 @@ class ExprMixin:
             raise CompileError(
                 f"cannot cast `{src}` as `{dst}`", code="E0605", span=e.span,
                 labels=[Label(e.span, f"non-primitive cast: `{src}` as `{dst}`", True)],
-                note="this toy supports `as` casts between `i64`, `f64`, `bool` and `char` "
+                note="this compiler supports `as` casts between `i64`, `f64`, `bool` and `char` "
                      "(numeric/bool/char to `i64`, `i64`/`f64` to `f64`, identity for `char`/`bool`)")
         return dst
 
@@ -200,10 +200,10 @@ class ExprMixin:
                 return "String"
             if lt == rt and lt in self.cur_tbounds and lt not in ("i64", "f64"):
                 raise CompileError(
-                    f"cannot apply operator `{op}` to type parameter `{lt}` in this toy",
+                    f"cannot apply operator `{op}` to type parameter `{lt}` in this compiler",
                     code="E0369", span=e.span,
                     labels=[Label(e.left.span, f"`{lt}` is an unconstrained type parameter here", True)],
-                    note="this toy only knows the builtin bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`")
+                    note="this compiler only knows the builtin bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`")
             if lt == rt and lt in ("i64", "f64"):
                 return lt
             self.type_mismatch(lt, rt, e.right.span)
@@ -219,7 +219,7 @@ class ExprMixin:
                 return "bool"
             if lt == rt and lt in self.cur_tbounds:
                 raise CompileError(
-                    f"cannot apply operator `{op}` to type parameter `{lt}` in this toy",
+                    f"cannot apply operator `{op}` to type parameter `{lt}` in this compiler",
                     code="E0369", span=e.span,
                     labels=[Label(e.left.span, f"`{lt}` is not known to be ordered here", True)],
                     help=f"consider adding a bound: `{lt}: PartialOrd`")
@@ -267,7 +267,7 @@ class ExprMixin:
                 e.slice_kind = "str"
                 return "str"
             raise CompileError(
-                f"cannot slice a value of type `{rt}` in this toy (only `Vec<T>` and strings can be sliced)",
+                f"cannot slice a value of type `{rt}` in this compiler (only `Vec<T>` and strings can be sliced)",
                 code="E0277", span=e.span,
                 labels=[Label(e.span, f"`{rt}` cannot be sliced", True)])
         it = base(self.check_expr(e.index))
@@ -281,7 +281,7 @@ class ExprMixin:
                 self.type_mismatch("i64", it, e.index.span)
             return ap[0]
         raise CompileError(
-            f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this toy)",
+            f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this compiler)",
             span=e.span)
 
     def _check_closure(self, e, hint=None, params=None):
@@ -374,7 +374,7 @@ class ExprMixin:
                 raise CompileError(
                     f"the trait `Sum` is not implemented for `{elem}`",
                     code="E0277", span=e.span,
-                    labels=[Label(e.span, f"`{elem}` values cannot be summed in this toy", True)])
+                    labels=[Label(e.span, f"`{elem}` values cannot be summed in this compiler", True)])
             e.call_kind = "builtin"
             return elem
         if name == "collect":
@@ -558,7 +558,7 @@ class ExprMixin:
                 raise CompileError(
                     "type annotations needed", code="E0282", span=e.span,
                     labels=[Label(e.span, f"cannot infer type parameter {unames}", True)],
-                    help=f"this toy has no turbofish; annotate the binding, e.g. `let x: {e.name}<i64> = ...`")
+                    help=f"this compiler has no turbofish; annotate the binding, e.g. `let x: {e.name}<i64> = ...`")
             self.check_tp_bounds(decl_tps, tmap, e.span)
             return e.name + "<" + ",".join(subst_type(n, tmap) for n in tnames) + ">"
         return e.name
@@ -669,7 +669,7 @@ class ExprMixin:
                     f"`?` couldn't convert the error to `{ret_err}`", code="E0277", span=e.span,
                     labels=[Label(e.span, f"the question mark operation (`?`) implicitly performs a conversion on the error value using the `From` trait", True)],
                     note=f"required because of the requirements on the impl of `From<{err_t}>` for `{ret_err}`",
-                    help="this toy only allows `?` when the error types are compatible")
+                    help="this compiler only allows `?` when the error types are compatible")
             self.move_if_needed(e.expr)
             e.try_kind = "result"
             return ok_t
@@ -677,7 +677,7 @@ class ExprMixin:
             "the `?` operator can only be applied to values that implement `Try`",
             code="E0277", span=e.span,
             labels=[Label(e.span, f"the `?` operator cannot be applied to type `{t}`", True)],
-            note="this toy only supports `?` on `Option<T>` and `Result<T, E>`")
+            note="this compiler only supports `?` on `Option<T>` and `Result<T, E>`")
 
     def _check_tuple(self, e):
         if not e.items:
@@ -696,7 +696,7 @@ class ExprMixin:
                 self.type_mismatch("i64", nt, e.items[1].span)
             if not isinstance(e.items[1], A.IntLit):
                 raise CompileError(
-                    "array repeat count must be a constant integer literal in this toy",
+                    "array repeat count must be a constant integer literal in this compiler",
                     code="E0435", span=e.items[1].span,
                     labels=[Label(e.items[1].span, "not a constant", True)])
             n = e.items[1].value
@@ -774,7 +774,7 @@ class ExprMixin:
                 raise CompileError(
                     f"non-exhaustive patterns: `_` not covered", code="E0004", span=e.span,
                     labels=[Label(e.span, "`_` not covered", True)],
-                    note=f"the type `{st}` has more possible values than this toy can enumerate; add a `_` arm")
+                    note=f"the type `{st}` has more possible values than this compiler can enumerate; add a `_` arm")
             missing = sorted(expected - covered)
             if missing:
                 names = ", ".join(f"`{m}`" for m in missing)
@@ -869,7 +869,7 @@ class ExprMixin:
                 ap = array_parts(rt)
                 if ap is None:
                     raise CompileError(
-                        f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this toy)",
+                        f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this compiler)",
                         span=place.span)
                 elem = ap[0]
             if it != "i64":

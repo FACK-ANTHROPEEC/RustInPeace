@@ -1,4 +1,4 @@
-"""Move + borrow state for the checker (toy ownership, NLL-lite).
+"""Move + borrow state for the checker (ownership tracking, NLL-lite).
 
 Ownership flags live on `Var.moved`; borrows live on `self.borrows`. This
 mixin owns the snapshots used to merge branches/loops and the last-use

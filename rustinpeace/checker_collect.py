@@ -37,7 +37,7 @@ class CollectMixin:
                     raise CompileError(
                         f"cannot find trait `{b}` in this scope", code="E0405", span=tp.span,
                         labels=[Label(tp.span, "not found in this scope", True)],
-                        note="this toy knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`"
+                        note="this compiler knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`"
                              + extra)
 
     def _self_kind(self, ty):
@@ -68,7 +68,7 @@ class CollectMixin:
                 has_self = bool(m.params) and m.params[0].name == "self"
                 if not has_self:
                     raise CompileError(
-                        "trait methods without `self` are not supported in this toy",
+                        "trait methods without `self` are not supported in this compiler",
                         span=m.span,
                         labels=[Label(m.span, "trait methods here must take `self`, `&self` or `&mut self`", True)])
                 kind = self._self_kind(m.params[0].ty)
@@ -81,7 +81,7 @@ class CollectMixin:
         if path not in self.MINI_STD:
             raise CompileError(
                 f"unresolved import `{'::'.join(path)}`", code="E0432", span=item.span,
-                labels=[Label(item.span, "no such item in this toy's mini-std", True)],
+                labels=[Label(item.span, "no such item in this compiler's mini-std", True)],
                 note="the mini-std only knows `std::cmp::max`, `std::cmp::min` and `std::vec::Vec`")
         if path == ("std", "vec", "Vec"):
             local = item.alias or "Vec"
@@ -149,7 +149,7 @@ class CollectMixin:
                         f"impl of generic type `{item.target}` must be written "
                         f"`impl<{', '.join(names)}> {item.target}<{', '.join(names)}>`",
                         span=item.span,
-                        labels=[Label(item.span, "unsupported generic impl form in this toy", True)])
+                        labels=[Label(item.span, "unsupported generic impl form in this compiler", True)])
                 decl_bounds = {tp.name: list(tp.bounds) for tp in decl_tps}
                 impl_tps = [A.TypeParam(tp.name, tp.bounds or decl_bounds.get(tp.name, []),
                                         tp.span) for tp in item.tparams]
@@ -165,7 +165,7 @@ class CollectMixin:
             for m in item.methods:
                 if m.tparams:
                     raise CompileError(
-                        "generic methods are not supported in this toy; put the type parameters on the `impl`",
+                        "generic methods are not supported in this compiler; put the type parameters on the `impl`",
                         span=m.tparams[0].span)
                 has_self = bool(m.params) and m.params[0].name == "self"
                 if has_self:
@@ -195,7 +195,7 @@ class CollectMixin:
                 note="declare it first with `trait " + trait + " { ... }`")
         if item.tparams:
             raise CompileError(
-                "generic trait impls are not supported in this toy",
+                "generic trait impls are not supported in this compiler",
                 span=item.tparams[0].span,
                 labels=[Label(item.span, "generic `impl<T> Trait for Type` is out of scope here", True)])
         target = item.target
@@ -204,7 +204,7 @@ class CollectMixin:
                 f"cannot find type `{target}` in this scope", code="E0412", span=item.span)
         if (self.struct_tparams.get(target) or self.enum_tparams.get(target) or []):
             raise CompileError(
-                f"trait impls for generic types are not supported in this toy (`{target}` takes type parameters)",
+                f"trait impls for generic types are not supported in this compiler (`{target}` takes type parameters)",
                 span=item.span,
                 labels=[Label(item.span, "only plain structs/enums can implement traits here", True)])
         by_type = self.trait_impls.setdefault(trait, {})
@@ -226,7 +226,7 @@ class CollectMixin:
                 self.dup_error(m.name, m.span)
             if m.tparams:
                 raise CompileError(
-                    "generic methods are not supported in this toy", span=m.tparams[0].span)
+                    "generic methods are not supported in this compiler", span=m.tparams[0].span)
             tm = sig[m.name]
             has_self = bool(m.params) and m.params[0].name == "self"
             kind = self._self_kind(m.params[0].ty) if has_self else None
@@ -398,7 +398,7 @@ class CollectMixin:
                     raise CompileError(
                         f"the trait bound `{base(ty)}: {b}` is not satisfied",
                         code="E0277", span=span,
-                        labels=[Label(span, f"`{base(ty)}` does not implement `{b}` in this toy", True)],
+                        labels=[Label(span, f"`{base(ty)}` does not implement `{b}` in this compiler", True)],
                         note=f"required by type parameter `{tp.name}: {b}`")
 
     def check_type_bounds(self, name, args, span):
@@ -411,7 +411,7 @@ class CollectMixin:
                     raise CompileError(
                         f"the trait bound `{base(a)}: {b}` is not satisfied",
                         code="E0277", span=span,
-                        labels=[Label(span, f"`{base(a)}` does not implement `{b}` in this toy", True)],
+                        labels=[Label(span, f"`{base(a)}` does not implement `{b}` in this compiler", True)],
                         note=f"required by type parameter `{tp.name}: {b}` of `{name}`")
 
     def unify(self, pat, act, tmap, tnames, span):
@@ -476,5 +476,5 @@ class CollectMixin:
             raise CompileError(
                 "type annotations needed", code="E0282", span=e.span,
                 labels=[Label(e.span, f"cannot infer type parameter {names}", True)],
-                help="this toy has no turbofish; pass an argument or annotate the binding to pin the type")
+                help="this compiler has no turbofish; pass an argument or annotate the binding to pin the type")
         return subst_type(ret_raw, tmap)

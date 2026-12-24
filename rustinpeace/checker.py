@@ -1,4 +1,4 @@
-"""Type checker + (toy) borrow checker for rustinpeace (entry point).
+"""Type checker + borrow checker for rustinpeace (entry point).
 
 The implementation is split by concern into mixins that all compose into
 `Checker`:
