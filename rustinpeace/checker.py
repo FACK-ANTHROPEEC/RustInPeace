@@ -237,3 +237,8 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         """Lower this finished Checker state into an immutable typed `HirProgram`."""
         from .hir import lower_to_hir
         return lower_to_hir(self)
+
+    def build_trait_resolver(self):
+        """Build a unified `TraitResolver` from this Checker's impl/trait tables."""
+        from .trait_resolve import TraitResolver
+        return TraitResolver.from_checker(self)

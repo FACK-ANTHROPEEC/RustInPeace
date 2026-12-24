@@ -14,7 +14,7 @@
 ![blazingly slow](https://img.shields.io/badge/blazingly%20slow-%F0%9F%90%A2-yellow)
 ![written in](https://img.shields.io/badge/written%20in-100%25%20Python-ffd43b)
 ![dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
-![tests](https://img.shields.io/badge/tests-364%2B%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-385%2B%20passing-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
 ## Benchmarks
@@ -55,7 +55,7 @@ python -m rustinpeace run examples/fib.rs
 # Run a multi-file Cargo-style directory (reads Cargo.toml + src/main.rs)
 python -m rustinpeace run path/to/crate/
 
-# Run the test suite (364+ tests, stdlib unittest)
+# Run the test suite (385+ tests, stdlib unittest)
 python -m unittest discover -s tests
 ```
 
@@ -150,7 +150,7 @@ Pass `--error-format json` to emit structured diagnostic arrays for tooling and 
 ## Current Limitations
 
 - **No lifetime checking**: lifetime parameters (`'a`) are parsed and erased; no Polonius/CFG-complete borrow analysis, and field-level partial moves are not modeled.
-- **Real numeric widths & Typed HIR**: `parser.py:PRIM_ALIASES` is retired; all 12 integer widths (`i8`/`u8`..`i128`/`u128`/`isize`/`usize`) plus `f32`/`f64` are preserved end-to-end with literal suffixes, strict width checking, `Box<T>` deref coercion, `IntoIterator`, and a frozen `HirProgram` (`rustinpeace/hir.py`) decoupling `Checker` from `CodeGen`.
+- **Real numeric widths, Typed HIR, CFG & Trait Resolution**: `parser.py:PRIM_ALIASES` is retired; all 12 integer widths (`i8`/`u8`..`i128`/`u128`/`isize`/`usize`) plus `f32`/`f64` are preserved end-to-end with literal suffixes, strict width checking, `Box<T>` deref coercion, `IntoIterator`, a frozen `HirProgram` (`rustinpeace/hir.py`), a unified `TraitResolver` (`rustinpeace/trait_resolve.py`), and a simplified MIR-style CFG & dataflow pass (`rustinpeace/cfg.py`).
 - **Trait dispatch & coherence**: no `dyn Trait` trait objects, no default trait method bodies, no supertraits, no `proc_macro` / custom derives, and trait dispatch runs through Python attributes at runtime.
 - **No `async`/`.await`, `const fn`, or `unsafe` pointer semantics**: `unsafe { ... }` disables move/borrow checks inside the block; closures capture by Python reference rather than `move`.
 - **Single-file / simplified module flattening**: `pub` visibility is parsed but not enforced, and external Cargo dependencies are rejected.
@@ -161,7 +161,7 @@ Pass `--error-format json` to emit structured diagnostic arrays for tooling and 
 | Path | Description |
 |---|---|
 | `rustinpeace/` | Compiler package (20 modules, 13,485 lines, stdlib only) |
-| `tests/` | Unit, borrow, parser, macro, HIR, runtime, CLI, and corpus tests (13 files, 364+ tests) |
+| `tests/` | Unit, borrow, parser, macro, HIR, CFG, trait, runtime, CLI, and corpus tests (15 files, 385+ tests) |
 | `corpus/` | Unmodified real-world Rust programs checked against `rustc` |
 | `examples/` | Small demonstration and diagnostic examples |
 | `benchmarks/` | Benchmark runner comparing against `rustc -O` |

@@ -4,7 +4,7 @@ This is the developer-facing document: how the compiler is put together, how to 
 language feature to it, what it deliberately does *not* do yet, and the ordered
 plan for expanding it toward the full language.
 
-Status line: `rustinpeace 0.6.0` — Rust subset → Python source → CPython.
+Status line: `rustinpeace 0.7.0` — Rust subset → Python source → CPython.
 Everything here is stdlib-only Python. The v0.2.0 (P0), v0.3.0 (P1) and v0.4.0 (P2) roadmap items,
 the release/outreach work, and the v0.5.0 "Rust-ness hardening" items are implemented, and CI runs
 the suite on every push.
@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 340 tests across 12 test files, ~48s on modern Python
+python -m unittest discover -s tests -v      # 385+ tests across 15 test files, ~45s on modern Python
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -45,6 +45,8 @@ rustinpeace/
   diagnostics.py     CompileError + Label, rustc-style render(), to_dict(), EXPLANATIONS (47 codes)
   types.py           immutable structured Type IR & InferCtx unification engine (occurs check, cycle-safe)
   hir.py             frozen HirProgram snapshot decoupling Checker from CodeGen (validate_hir, side-tables)
+  trait_resolve.py   unified TraitResolver (ImplRecord, ResolvedMethod, bound & method lookup)
+  cfg.py             simplified MIR-style CFG & dataflow (liveness, definite return, unreachability, may-move)
   macro_expand.py    pure-stdlib declarative `macro_rules!` pattern matcher, transcriber & hygiene gensym
   codegen.py         AST → self-contained Python source (target/debug/<name>.py)
   runtime_source.py  the runtime shim embedded at the top of every generated .py
@@ -555,6 +557,9 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   - **Wave 11**: `@` subpattern bindings (`PatIdent.subpat`), `#[test]` attribute, `mem::swap`, `iter::once`/`Once<T>`, `vec::IntoIter<T>`, `IntoIterator`, and local enum glob imports (`use Enum::*;`).
   - **Wave 13**: Retired `parser.py:PRIM_ALIASES`; all 12 integer widths + `f32`/`f64` are preserved end-to-end with `IntLit.suffix`/`FloatLit.suffix`, strict width checking, real `Vec<u8>` / `u8 as char`, and `Iterator::enumerate() -> (usize, T)`.
   - **Wave 14**: Added `rustinpeace/hir.py` (`HirProgram`, `lower_to_hir`, `validate_hir`) and `Checker.build_hir()` wired into `cli.py` -> `CodeGen(program, filename=filename, hir=...)` for clean `Checker`/`CodeGen` decoupling.
+- **Wave 15–16 highlights** (`v0.7.0`, 385+ tests across 15 files):
+  - **Wave 15**: Added `rustinpeace/trait_resolve.py` (`ImplRecord`, `ResolvedMethod`, `TraitResolver`), `rustinpeace/cfg.py` (`build_cfg`, `liveness_analysis`, `definite_return_check`, `find_unreachable_blocks`, `may_move_errors`), `io::Error::raw_os_error() -> Option<i32>`, and receiver hint propagation on `unwrap_or`/`unwrap_or_else`/`unwrap`/`expect`.
+  - **Wave 16**: Wired `Checker.build_trait_resolver()`, `hir.cfgs`, and `hir.trait_resolver` into `HirProgram`; bumped version to `0.7.0` and synced docs.
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 

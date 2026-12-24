@@ -71,6 +71,35 @@ class TestHirLowering(unittest.TestCase):
                 self.assertEqual(validate_hir(hir), [])
                 self.assertIn("main", hir.fns)
                 self.assertGreater(len(hir.node_types), 0)
+                self.assertIn("main", hir.cfgs)
+                for fn_name, fn_cfg in hir.cfgs.items():
+                    self.assertIn(fn_cfg.entry, fn_cfg.blocks, f"bad entry block for {fn_name}")
+                self.assertIsNotNone(hir.trait_resolver)
+                self.assertEqual(hir.trait_resolver.check_bounds("i32", ["Copy", "Eq", "Hash"]), [])
+                self.assertEqual(hir.trait_resolver.check_bounds("f64", ["Eq", "Ord", "Hash"]), ["Eq", "Ord", "Hash"])
+
+    def test_checker_build_trait_resolver_and_hir_cfgs(self):
+        src = """
+        trait Double { fn dbl(&self) -> i64; }
+        struct Num { v: i64 }
+        impl Double for Num {
+            fn dbl(&self) -> i64 { self.v * 2 }
+        }
+        fn helper(x: i64) -> i64 { x + 1 }
+        fn main() {
+            let n = Num { v: helper(20) };
+            let _ = n.dbl();
+        }
+        """
+        checker = _check_source(src)
+        self.assertEqual(checker.errors, [])
+        tr = checker.build_trait_resolver()
+        resolved = tr.resolve_method("Num", "dbl")
+        self.assertEqual(resolved.trait_name, "Double")
+        self.assertEqual(resolved.ret_type, "i64")
+        hir = checker.build_hir()
+        self.assertEqual(set(hir.cfgs.keys()), {"helper", "main"})
+        self.assertIsNotNone(hir.trait_resolver.resolve_method("Num", "dbl"))
 
     def test_validate_hir_catches_invariants(self):
         bad = HirProgram(

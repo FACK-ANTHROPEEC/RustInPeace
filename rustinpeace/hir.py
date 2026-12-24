@@ -8,8 +8,12 @@ into an immutable `HirProgram`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any
+
+from . import ast_nodes as A
+from .cfg import build_cfg
+from .trait_resolve import TraitResolver
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,8 @@ class HirProgram:
     iter_items: dict[str, str]
     node_types: dict[int, str]
     call_kinds: dict[int, str]
+    cfgs: dict[str, Any] = field(default_factory=dict)
+    trait_resolver: Any = None
 
 
 def _walk_ast(node: Any, seen: set[int], node_types: dict[int, str], call_kinds: dict[int, str]) -> None:
@@ -99,6 +105,14 @@ def lower_to_hir(checker: Any) -> HirProgram:
         for t, by_ty in getattr(checker, "trait_impls", {}).items()
     }
 
+    cfgs: dict[str, Any] = {}
+    if program is not None:
+        for item in getattr(program, "items", ()) or ():
+            if isinstance(item, A.FnDecl):
+                cfgs[item.name] = build_cfg(item)
+
+    trait_resolver = TraitResolver.from_checker(checker)
+
     return HirProgram(
         program=program,
         fns=dict(getattr(checker, "fns", {})),
@@ -113,6 +127,8 @@ def lower_to_hir(checker: Any) -> HirProgram:
         iter_items=dict(getattr(checker, "iter_items", {})),
         node_types=node_types,
         call_kinds=call_kinds,
+        cfgs=cfgs,
+        trait_resolver=trait_resolver,
     )
 
 
