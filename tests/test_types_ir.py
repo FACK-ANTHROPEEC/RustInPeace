@@ -586,5 +586,67 @@ class TestWave12Features(unittest.TestCase):
         self.assertEqual(self._check(src), [])
 
 
+class TestWave13NumericHelpers(unittest.TestCase):
+    def test_all_numeric_prims_and_specs(self):
+        from rustinpeace import checker_types as ct
+        expected_ints = {
+            "i8": (8, True), "i16": (16, True), "i32": (32, True),
+            "i64": (64, True), "i128": (128, True), "isize": (64, True),
+            "u8": (8, False), "u16": (16, False), "u32": (32, False),
+            "u64": (64, False), "u128": (128, False), "usize": (64, False),
+        }
+        expected_floats = {"f32", "f64"}
+        self.assertEqual(ct.INT_PRIMS, frozenset(expected_ints))
+        self.assertEqual(ct.FLOAT_PRIMS, frozenset(expected_floats))
+        self.assertEqual(ct.NUMERIC_PRIMS, frozenset(expected_ints) | frozenset(expected_floats))
+        for name, spec in expected_ints.items():
+            self.assertTrue(ct.is_int(name))
+            self.assertFalse(ct.is_float(name))
+            self.assertTrue(ct.is_numeric(name))
+            self.assertFalse(ct.is_int("&" + name))
+            self.assertEqual(ct.int_spec(name), spec)
+            self.assertIn(name, ct.COPY_PRIMS)
+            self.assertTrue(ct.is_copy(name))
+        for name in expected_floats:
+            self.assertFalse(ct.is_int(name))
+            self.assertTrue(ct.is_float(name))
+            self.assertTrue(ct.is_numeric(name))
+            self.assertIsNone(ct.int_spec(name))
+            self.assertIn(name, ct.COPY_PRIMS)
+            self.assertTrue(ct.is_copy(name))
+        for non_num in ("bool", "char", "str", "String", "Vec<i64>"):
+            self.assertFalse(ct.is_numeric(non_num))
+            self.assertIsNone(ct.int_spec(non_num))
+
+    def _check(self, src):
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        prog = Parser(lex(src)).parse_program()
+        c = Checker(prog)
+        c.check()
+        return [(e.code, str(e)) for e in c.errors]
+
+    def test_strict_width_mismatch_u8_vs_i32(self):
+        src = "fn takes_i32(_x: i32) {}\nfn main() { let x: u8 = 5; takes_i32(x); }"
+        errs = self._check(src)
+        self.assertTrue(any(c == "E0308" for c, _ in errs), errs)
+
+    def test_from_utf8_rejects_vec_i64(self):
+        src = "fn main() { let v: Vec<i64> = vec![65, 66]; let _ = String::from_utf8(v); }"
+        errs = self._check(src)
+        self.assertTrue(any(c == "E0308" for c, _ in errs), errs)
+
+    def test_cast_i64_as_char_rejected_u8_allowed(self):
+        errs_bad = self._check("fn main() { let x: i64 = 65; let _c = x as char; }")
+        self.assertTrue(any(c == "E0605" for c, _ in errs_bad), errs_bad)
+        errs_ok = self._check("fn main() { let x: u8 = 65; let _c: char = x as char; }")
+        self.assertEqual(errs_ok, [])
+
+    def test_u8_wrapping_add_returns_u8(self):
+        src = "fn main() { let a: u8 = 250; let b: u8 = a.wrapping_add(10); let _ = b; }"
+        self.assertEqual(self._check(src), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -72,7 +72,39 @@ def _strip_all_refs(t: str) -> str:
         return cur
 
 
-COPY_PRIMS = ("i64", "f64", "bool", "char", "str", "()")
+INT_PRIMS = _ir.INT_PRIMS
+FLOAT_PRIMS = _ir.FLOAT_PRIMS
+NUMERIC_PRIMS = INT_PRIMS | FLOAT_PRIMS
+
+_INT_SPECS = {
+    "i8": (8, True), "i16": (16, True), "i32": (32, True),
+    "i64": (64, True), "i128": (128, True), "isize": (64, True),
+    "u8": (8, False), "u16": (16, False), "u32": (32, False),
+    "u64": (64, False), "u128": (128, False), "usize": (64, False),
+}
+
+
+def is_int(t):
+    """True if `t` is an exact integer primitive name (does NOT strip `&`)."""
+    return t in INT_PRIMS
+
+
+def is_float(t):
+    """True if `t` is an exact float primitive name (`f32` or `f64`)."""
+    return t in FLOAT_PRIMS
+
+
+def is_numeric(t):
+    """True if `t` is an exact integer or float primitive name."""
+    return t in NUMERIC_PRIMS
+
+
+def int_spec(t):
+    """Return `(bits, signed)` for integer primitive `t`, else `None`."""
+    return _INT_SPECS.get(t)
+
+
+COPY_PRIMS = tuple(sorted(NUMERIC_PRIMS)) + ("bool", "char", "str", "()")
 
 
 def _py_ident(name):

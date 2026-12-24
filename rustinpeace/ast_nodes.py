@@ -25,12 +25,14 @@ def _default_span():
 class IntLit:
     value: int
     span: Span = field(default_factory=_default_span)
+    suffix: str = ""
 
 
 @dataclass
 class FloatLit:
     value: float
     span: Span = field(default_factory=_default_span)
+    suffix: str = ""
 
 
 @dataclass

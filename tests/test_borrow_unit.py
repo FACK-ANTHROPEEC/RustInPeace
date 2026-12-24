@@ -143,6 +143,21 @@ class BorrowUnitTests(unittest.TestCase):
         inner_copy.ty = "&i64"
         h.check_move_out_of_ref(A.Unary("*", inner_copy, _sp(3, 1)))  # allowed
 
+    def test_all_numeric_widths_are_copy(self):
+        h = _BorrowHarness()
+        for idx, ty in enumerate(("i8", "i16", "i32", "i64", "i128", "isize",
+                                  "u8", "u16", "u32", "u64", "u128", "usize",
+                                  "f32", "f64"), start=1):
+            name = f"n_{ty}"
+            v = h.bind(name, ty)
+            h.move_if_needed(A.Ident(name, _sp(idx, 1)))
+            self.assertFalse(v.moved, f"{ty} must be Copy")
+            # Re-using and deref-copying behind a shared ref must also succeed
+            h.move_if_needed(A.Ident(name, _sp(idx, 5)))
+            ref = A.Ident(f"r_{ty}", _sp(idx, 9))
+            ref.ty = f"&{ty}"
+            h.check_move_out_of_ref(A.Unary("*", ref, _sp(idx, 8)))
+
     def test_require_mut_borrow_checks_shared_ref_and_moved_and_index(self):
         h = _BorrowHarness()
         h.bind("rm", "&mut Vec<i64>", mutable=False)

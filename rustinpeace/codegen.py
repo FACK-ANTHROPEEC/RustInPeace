@@ -14,21 +14,24 @@ from .checker import (
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
 
+_INT_SPEC = {
+    "i8": (8, True), "i16": (16, True), "i32": (32, True),
+    "i64": (64, True), "i128": (128, True), "isize": (64, True),
+    "u8": (8, False), "u16": (16, False), "u32": (32, False),
+    "u64": (64, False), "u128": (128, False), "usize": (64, False),
+}
+_INT_PARSE_SPEC = _INT_SPEC
+_FLOAT_PRIMS = frozenset(("f32", "f64"))
+_SCALAR_PRIMS = frozenset(_INT_SPEC) | _FLOAT_PRIMS | frozenset(("bool", "char"))
+
 _PY_TYPES = {
-    "i64": "int",
-    "f64": "float",
+    **{k: "int" for k in _INT_SPEC},
+    **{k: "float" for k in _FLOAT_PRIMS},
     "bool": "bool",
     "char": "str",
     "String": "str",
     "str": "str",
     "()": "None",
-}
-
-_INT_PARSE_SPEC = {
-    "i8": (8, True), "i16": (16, True), "i32": (32, True),
-    "i64": (64, True), "i128": (128, True), "isize": (64, True),
-    "u8": (8, False), "u16": (16, False), "u32": (32, False),
-    "u64": (64, False), "u128": (128, False), "usize": (64, False),
 }
 
 
@@ -49,7 +52,7 @@ def py_type(t):
 
 def is_scalar_mut_ref(t):
     """`&mut i64` and friends: Python ints are immutable, so these are boxed `[value]`."""
-    return t.startswith("&mut ") and base(t) in ("i64", "f64", "bool", "char")
+    return t.startswith("&mut ") and base(t) in _SCALAR_PRIMS
 
 
 class CodeGen:
@@ -534,11 +537,11 @@ class CodeGen:
                 old = f"{ref}[0]"
                 rhs = self.gen_expr(e.value)
                 lt = base(getattr(e.place, "ty", ""))
-                if lt == "i64":
+                if lt in _INT_SPEC:
                     helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
                               "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
                     val = f"{helper}({old}, {rhs}, {self.loc(e)})"
-                elif lt == "f64" and e.op in ("/", "%"):
+                elif lt in _FLOAT_PRIMS and e.op in ("/", "%"):
                     helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
                     val = f"{helper}({old}, {rhs})"
                 else:
@@ -548,11 +551,11 @@ class CodeGen:
             old = self.gen_expr(e.place)
             rhs = self.gen_expr(e.value)
             lt = base(getattr(e.place, "ty", ""))
-            if lt == "i64":
+            if lt in _INT_SPEC:
                 helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
                           "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
                 val = f"{helper}({old}, {rhs}, {self.loc(e)})"
-            elif lt == "f64" and e.op in ("/", "%"):
+            elif lt in _FLOAT_PRIMS and e.op in ("/", "%"):
                 helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
                 val = f"{helper}({old}, {rhs})"
             else:
@@ -904,7 +907,7 @@ class CodeGen:
         if isinstance(e, A.Unary):
             inner = self.gen_expr(e.expr)
             if e.op == "-":
-                if (base(getattr(e.expr, "ty", "")) == "i64"
+                if (base(getattr(e.expr, "ty", "")) in _INT_SPEC
                         and not isinstance(e.expr, A.IntLit)):
                     return f"_rp_ineg({inner}, {self.loc(e)})"
                 return f"(-{inner})"
@@ -1054,20 +1057,25 @@ class CodeGen:
         src = base(getattr(e.expr, "ty", ""))
         dst = e.ty
         inner = self.gen_expr(e.expr)
-        if dst == "i64":
-            if src == "f64":
-                return f"_rp_f2i({inner})"
-            if src == "bool":
-                return f"(1 if {inner} else 0)"
-            if src == "char":
-                return f"ord({inner})"
-            return inner
-        if dst == "f64":
-            if src == "i64":
+        if dst in _INT_SPEC:
+            bits, signed = _INT_SPEC[dst]
+            if src in _FLOAT_PRIMS:
+                val = f"_rp_f2i({inner})"
+            elif src == "bool":
+                val = f"(1 if {inner} else 0)"
+            elif src == "char":
+                val = f"ord({inner})"
+            else:
+                val = inner
+            if (bits, signed) != (64, True):
+                return f"_rp_wrap_int({val}, {bits}, {'True' if signed else 'False'})"
+            return val
+        if dst in _FLOAT_PRIMS:
+            if src in _INT_SPEC:
                 return f"float({inner})"
             return inner
         if dst == "char":
-            if src in ("i64", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "usize"):
+            if src in _INT_SPEC:
                 return f"_RpChar(chr(int({inner})))"
             return inner
         return inner
@@ -1081,7 +1089,7 @@ class CodeGen:
         if op == "||":
             return f"({left} or {right})"
         lt = base(getattr(e.left, "ty", ""))
-        if lt == "i64":
+        if lt in _INT_SPEC:
             loc = self.loc(e)
             if op == "+":
                 return f"_rp_iadd({left}, {right}, {loc})"
@@ -1093,7 +1101,7 @@ class CodeGen:
                 return f"_rp_idiv({left}, {right}, {loc})"
             if op == "%":
                 return f"_rp_imod({left}, {right}, {loc})"
-        if lt == "f64":
+        if lt in _FLOAT_PRIMS:
             if op == "/":
                 return f"_rp_fdiv({left}, {right})"
             if op == "%":
@@ -1114,7 +1122,7 @@ class CodeGen:
                     # reborrow of an existing scalar box: share it directly
                     exprs.append(self.lookup(var))
                     continue
-                if base(vty) in ("i64", "f64", "bool", "char"):
+                if base(vty) in _SCALAR_PRIMS:
                     # `&mut x` on a plain scalar local: box it and write back
                     box = self.fresh("box")
                     self.emit(f"{box} = [{self.lookup(var)}]")
@@ -1382,12 +1390,12 @@ class CodeGen:
         if name == "sqrt":
             return f"_rp_fsqrt({rcv()})"
         if name == "abs":
-            if base(getattr(e.recv, "ty", "")) == "i64":
+            if base(getattr(e.recv, "ty", "")) in _INT_SPEC:
                 return f"_rp_iabs({rcv()}, {self.loc(e)})"
             return f"_rp_fabs({rcv()})"
         if name == "pow":
             return f"_rp_ipow({rcv()}, {args}, {self.loc(e)})"
-        if name in ("min", "max") and base(getattr(e.recv, "ty", "")) == "i64":
+        if name in ("min", "max") and base(getattr(e.recv, "ty", "")) in _INT_SPEC:
             return f"{name}({rcv()}, {args})"
         if name == "floor":
             return f"_rp_math.floor({rcv()})"

@@ -10,12 +10,22 @@ from .lexer import Token
 
 UNSUPPORTED_ITEMS = {}
 
-# Integer widths are aliased to i64 (this compiler has one integer type).
-PRIM_ALIASES = {
-    "i8": "i64", "i16": "i64", "i32": "i64", "isize": "i64",
-    "u8": "i64", "u16": "i64", "u32": "i64", "usize": "i64",
-    "f32": "f64",
-}
+# All 12 integer widths (i8..i128, isize, u8..u128, usize) and f32/f64 are
+# preserved directly in the AST (no longer collapsed to i64/f64).
+PRIM_ALIASES = {}
+
+
+_NUM_SUFFIXES = (
+    "usize", "isize", "u128", "i128", "u64", "i64",
+    "u32", "i32", "u16", "i16", "u8", "i8", "f32", "f64",
+)
+
+
+def _num_suffix(text: str) -> str:
+    for suf in _NUM_SUFFIXES:
+        if text.endswith(suf):
+            return suf
+    return ""
 
 
 def _span(a, b=None):
@@ -1169,10 +1179,10 @@ class Parser:
         t = self.peek()
         if t.kind == "INT":
             self.eat()
-            return A.IntLit(t.value, span=_span(t))
+            return A.IntLit(t.value, span=_span(t), suffix=_num_suffix(t.text))
         if t.kind == "FLOAT":
             self.eat()
-            return A.FloatLit(t.value, span=_span(t))
+            return A.FloatLit(t.value, span=_span(t), suffix=_num_suffix(t.text))
         if t.kind == "STR":
             self.eat()
             return A.StrLit(t.value, span=_span(t))

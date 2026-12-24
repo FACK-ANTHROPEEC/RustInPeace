@@ -3,8 +3,9 @@ adapters, macros, match/if/try and assignment."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Var, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple, mentions_typevar,
-    parse_format, slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
+    Var, array_parts, base, compat, fn_type_parts, is_float, is_fn_type, is_infer_var, is_int,
+    is_numeric, is_tuple, mentions_typevar, parse_format, slice_elem, split_args, subst_type,
+    tuple_elems, type_head, unknown,
 )
 
 
@@ -23,14 +24,28 @@ class ExprMixin:
                 self.check_return_borrow(e.expr, e.span)
             return "!"
         if isinstance(e, A.IntLit):
+            suf = getattr(e, "suffix", "")
+            if suf and is_int(suf):
+                return suf
+            if hint is not None:
+                hb = base(hint)
+                if is_int(hb):
+                    return hb
             if not (-(1 << 63) <= e.value <= (1 << 63) - 1):
                 raise CompileError(
                     "literal out of range for `i64`", span=e.span,
                     labels=[Label(e.span, "this integer literal is too large for `i64`", True)],
                     note="the `i64` range is -9223372036854775808..=9223372036854775807",
-                    help="this compiler has only one integer type; pick a smaller number")
+                    help="this compiler defaults unsuffixed integer literals to `i64`; pick a smaller number")
             return "i64"
         if isinstance(e, A.FloatLit):
+            suf = getattr(e, "suffix", "")
+            if suf and is_float(suf):
+                return suf
+            if hint is not None:
+                hb = base(hint)
+                if is_float(hb):
+                    return hb
             return "f64"
         if isinstance(e, A.StrLit):
             return "str"
@@ -63,15 +78,15 @@ class ExprMixin:
         if isinstance(e, A.StructLit):
             return self._check_struct_lit(e, hint)
         if isinstance(e, A.IfExpr):
-            return self._check_if(e)
+            return self._check_if(e, hint=hint)
         if isinstance(e, A.IfLetExpr):
             return self._check_if_let(e)
         if isinstance(e, A.BlockExpr):
-            return self.check_block(e.block)
+            return self.check_block(e.block, tail_hint=hint)
         if isinstance(e, A.TryExpr):
             return self._check_try(e)
         if isinstance(e, A.TupleLit):
-            return self._check_tuple(e)
+            return self._check_tuple(e, hint=hint)
         if isinstance(e, A.ArrayLit):
             return self._check_array(e, hint)
         if isinstance(e, A.MatchExpr):
@@ -81,15 +96,21 @@ class ExprMixin:
         if isinstance(e, A.Assign):
             return self._check_assign(e)
         if isinstance(e, A.Range):
+            st = et = None
             if e.start is not None:
                 st = base(self.check_expr(e.start))
-                if st != "i64":
+                if not is_int(st):
                     self.type_mismatch("i64", st, e.start.span)
             if e.end is not None:
-                et = base(self.check_expr(e.end))
-                if et != "i64":
+                et = base(self.check_expr(e.end, hint=st if (st and is_int(st)) else None))
+                if not is_int(et):
                     self.type_mismatch("i64", et, e.end.span)
-            return "Iter<i64>"
+            start_unsuffixed = isinstance(e.start, A.IntLit) and not getattr(e.start, "suffix", "")
+            end_unsuffixed = e.end is None or (isinstance(e.end, A.IntLit) and not getattr(e.end, "suffix", ""))
+            if start_unsuffixed and end_unsuffixed and e.end is None:
+                return f"Iter<{self.fresh_infer()}>"
+            rng_elem = st if (st and is_int(st) and (not isinstance(e.start, A.IntLit) or et is None)) else (et or "i64")
+            return f"Iter<{rng_elem}>"
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
 
     def _check_ident(self, e, hint=None):
@@ -168,8 +189,8 @@ class ExprMixin:
     def _check_unary(self, e, hint=None):
         op = e.op
         if op == "-":
-            t = base(self.check_expr(e.expr))
-            if t not in ("i64", "f64"):
+            t = base(self.check_expr(e.expr, hint=hint))
+            if not is_numeric(t):
                 self.type_mismatch("i64", t, e.expr.span)
             return t
         if op == "!":
@@ -236,24 +257,39 @@ class ExprMixin:
         ok = False
         if dst == "bool":
             ok = src == "bool"
-        elif dst == "f64":
-            ok = src in ("i64", "f64")
-        elif dst == "i64":
-            ok = src in ("i64", "f64", "bool", "char")
+        elif is_float(dst):
+            ok = is_numeric(src)
+        elif is_int(dst):
+            ok = is_numeric(src) or src in ("bool", "char")
         elif dst == "char":
-            ok = src in ("char", "u8", "i64")
+            ok = src in ("char", "u8")
         if not ok:
             raise CompileError(
                 f"cannot cast `{src}` as `{dst}`", code="E0605", span=e.span,
                 labels=[Label(e.span, f"non-primitive cast: `{src}` as `{dst}`", True)],
-                note="this compiler supports `as` casts between `i64`, `f64`, `bool` and `char` "
-                     "(numeric/bool/char to `i64`, `i64`/`f64` to `f64`, `u8`/`i64`/`char` to `char`, identity for `bool`)")
+                note="primitive `as` casts support numeric/bool/char -> int, numeric -> float, "
+                     "and `u8`/`char` -> `char`")
         return dst
 
     def _check_binary(self, e):
         op = e.op
         lt = base(self.check_expr(e.left))
-        rt = base(self.check_expr(e.right))
+        r_hint = lt if is_numeric(lt) else None
+        rt = base(self.check_expr(e.right, hint=r_hint))
+        if isinstance(e.left, A.IntLit) and not getattr(e.left, "suffix", "") and is_int(rt) and lt == "i64" and rt != "i64":
+            lt = rt
+            e.left.ty = rt
+        elif isinstance(e.left, A.FloatLit) and not getattr(e.left, "suffix", "") and is_float(rt) and lt == "f64" and rt != "f64":
+            lt = rt
+            e.left.ty = rt
+        elif isinstance(e.left, A.Ident) and is_int(rt) and lt != rt and getattr(self, "refine_int_lit_var", None):
+            if self.refine_int_lit_var(e.left.name, rt):
+                lt = rt
+                e.left.ty = rt
+        elif isinstance(e.right, A.Ident) and is_int(lt) and rt != lt and getattr(self, "refine_int_lit_var", None):
+            if self.refine_int_lit_var(e.right.name, lt):
+                rt = lt
+                e.right.ty = lt
         if op in ("+", "-", "*", "/", "%"):
             if op == "+" and lt in ("String", "str") and rt in ("String", "str"):
                 # `String + &str` consumes the left-hand String (and a String rhs)
@@ -262,13 +298,13 @@ class ExprMixin:
                 if rt == "String":
                     self.move_if_needed(e.right)
                 return "String"
-            if lt == rt and lt in self.cur_tbounds and lt not in ("i64", "f64"):
+            if lt == rt and lt in self.cur_tbounds and not is_numeric(lt):
                 raise CompileError(
                     f"cannot apply operator `{op}` to type parameter `{lt}` in this compiler",
                     code="E0369", span=e.span,
                     labels=[Label(e.left.span, f"`{lt}` is an unconstrained type parameter here", True)],
                     note="this compiler only knows the builtin bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`")
-            if lt == rt and lt in ("i64", "f64"):
+            if lt == rt and is_numeric(lt):
                 return lt
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("==", "!="):
@@ -276,7 +312,7 @@ class ExprMixin:
                 return "bool"
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("<", ">", "<=", ">="):
-            if lt == rt and (lt in ("i64", "f64", "char")
+            if lt == rt and (is_numeric(lt) or lt == "char"
                              or (lt in self.cur_tbounds and self.satisfies_bound(lt, "PartialOrd"))):
                 return "bool"
             if lt in ("str", "String") and rt in ("str", "String"):
@@ -329,12 +365,12 @@ class ExprMixin:
             rng = e.index
             if rng.start is not None:
                 st = base(self.check_expr(rng.start))
-                if st != "i64":
-                    self.type_mismatch("i64", st, rng.start.span)
+                if not is_int(st):
+                    self.type_mismatch("usize", st, rng.start.span)
             if rng.end is not None:
                 et = base(self.check_expr(rng.end))
-                if et != "i64":
-                    self.type_mismatch("i64", et, rng.end.span)
+                if not is_int(et):
+                    self.type_mismatch("usize", et, rng.end.span)
             if rt.startswith("Vec<") and rt.endswith(">"):
                 e.slice_kind = "vec"
                 return rt
@@ -350,18 +386,18 @@ class ExprMixin:
                 labels=[Label(e.span, f"`{rt}` cannot be sliced", True)])
         it = base(self.check_expr(e.index))
         if rt.startswith("Vec<") and rt.endswith(">"):
-            if it != "i64":
-                self.type_mismatch("i64", it, e.index.span)
+            if not is_int(it):
+                self.type_mismatch("usize", it, e.index.span)
             return rt[4:-1]
         ap = array_parts(rt)
         if ap is not None:
-            if it != "i64":
-                self.type_mismatch("i64", it, e.index.span)
+            if not is_int(it):
+                self.type_mismatch("usize", it, e.index.span)
             return ap[0]
         sl = slice_elem(rt)
         if sl is not None:
-            if it != "i64":
-                self.type_mismatch("i64", it, e.index.span)
+            if not is_int(it):
+                self.type_mismatch("usize", it, e.index.span)
             return sl
         raise CompileError(
             f"type `{rt}` cannot be indexed (only `Vec<T>`, arrays and slices support indexing in this compiler)",
@@ -386,9 +422,9 @@ class ExprMixin:
             pty = p.ty
             if pty is None and expected is not None:
                 cand = expected[i]
-                if cand and not unknown(cand):
+                if cand and (is_infer_var(cand) or not unknown(cand)):
                     pty = cand
-            if pty is None or unknown(pty):
+            if pty is None or (unknown(pty) and not is_infer_var(pty)):
                 shown = p.name if p.name else "_"
                 raise CompileError(
                     "type annotations needed", code="E0282", span=p.span,
@@ -560,10 +596,10 @@ class ExprMixin:
         if name == "enumerate":
             self._arity(0, args, e, "method `enumerate`")
             e.call_kind = "builtin"
-            return f"Iter<(i64,{elem})>"
+            return f"Iter<(usize,{elem})>"
         if name == "sum":
             self._arity(0, args, e, "method `sum`")
-            if elem not in ("i64", "f64"):
+            if not is_numeric(elem):
                 raise CompileError(
                     f"the trait `Sum` is not implemented for `{elem}`",
                     code="E0277", span=e.span,
@@ -638,8 +674,8 @@ class ExprMixin:
         if name in ("take", "skip"):
             self._arity(1, args, e, f"method `{name}`")
             n = base(self.check_expr(args[0]))
-            if n != "i64":
-                self.type_mismatch("i64", n, args[0].span)
+            if not is_int(n):
+                self.type_mismatch("usize", n, args[0].span)
             e.call_kind = "builtin"
             return it_t
         if name == "rev":
@@ -790,8 +826,8 @@ class ExprMixin:
                 vt = self.check_expr(e.args[0])
                 self.move_if_needed(e.args[0])
                 nt = base(self.check_expr(e.args[1]))
-                if nt != "i64":
-                    self.type_mismatch("i64", nt, e.args[1].span)
+                if not is_int(nt):
+                    self.type_mismatch("usize", nt, e.args[1].span)
                 return f"Vec<{vt}>"
             if not e.args:
                 return f"Vec<{self.fresh_infer()}>"
@@ -802,6 +838,13 @@ class ExprMixin:
                     self.type_mismatch(first, base(t), a.span)
             for a in e.args:
                 self.move_if_needed(a)
+            if (
+                self.borrow_target
+                and all(isinstance(a, A.IntLit) and not getattr(a, "suffix", "") for a in e.args)
+            ):
+                if not hasattr(self, "_int_lit_vecs"):
+                    self._int_lit_vecs = set()
+                self._int_lit_vecs.add(self.borrow_target)
             return f"Vec<{first}>"
         raise CompileError(f"cannot find macro `{name}!` in this scope", span=e.span)
 
@@ -879,12 +922,12 @@ class ExprMixin:
             f"`{kind}` and `else` have incompatible types", code="E0308", span=e.span,
             labels=[Label(then_span, f"expected `{base(then_t)}`, found `{base(els_t)}`", False)])
 
-    def _check_if(self, e):
+    def _check_if(self, e, hint=None):
         ct = base(self.check_expr(e.cond))
         if ct != "bool":
             self.type_mismatch("bool", ct, e.cond.span)
         snap = self.snapshot_moved()
-        then_t = self.check_block(e.then)
+        then_t = self.check_block(e.then, tail_hint=hint)
         then_snap = self.snapshot_moved()
         self.restore_moved(snap)
         if e.els is None:
@@ -896,7 +939,8 @@ class ExprMixin:
                             Label(e.span, "`if` expressions without `else` evaluate to `()`", False)],
                     help="add an `else` clause, or turn the tail expression into a statement with `;`")
             return "()"
-        els_t = self.check_block(e.els)
+        els_hint = hint if hint is not None else (then_t if then_t != "!" else None)
+        els_t = self.check_block(e.els, tail_hint=els_hint)
         els_snap = self.snapshot_moved()
         self.merge_moved(snap, then_snap, els_snap)
         return self._join_branches("if", then_t, e.then.span, els_t, e.els.span, e)
@@ -970,12 +1014,17 @@ class ExprMixin:
             labels=[Label(e.span, f"the `?` operator cannot be applied to type `{t}`", True)],
             note="this compiler only supports `?` on `Option<T>` and `Result<T, E>`")
 
-    def _check_tuple(self, e):
+    def _check_tuple(self, e, hint=None):
         if not e.items:
             return "()"
+        elem_hints = (
+            tuple_elems(base(hint))
+            if hint is not None and is_tuple(base(hint)) and len(tuple_elems(base(hint))) == len(e.items)
+            else [None] * len(e.items)
+        )
         ts = []
-        for it in e.items:
-            ts.append(self.check_expr(it))
+        for it, eh in zip(e.items, elem_hints):
+            ts.append(self.check_expr(it, hint=eh))
             self.move_if_needed(it)
         return "(" + ",".join(ts) + ")"
 
@@ -983,8 +1032,8 @@ class ExprMixin:
         if e.repeat:
             vt = self.check_expr(e.items[0])
             nt = base(self.check_expr(e.items[1]))
-            if nt != "i64":
-                self.type_mismatch("i64", nt, e.items[1].span)
+            if not is_int(nt):
+                self.type_mismatch("usize", nt, e.items[1].span)
             cnt = e.items[1]
             if isinstance(cnt, A.IntLit):
                 n = cnt.value
@@ -1094,10 +1143,20 @@ class ExprMixin:
 
     def _check_compound_rhs(self, e, target_ty, value):
         """Check the RHS of a compound assignment (`place op= value`)."""
-        vt = self.check_expr(value)
-        lt, rt = base(target_ty), base(vt)
+        lt = base(target_ty)
+        vt = self.check_expr(value, hint=lt if is_numeric(lt) else None)
+        rt = base(vt)
+        if (
+            lt != rt
+            and is_int(rt)
+            and isinstance(e.place, A.Ident)
+            and getattr(self, "refine_int_lit_var", None)
+            and self.refine_int_lit_var(e.place.name, rt)
+        ):
+            lt = rt
+            e.place.ty = rt
         if not ((e.op == "+" and lt in ("String", "str") and rt in ("String", "str"))
-                or (lt == rt and lt in ("i64", "f64"))):
+                or (lt == rt and is_numeric(lt))):
             self.type_mismatch(lt, rt, value.span)
         self.move_if_needed(value)
         return vt
@@ -1150,7 +1209,7 @@ class ExprMixin:
             prev_target = self.borrow_target
             self.borrow_target = place.name
             try:
-                vt = self.check_expr(value)
+                vt = self.check_expr(value, hint=var.type)
             finally:
                 self.borrow_target = prev_target
             if not compat(var.type, vt):
@@ -1207,8 +1266,8 @@ class ExprMixin:
                         f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this compiler)",
                         span=place.span)
                 elem = ap[0]
-            if it != "i64":
-                self.type_mismatch("i64", it, place.index.span)
+            if not is_int(it):
+                self.type_mismatch("usize", it, place.index.span)
             place.ty = elem
             root = place.recv
             while isinstance(root, (A.Field, A.Index)):

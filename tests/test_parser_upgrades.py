@@ -305,5 +305,20 @@ class RefPatternAndCfgAttrTests(unittest.TestCase):
         self.assertIsNone(p3.subpat)
 
 
+    def test_numeric_width_annotations_preserved(self):
+        prims = (
+            "i8", "i16", "i32", "i64", "i128", "isize",
+            "u8", "u16", "u32", "u64", "u128", "usize",
+            "f32", "f64",
+        )
+        for p in prims:
+            with self.subTest(prim=p):
+                prog = parse(f"fn f(x: {p}) -> {p} {{ let y: {p} = x; y }}")
+                fn = prog.items[0]
+                self.assertEqual(fn.params[0].ty, p)
+                self.assertEqual(fn.ret, p)
+                self.assertEqual(fn.body.stmts[0].ty, p)
+
+
 if __name__ == "__main__":
     unittest.main()

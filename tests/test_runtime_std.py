@@ -554,6 +554,39 @@ fn main() {
         self.assertEqual(sat(250 + 20, 8, False), 255)
         self.assertEqual(sat(5 - 20, 8, False), 0)
 
+    def test_wrap_and_sat_all_widths_and_cast_codegen(self):
+        from rustinpeace import ast_nodes as A
+        from rustinpeace.codegen import CodeGen
+
+        wrap = self.rt["_rp_wrap_int"]
+        sat = self.rt["_rp_sat_int"]
+        cases = [
+            (8, False, 0, 255),
+            (8, True, -128, 127),
+            (32, False, 0, (1 << 32) - 1),
+            (32, True, -(1 << 31), (1 << 31) - 1),
+            (64, False, 0, (1 << 64) - 1),
+            (64, True, -(1 << 63), (1 << 63) - 1),
+        ]
+        for bits, signed, lo, hi in cases:
+            self.assertEqual(wrap(hi + 1, bits, signed), lo)
+            self.assertEqual(wrap(lo - 1, bits, signed), hi)
+            self.assertEqual(sat(hi + 5, bits, signed), hi)
+            self.assertEqual(sat(lo - 5, bits, signed), lo)
+
+        cg = CodeGen(A.Program(items=[]), "<w13>")
+        expr = A.IntLit(300)
+        expr.ty = "i64"
+        cast_u8 = A.Cast(expr=expr, ty="u8")
+        self.assertEqual(cg.gen_cast(cast_u8), "_rp_wrap_int(300, 8, False)")
+        cast_i32 = A.Cast(expr=expr, ty="i32")
+        self.assertEqual(cg.gen_cast(cast_i32), "_rp_wrap_int(300, 32, True)")
+        fl = A.FloatLit(1.0)
+        fl.ty = "f32"
+        fr = A.FloatLit(0.0)
+        fr.ty = "f32"
+        self.assertEqual(cg.gen_binary(A.Binary(op="/", left=fl, right=fr)), "_rp_fdiv(1.0, 0.0)")
+
     def test_box_new_lowering_codegen(self):
         from rustinpeace import ast_nodes as A
         from rustinpeace.codegen import CodeGen

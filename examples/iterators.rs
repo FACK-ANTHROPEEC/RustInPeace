@@ -25,13 +25,13 @@ fn main() {
         println!("{}: {}", i, x);
     }
 
-    let indexed: Vec<(i64, i64)> = nums.iter().enumerate()
+    let indexed: Vec<(usize, i64)> = nums.iter().enumerate()
         .filter(|(i, _)| i % 2 == 0)
         .map(|(i, x)| (i, x * 10))
         .collect();
     println!("indexed = {:?}", indexed);
 
-    let weighted = nums.iter().enumerate().map(|(i, x)| i * x).sum();
+    let weighted: i64 = nums.iter().enumerate().map(|(i, x)| (i as i64) * x).sum();
     println!("weighted sum = {}", weighted);
 
     let k = 3;

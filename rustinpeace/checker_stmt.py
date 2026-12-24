@@ -3,8 +3,8 @@ from . import ast_nodes as A
 from . import types as _ir
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Borrow, InferCtx, Var, _format_compact, array_parts, base, compat, is_infer_var, is_tuple,
-    norm_unknown, slice_elem, subst_type, tuple_elems, type_head, unknown,
+    Borrow, InferCtx, Var, _format_compact, array_parts, base, compat, is_infer_var, is_int,
+    is_tuple, norm_unknown, slice_elem, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -19,6 +19,7 @@ class StmtMixin:
         self.closure_outer = []
         self.cur_tbounds = {tp.name: list(tp.bounds) for tp in (fn.tparams or [])}
         self.fn_vars = {}
+        self.int_lit_vars = {}
         self.infer = InferCtx()
         self.cur_allows = self.expand_allows(getattr(fn, "allows", None) or [])
         self_type = getattr(fn, "self_type", None)
@@ -35,6 +36,13 @@ class StmtMixin:
         try:
             tail_t = self.check_block(fn.body, tail_hint=ret_ty)
             if fn.body.tail is not None:
+                if isinstance(fn.body.tail, A.Ident) and is_int(ret_ty):
+                    if self.refine_int_lit_var(fn.body.tail.name, ret_ty):
+                        tail_t = ret_ty
+                    else:
+                        v = self.lookup(fn.body.tail.name)
+                        if v is not None:
+                            tail_t = self.resolve_ty(v.type)
                 if not compat(ret_ty, tail_t):
                     self.type_mismatch(ret_ty, base(tail_t), fn.body.tail.span)
             elif ret_ty == "()":
@@ -55,6 +63,7 @@ class StmtMixin:
                 self.cur_tbounds = {}
                 self.cur_ret = None
                 self.fn_vars = {}
+                self.int_lit_vars = {}
                 self.cur_allows = set()
 
     def block_diverges(self, block):
@@ -252,6 +261,23 @@ class StmtMixin:
         res = _walk(parsed)
         return t if res is parsed else _format_compact(res)
 
+    def refine_int_lit_var(self, name, new_ty):
+        """Refine a local variable initialized from an unsuffixed int literal."""
+        iv = getattr(self, "int_lit_vars", None)
+        if not iv:
+            return False
+        var = iv.get(name)
+        if var is None or not is_int(new_ty):
+            return False
+        var.type = new_ty
+        iv.pop(name, None)
+        return True
+
+    def _is_unsuffixed_int_lit(self, node):
+        return isinstance(node, A.IntLit) or (
+            isinstance(node, A.Unary) and node.op == "-" and isinstance(node.expr, A.IntLit)
+        )
+
     def check_let(self, s):
         hint = self._replace_wildcards(self.norm_type(s.ty)) if s.ty else None
         prev_target = self.borrow_target
@@ -311,6 +337,12 @@ class StmtMixin:
         self.move_if_needed(s.value)
         var = self.bind_var(s.name, t, s.mutable, s.span)
         self.scopes[-1][s.name] = var
+        iv = getattr(self, "int_lit_vars", None)
+        if iv is not None:
+            if hint is None and self._is_unsuffixed_int_lit(s.value):
+                iv[s.name] = var
+            else:
+                iv.pop(s.name, None)
 
     def _bind_let_pat(self, pat, t):
         if pat.items is None:
@@ -342,6 +374,9 @@ class StmtMixin:
                 self.type_mismatch(ret, "()", s.span)
             return
         t = self.check_expr(s.expr, hint=ret)
+        if isinstance(s.expr, A.Ident) and is_int(ret):
+            if self.refine_int_lit_var(s.expr.name, ret):
+                t = ret
         if not compat(ret, t):
             self.type_mismatch(ret, base(t), s.expr.span)
         self.move_if_needed(s.expr)
@@ -398,13 +433,29 @@ class StmtMixin:
                     code="E0277", span=it.span,
                     labels=[Label(it.span, "write both ends, e.g. `0..n`", True)],
                     note="this compiler's `for` loop lowers ranges to bounded `range(start, end)`")
-            a = self.check_expr(it.start)
-            b = self.check_expr(it.end)
-            if base(a) != "i64":
-                self.type_mismatch("i64", base(a), it.start.span)
-            if base(b) != "i64":
-                self.type_mismatch("i64", base(b), it.end.span)
-            elem = "i64"
+            def _is_int_lit(node):
+                return isinstance(node, A.IntLit) or (
+                    isinstance(node, A.Unary) and node.op == "-" and isinstance(node.expr, A.IntLit)
+                )
+
+            a_is_lit = _is_int_lit(it.start)
+            b_is_lit = _is_int_lit(it.end)
+            a = base(self.resolve_ty(self.check_expr(it.start)))
+            b = base(self.resolve_ty(self.check_expr(it.end)))
+            if not is_int(a):
+                self.type_mismatch("i64", a, it.start.span)
+            if not is_int(b):
+                self.type_mismatch("i64", b, it.end.span)
+            if a_is_lit and not b_is_lit:
+                elem = b
+                it.start.ty = b
+            elif b_is_lit and not a_is_lit:
+                elem = a
+                it.end.ty = a
+            elif a != b:
+                self.type_mismatch(a, b, it.end.span)
+            else:
+                elem = a
         elif isinstance(it, A.Unary) and it.op in ("&", "&mut"):
             inner = it.expr
             if isinstance(inner, A.Ident):

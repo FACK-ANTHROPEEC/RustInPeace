@@ -1,7 +1,7 @@
 """Pattern checking shared by let / for / match / if-let / while-let."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
-from .checker_types import Var, base, compat, split_args, subst_type, tuple_elems, type_head
+from .checker_types import Var, base, compat, is_int, split_args, subst_type, tuple_elems, type_head
 
 
 class PatternMixin:
@@ -106,9 +106,14 @@ class PatternMixin:
                 keys.extend(k)
             return refut, keys
         if isinstance(pat, A.PatLit):
-            exp = {"int": "i64", "str": "str", "char": "char", "bool": "bool"}[pat.kind]
-            if not compat(exp, st):
-                self.type_mismatch(exp, base(st), pat.span)
+            if pat.kind == "int":
+                bt = base(st)
+                if not (is_int(bt) or compat("i64", st)):
+                    self.type_mismatch("i64", bt, pat.span)
+            else:
+                exp = {"str": "str", "char": "char", "bool": "bool"}[pat.kind]
+                if not compat(exp, st):
+                    self.type_mismatch(exp, base(st), pat.span)
             if pat.kind == "bool":
                 return True, ["true" if pat.value else "false"]
             return True, [("lit", pat.kind, pat.value)]

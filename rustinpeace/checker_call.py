@@ -2,8 +2,8 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    array_parts, base, compat, fn_type_parts, is_fn_type, is_infer_var, mentions_typevar,
-    slice_elem, split_args, subst_type, type_head,
+    array_parts, base, compat, fn_type_parts, is_float, is_fn_type, is_infer_var, is_int,
+    is_numeric, mentions_typevar, slice_elem, split_args, subst_type, type_head,
 )
 
 
@@ -12,7 +12,7 @@ class CallMixin:
         resolved = self.resolve_ty(t)
         if resolved.startswith("Vec<") and resolved.endswith(">"):
             elem = self.resolve_ty(resolved[4:-1])
-            if elem in ("u8", "i64"):
+            if elem == "u8":
                 return True
             if is_infer_var(elem) or elem == "?":
                 self.unify_ty(elem, "u8")
@@ -139,7 +139,7 @@ class CallMixin:
             if full == ("std", "process", "exit"):
                 self._arity(1, args, e, "function `std::process::exit`")
                 t = base(self.check_expr(args[0]))
-                if t not in ("i64", "i32", "u8", "usize", "isize"):
+                if not is_int(t):
                     self.type_mismatch("i32", t, args[0].span)
                 e.call_kind = "process_exit"
                 return "!"
@@ -275,8 +275,8 @@ class CallMixin:
             if parts == ["Vec", "with_capacity"]:
                 self._arity(1, args, e, "function `Vec::with_capacity`")
                 t = base(self.check_expr(args[0]))
-                if t != "i64":
-                    self.type_mismatch("i64", t, args[0].span)
+                if not is_int(t):
+                    self.type_mismatch("usize", t, args[0].span)
                 e.call_kind = "vec_new"
                 return f"Vec<{self.fresh_infer()}>"
             if len(parts) == 2 and parts[0] in self.enums and parts[1] in self.enums[parts[0]]:
@@ -353,7 +353,7 @@ class CallMixin:
             t2 = base(self.check_expr(args[1]))
             if t1 != t2:
                 self.type_mismatch(t1, t2, args[1].span)
-            if t1 not in ("i64", "f64", "char", "str", "String"):
+            if not (is_numeric(t1) or t1 in ("char", "str", "String")):
                 self.type_mismatch("i64", t1, args[0].span)
             self.move_if_needed(args[0])
             self.move_if_needed(args[1])
@@ -371,7 +371,7 @@ class CallMixin:
         if path == ("std", "process", "exit"):
             self._arity(1, args, e, "function `std::process::exit`")
             t = base(self.check_expr(args[0]))
-            if t not in ("i64", "i32", "u8", "usize", "isize"):
+            if not is_int(t):
                 self.type_mismatch("i32", t, args[0].span)
             e.call_kind = "process_exit"
             return "!"
@@ -402,7 +402,42 @@ class CallMixin:
             t = self.check_expr(a, hint=pty)
             if not compat(pty, t):
                 bt = base(t)
-                if bt.startswith("Box<") and bt.endswith(">") and compat(pty, bt[4:-1]):
+                pbase = base(pty)
+                if is_infer_var(bt) and is_int(pbase):
+                    self.unify_ty(bt, pbase)
+                    t = pbase
+                elif (
+                    isinstance(a, A.Ident)
+                    and is_int(pbase)
+                    and (
+                        (getattr(self, "refine_int_lit_var", None) and self.refine_int_lit_var(a.name, pbase))
+                        or a.name in getattr(self, "_deferred_parse_vars", set())
+                    )
+                ):
+                    if a.name in getattr(self, "_deferred_parse_vars", set()):
+                        v = self.lookup(a.name)
+                        if v is not None:
+                            v.type = pbase
+                        self._deferred_parse_vars.discard(a.name)
+                    a.ty = pbase
+                    t = pbase
+                elif (
+                    isinstance(a, A.Unary)
+                    and a.op in ("&", "&mut")
+                    and isinstance(a.expr, A.Ident)
+                    and a.expr.name in getattr(self, "_int_lit_vecs", set())
+                    and slice_elem(pbase) is not None
+                    and is_int(slice_elem(pbase))
+                ):
+                    el = slice_elem(pbase)
+                    v = self.lookup(a.expr.name)
+                    if v is not None:
+                        v.type = f"Vec<{el}>"
+                    a.expr.ty = v.type
+                    a.ty = a.op + v.type
+                    t = a.ty
+                    self._int_lit_vecs.discard(a.expr.name)
+                elif bt.startswith("Box<") and bt.endswith(">") and compat(pty, bt[4:-1]):
                     pass
                 else:
                     self.type_mismatch(pty, bt, a.span)
@@ -488,8 +523,8 @@ class CallMixin:
                 self._arity(1, args, e, "method `nth`")
                 self.require_mut_borrow(recv)
                 it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                if not is_int(it):
+                    self.type_mismatch("usize", it, args[0].span)
                 e.call_kind = "builtin"
                 return f"Option<{elem}>"
             adapted = self._check_adapter(e, elem, hint=hint)
@@ -546,9 +581,25 @@ class CallMixin:
                 self.require_mut_borrow(recv)
                 t = self.resolve_ty(self.check_expr(args[0]))
                 rel = self.resolve_ty(elem)
+                int_lit_vars = getattr(self, "int_lit_vars", None) or set()
+                if (
+                    isinstance(args[0], A.Ident)
+                    and args[0].name in int_lit_vars
+                    and is_infer_var(rel)
+                ):
+                    if not hasattr(self, "_deferred_vec_lits"):
+                        self._deferred_vec_lits = {}
+                    if isinstance(recv, A.Ident):
+                        self._deferred_vec_lits.setdefault(recv.name, []).append(args[0].name)
+                    return "()"
                 if not compat(rel, t):
                     self.type_mismatch(rel, base(t), args[0].span)
                 self.unify_ty(rel, base(t))
+                if isinstance(recv, A.Ident) and is_int(base(t)):
+                    deferred = getattr(self, "_deferred_vec_lits", {}).pop(recv.name, [])
+                    for dn in deferred:
+                        if getattr(self, "refine_int_lit_var", None):
+                            self.refine_int_lit_var(dn, base(t))
                 self.move_if_needed(args[0])
                 return "()"
             if name == "len":
@@ -671,8 +722,8 @@ class CallMixin:
             if name == "split_at_mut":
                 self._arity(1, args, e, "method `split_at_mut`")
                 it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                if not is_int(it):
+                    self.type_mismatch("usize", it, args[0].span)
                 self.require_mut_borrow(recv)
                 e.call_kind = "builtin"
                 return f"(&mut [{sl}],&mut [{sl}])"
@@ -717,8 +768,8 @@ class CallMixin:
                 self._arity(1, args, e, "method `nth`")
                 self.require_mut_borrow(recv)
                 it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                if not is_int(it):
+                    self.type_mismatch("usize", it, args[0].span)
                 e.call_kind = "builtin"
                 return f"Option<{elem}>"
             if name == "clone":
@@ -838,7 +889,7 @@ class CallMixin:
             if name == "repeat":
                 self._arity(1, args, e, "method `repeat`")
                 t = base(self.check_expr(args[0]))
-                if t != "i64":
+                if not is_int(t):
                     self.type_mismatch("usize", t, args[0].span)
                 e.call_kind = "builtin"
                 return "String"
@@ -849,7 +900,7 @@ class CallMixin:
             if name == "bytes":
                 self._arity(0, args, e, "method `bytes`")
                 e.call_kind = "builtin"
-                return "Iter<i64>"
+                return "Iter<u8>"
             self.no_method(name, rt, e.span)
 
         if rt == "char":
@@ -869,7 +920,7 @@ class CallMixin:
             if name == "to_digit":
                 self._arity(1, args, e, "method `to_digit`")
                 t = base(self.check_expr(args[0]))
-                if t != "i64":
+                if not is_int(t):
                     self.type_mismatch("u32", t, args[0].span)
                 e.call_kind = "builtin"
                 return "Option<i64>"
@@ -1070,46 +1121,46 @@ class CallMixin:
                 return "bool"
             self.no_method(name, rt, e.span)
 
-        if rt == "i64":
+        if is_int(rt):
             if name == "abs":
                 self._arity(0, args, e, "method `abs`")
                 e.call_kind = "builtin"
-                return "i64"
+                return rt
             if name in ("min", "max"):
                 self._arity(1, args, e, f"method `{name}`")
-                it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                it = base(self.check_expr(args[0], hint=rt))
+                if it != rt:
+                    self.type_mismatch(rt, it, args[0].span)
                 e.call_kind = "builtin"
-                return "i64"
+                return rt
             if name == "pow":
                 self._arity(1, args, e, "method `pow`")
                 it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                if not is_int(it):
+                    self.type_mismatch("u32", it, args[0].span)
                 e.call_kind = "builtin"
-                return "i64"
+                return rt
             if name in ("wrapping_add", "wrapping_sub", "wrapping_mul",
                         "saturating_add", "saturating_sub"):
                 self._arity(1, args, e, f"method `{name}`")
-                it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                it = base(self.check_expr(args[0], hint=rt))
+                if it != rt:
+                    self.type_mismatch(rt, it, args[0].span)
                 e.call_kind = "builtin"
-                return "i64"
-        if rt == "f64":
+                return rt
+        if is_float(rt):
             if name in ("sqrt", "abs", "floor", "ceil", "round"):
                 self._arity(0, args, e, f"method `{name}`")
                 e.call_kind = "builtin"
-                return "f64"
+                return rt
             if name == "powi":
                 self._arity(1, args, e, "method `powi`")
                 it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                if not is_int(it):
+                    self.type_mismatch("i32", it, args[0].span)
                 e.call_kind = "builtin"
-                return "f64"
-        if rt in ("i64", "f64", "bool"):
+                return rt
+        if is_numeric(rt) or rt == "bool":
             if name == "to_string":
                 self._arity(0, args, e, "method `to_string`")
                 e.call_kind = "builtin"
@@ -1127,9 +1178,20 @@ class CallMixin:
                 return inner
             if name == "unwrap_or":
                 self._arity(1, args, e, "method `unwrap_or`")
-                t = self.check_expr(args[0])
+                t = self.check_expr(args[0], hint=inner)
                 if not compat(inner, t):
                     self.type_mismatch(inner, base(t), args[0].span)
+                if (
+                    self.borrow_target
+                    and isinstance(args[0], A.IntLit)
+                    and not getattr(args[0], "suffix", "")
+                    and inner == "i64"
+                    and isinstance(recv, A.MethodCall)
+                    and recv.name == "and_then"
+                ):
+                    if not hasattr(self, "_deferred_parse_vars"):
+                        self._deferred_parse_vars = set()
+                    self._deferred_parse_vars.add(self.borrow_target)
                 self.move_if_needed(args[0])
                 return inner
             if name == "unwrap_or_else":
@@ -1192,8 +1254,8 @@ class CallMixin:
             if name == "nth":
                 self._arity(1, args, e, "method `nth`")
                 it = base(self.check_expr(args[0]))
-                if it != "i64":
-                    self.type_mismatch("i64", it, args[0].span)
+                if not is_int(it):
+                    self.type_mismatch("usize", it, args[0].span)
                 e.call_kind = "builtin"
                 return "Option<OsString>"
             self.no_method(name, rt, e.span)
@@ -1221,7 +1283,7 @@ class CallMixin:
                 return ok_t
             if name == "unwrap_or":
                 self._arity(1, args, e, "method `unwrap_or`")
-                t = self.check_expr(args[0])
+                t = self.check_expr(args[0], hint=ok_t)
                 if not compat(ok_t, t):
                     self.type_mismatch(ok_t, base(t), args[0].span)
                 self.move_if_needed(args[0])

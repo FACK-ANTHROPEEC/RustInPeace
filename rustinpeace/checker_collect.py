@@ -8,9 +8,9 @@ from . import ast_nodes as A
 from . import checker_types as _ct
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple,
-    mentions_typevar, normalize_type_alias, slice_elem, split_args, subst_assoc, subst_type, tuple_elems,
-    type_head, unknown,
+    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_float,
+    is_fn_type, is_int, is_numeric, is_tuple, mentions_typevar, normalize_type_alias, slice_elem,
+    split_args, subst_assoc, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -114,9 +114,9 @@ class CollectMixin:
             raise CompileError(f"unsupported operator `{e.op}` in a const expression", span=e.span)
         if isinstance(e, A.Cast):
             v = self._eval_const(e.expr)
-            if e.ty == "f64":
+            if is_float(e.ty):
                 return float(v)
-            if e.ty == "i64":
+            if is_int(e.ty):
                 return int(v)
             return v
         if isinstance(e, A.Binary):
@@ -151,9 +151,9 @@ class CollectMixin:
             span=getattr(e, "span", None))
 
     def _const_type_ok(self, ty, value):
-        if ty == "f64":
+        if is_float(ty):
             return isinstance(value, (int, float)) and not isinstance(value, bool)
-        if ty == "i64":
+        if is_int(ty):
             return isinstance(value, int) and not isinstance(value, bool)
         if ty == "bool":
             return isinstance(value, bool)
@@ -184,7 +184,7 @@ class CollectMixin:
                         "mismatched types", code="E0308", span=item.span,
                         labels=[Label(item.span, f"expected `{ty}`, found a different constant type", True)]))
                     continue
-                if ty == "f64":
+                if is_float(ty):
                     val = float(val)
                 try:
                     if item.name in self.consts or item.name in self.statics:
@@ -704,11 +704,11 @@ class CollectMixin:
         if bound == "Clone":
             return True
         if bound == "PartialOrd":
-            return ty in ("i64", "f64", "char", "str", "String")
+            return is_numeric(ty) or ty in ("char", "str", "String")
         if bound in ("Ord", "Eq"):
-            return ty in ("i64", "char", "str", "String")
+            return is_int(ty) or ty in ("char", "str", "String")
         if bound == "PartialEq":
-            return ty in ("i64", "f64", "char", "str", "String", "bool")
+            return is_numeric(ty) or ty in ("char", "str", "String", "bool")
         if bound in ("Display", "Hash"):
             fn = getattr(_ct, "satisfies_builtin_trait", None)
             if fn is not None:
