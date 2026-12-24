@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 158 tests, ~3 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 159 tests, ~3 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -356,8 +356,7 @@ Language / checker:
   Mutable scalar references (`&mut i64` etc.) are boxed and write back after calls; they do
   not alias through struct fields or returned references (`&mut` escaping a function is still
   only supported for slices/large values passed by shared Python object).
-- Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
-  iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
+- Strings and chars: `split` returns a lazy `Iter<str>` like Rust; `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
   (`"a"`, not `'a'`) because both are Python `str` at runtime.
 - Format strings: positional `{}`, `{:?}`, `{:.N}`, inline captures `{x}` /
@@ -382,8 +381,7 @@ Language / checker:
   take two values of the same orderable type (`i64`/`f64`/`char`/`str`/`String`),
   `Vec::from` only accepts another `Vec` (deep copy). `assert!` / `assert_eq!` / `assert_ne!`
   take either no message or a string-literal message with format args. The built-in
-  `Iterator` trait is always in scope (no `use std::iter::Iterator` needed); `split` returns
-  a `Vec<str>`, not an iterator; `matches!` accepts patterns only (no guards, consistent
+  `Iterator` trait is always in scope (no `use std::iter::Iterator` needed); `matches!` accepts patterns only (no guards, consistent
   with std); `eprintln!`/`eprint!` write to stderr.
 
 ## 6. Roadmap
@@ -531,12 +529,14 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   float literals (`0.`), Rust `f64` `Display` (`0` instead of `0.0`; exponent-expanded otherwise),
   `std::fs::File` / `std::io::Read` mini-std imports, `File::open`, `read_to_end(&mut Vec<u8>)`,
   `String::from_utf8`.
-- Third Rosetta batch: `run-length-encoding.rs`, `look-and-say-sequence.rs` compile unmodified and
+- Third Rosetta batch: `run-length-encoding.rs`, `look-and-say-sequence.rs`, `tokenize-a-string.rs`
+  compile unmodified and
   match `rustc 1.98.1`. Added: numeric literal suffixes (`0usize`, `1u8`, `2.5f64`), tuple field access
   (`x.1`), match ergonomics through `&mut` references (tuple destructuring binds `&mut` fields),
   `Vec::new()` deferred element type, `[T]` slice indexing/iteration (`&seq[1..]`), `for x in &slice`,
   `String::new`, `str::repeat`, `char::is_ascii_digit` / `to_digit`, `Option::expect`,
-  `Iterator::chain` / `scan` / `std::iter::once`, `.map(Some)`, and `collect()` into `String`.
+  `Iterator::chain` / `scan` / `std::iter::once`, `.map(Some)`, `collect()` into `String`,
+  and `split(...)` returning a lazy `Iter<str>` (`Vec<&str>::join` works too).
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 

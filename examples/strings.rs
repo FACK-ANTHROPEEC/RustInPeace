@@ -31,7 +31,7 @@ fn main() {
     line.push('!');
     println!("line = {line}, len = {}", line.len());
 
-    let parts = line.split(",");
+    let parts: Vec<&str> = line.split(",").collect();
     println!("parts = {parts:?}");
     for p in parts {
         println!("part: {p}");

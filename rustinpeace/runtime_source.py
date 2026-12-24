@@ -330,7 +330,7 @@ def _rp_split(s, sep, loc=None):
     sep = _rp_to_string(sep)
     if sep == "":
         _rp_panic("cannot split by an empty separator in this compiler", loc)
-    return s.split(sep)
+    return _RpListIter(s.split(sep))
 
 
 def _rp_parse_i64(s):

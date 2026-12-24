@@ -391,7 +391,7 @@ class CallMixin:
                 self._arity(0, args, e, "method `iter`")
                 e.call_kind = "builtin"
                 return f"Iter<{elem}>"
-            if name == "join" and elem in ("String", "str"):
+            if name == "join" and base(elem) in ("String", "str"):
                 self._arity(1, args, e, "method `join`")
                 t = base(self.check_expr(args[0]))
                 if t not in ("str", "String"):
@@ -531,7 +531,7 @@ class CallMixin:
                 if t not in ("str", "String", "char"):
                     self.type_mismatch("&str", t, args[0].span)
                 e.call_kind = "builtin"
-                return "Vec<str>"
+                return "Iter<str>"
             if name == "matches":
                 self._arity(1, args, e, "method `matches`")
                 t = base(self.check_expr(args[0]))

@@ -106,7 +106,7 @@ python -m rustinpeace run examples/fib.rs
 python -m rustinpeace run path/to/crate/        # Cargo dir: src/main.rs + mod files
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 158 tests, all passing (slowly)
+python -m unittest discover -s tests           # 159 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -245,7 +245,7 @@ tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns, tu
 slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` and `&s[1..3]` on strings
 (slices are copies; single-index reads/writes and slices panic with Rust-ish messages when out of bounds) ·
 `String` (`String::from`, `push_str`, `push(char)`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`,
-`trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split`, `matches`, `replace`, `parse`) ·
+`trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split` → `Iter<str>`, `matches`, `replace`, `parse`) ·
 `char` literals (`'a'`, `'\n'`, `'\''` …), `chars()` yields `char`, pattern literals like `'0' | '1'` ·
 closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|` / `|&x|` / `&(a, b)` patterns, block bodies, zero-arg `|| ...`,
 `fn(i64) -> i64` types (closures stored in variables, called, passed to functions) ·
@@ -333,8 +333,8 @@ no `Trait::method` UFCS disambiguation). At runtime trait impl methods are attac
 `_rp_t...` class attributes, so the "static dispatch" genuinely is Python's dynamic lookup.
 
 Iterator chains are lazy pull-based Python iterators (`_RpListIter`, `_RpMap`, `_RpFilter`,
-`_RpTake`, `_RpSkip`, `_RpRev`, `_RpEnumerate`); `rev` materializes its input, and `split` still
-returns a `Vec<str>` directly. Closures capture variables by Python reference (a later
+`_RpTake`, `_RpSkip`, `_RpRev`, `_RpEnumerate`); `rev` materializes its input, and `split`
+returns a lazy `Iter<str>` (call `.collect()` for a `Vec`). Closures capture variables by Python reference (a later
 reassignment is visible to an already-created closure; `move` closures are not modelled).
 `&mut &mut T` parameters are boxed and written back after the call; scalar `&mut i64` /
 `&mut f64` / `&mut bool` parameters are boxed too, `&mut r` reborrows without adding a layer, and

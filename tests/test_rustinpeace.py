@@ -325,6 +325,11 @@ class CorpusRosettaCodeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["3", "2"])
 
+    def test_tokenize_a_string(self):
+        r = run_cli("run", "corpus/rosettacode/tokenize-a-string.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["Hello.How.Are.You.Today"])
+
     def test_look_and_say_sequence(self):
         r = run_cli("run", "corpus/rosettacode/look-and-say-sequence.rs")
         self.assertEqual(r.returncode, 0, msg=r.stderr)
