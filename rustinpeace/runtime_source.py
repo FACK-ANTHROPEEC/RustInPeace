@@ -79,6 +79,8 @@ def _rp_debug(val):
     if isinstance(val, tuple):
         inner = ", ".join(_rp_debug(x) for x in val)
         return "(" + inner + ("," if len(val) == 1 else "") + ")"
+    if isinstance(val, dict):
+        return "{" + ", ".join(f"{_rp_debug(k)}: {_rp_debug(v)}" for k, v in val.items()) + "}"
     if isinstance(val, (_RpSome, _RpOk, _RpErr)):
         return repr(val)
     return repr(val)
@@ -749,6 +751,40 @@ def _rp_collect(it):
 
 def _rp_collect_string(it):
     return "".join(_rp_to_string(x) for x in it)
+
+
+class _RpZip(_RpIterBase):
+    __slots__ = ("_a", "_b")
+
+    def __init__(self, a, b):
+        self._a = iter(a)
+        self._b = iter(b)
+
+    def __next__(self):
+        return (next(self._a), next(self._b))
+
+
+def _rp_zip(a, b):
+    return _RpZip(a, b)
+
+
+def _rp_collect_map(it):
+    return {k: v for k, v in it}
+
+
+def _rp_iabs(x, loc=None):
+    if _RP_OVERFLOW and x == -(1 << 63):
+        _rp_panic("attempt to negate with overflow", loc)
+    return _rp_wrap_i64(abs(x))
+
+
+def _rp_ipow(x, exp, loc=None):
+    if exp < 0:
+        _rp_panic("negative exponent in integer pow", loc)
+    res = x ** exp
+    if _RP_OVERFLOW and (res < -(1 << 63) or res > (1 << 63) - 1):
+        _rp_panic("attempt to multiply with overflow", loc)
+    return _rp_wrap_i64(res)
 
 
 def _rp_join(seq, sep):

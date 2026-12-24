@@ -1358,6 +1358,20 @@ class ErrorsTest(unittest.TestCase):
             "fn main() { let v = Vec::new(); }",
             "E0282")
 
+    def test_i64_methods_and_hash_from_two_arrays(self):
+        r = self.run_source(
+            "fn main() {\n"
+            "    let x: i64 = -42;\n"
+            '    println!("{} {} {} {}", x.abs(), x.min(0), x.max(0), 2i64.pow(10));\n'
+            "}\n"
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "42 -42 0 1024")
+        import ast
+        r2 = run_cli("run", str(ROOT / "corpus" / "rosettacode" / "hash-from-two-arrays.rs"))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(ast.literal_eval(r2.stdout.strip()), {"a": 1, "b": 2, "c": 3})
+
 
 class CliTest(unittest.TestCase):
     def test_version(self):

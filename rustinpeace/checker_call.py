@@ -296,6 +296,18 @@ class CallMixin:
         if not e.turbofish:
             return actual
         declared = self.norm_type(e.turbofish[0])
+        dh, dargs = type_head(declared)
+        if dh in self.uses:
+            self.used_imports.add(dh)
+        # Replace `_` wildcard placeholders with `?` so `HashMap<_, _>` unifies with `HashMap<K, V>`.
+        dh, dargs = type_head(declared)
+        if dargs is not None and any(a.strip() == "_" for a in dargs):
+            pat = dh + "<" + ",".join("?" if a.strip() == "_" else a for a in dargs) + ">"
+            if not compat(pat, base(actual)):
+                self.type_mismatch(declared, base(actual), e.span)
+            return actual
+        if declared == "_":
+            return actual
         if not compat(declared, base(actual)):
             self.type_mismatch(declared, base(actual), e.span)
         return declared
@@ -625,6 +637,25 @@ class CallMixin:
                 return "Result<i64,String>"
             self.no_method(name, rt, e.span)
 
+        if rt == "i64":
+            if name == "abs":
+                self._arity(0, args, e, "method `abs`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name in ("min", "max"):
+                self._arity(1, args, e, f"method `{name}`")
+                it = base(self.check_expr(args[0]))
+                if it != "i64":
+                    self.type_mismatch("i64", it, args[0].span)
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "pow":
+                self._arity(1, args, e, "method `pow`")
+                it = base(self.check_expr(args[0]))
+                if it != "i64":
+                    self.type_mismatch("i64", it, args[0].span)
+                e.call_kind = "builtin"
+                return "i64"
         if rt == "f64":
             if name in ("sqrt", "abs", "floor", "ceil", "round"):
                 self._arity(0, args, e, f"method `{name}`")

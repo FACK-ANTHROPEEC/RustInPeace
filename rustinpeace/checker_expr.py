@@ -3,8 +3,8 @@ adapters, macros, match/if/try and assignment."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Var, array_parts, base, compat, fn_type_parts, is_fn_type, mentions_typevar, parse_format,
-    slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
+    Var, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple, mentions_typevar,
+    parse_format, slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -476,6 +476,16 @@ class ExprMixin:
                 self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)
             e.call_kind = "builtin"
             return it_t
+        if name == "zip":
+            self._arity(1, args, e, "method `zip`")
+            ot = base(self.check_expr(args[0]))
+            if not (ot.startswith("Iter<") and ot.endswith(">")):
+                raise CompileError(
+                    f"the method `zip` expects an iterator, found `{ot}`",
+                    code="E0277", span=args[0].span)
+            oel = ot[5:-1]
+            e.call_kind = "builtin"
+            return f"Iter<({elem},{oel})>"
         if name == "scan":
             self._arity(2, args, e, "method `scan`")
             init_t = base(self.check_expr(args[0]))
@@ -522,8 +532,14 @@ class ExprMixin:
                 helper = self.resolve_from_iter(target, elem)
                 if helper is not None:
                     e.from_iter_fn = helper
-                    if type_head(target)[0] == "Vec":
+                    thead, _ = type_head(target)
+                    if thead == "Vec":
                         return f"Vec<{elem}>"
+                    if thead in ("HashMap", "BTreeMap"):
+                        if not is_tuple(elem) or len(tuple_elems(elem)) != 2:
+                            self.type_mismatch("(K,V)", elem, e.span)
+                        k_ty, v_ty = tuple_elems(elem)
+                        return f"{thead}<{base(k_ty)},{base(v_ty)}>"
                     return target
             e.from_iter_fn = self.resolve_from_iter(f"Vec<{elem}>", elem)
             return f"Vec<{elem}>"

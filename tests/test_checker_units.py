@@ -140,7 +140,10 @@ class CheckerSplitTests(unittest.TestCase):
             self.assertIn(name, Checker.__dict__)
         self.assertEqual(CollectMixin.MINI_STD, {
             ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "vec", "Vec"),
-            ("std", "fs", "File"), ("std", "io", "Read")})
+            ("std", "fs", "File"), ("std", "io", "Read"),
+            ("std", "collections", "HashMap"), ("std", "collections", "BTreeMap"),
+            ("std", "collections", "hash_map", "HashMap"),
+            ("std", "collections", "btree_map", "BTreeMap")})
         self.assertTrue(hasattr(Checker, "MINI_STD"))
 
     def test_subst_assoc(self):

@@ -1179,7 +1179,13 @@ class CodeGen:
         if name == "sqrt":
             return f"_rp_fsqrt({rcv()})"
         if name == "abs":
+            if base(getattr(e.recv, "ty", "")) == "i64":
+                return f"_rp_iabs({rcv()}, {self.loc(e)})"
             return f"_rp_fabs({rcv()})"
+        if name == "pow":
+            return f"_rp_ipow({rcv()}, {args}, {self.loc(e)})"
+        if name in ("min", "max") and base(getattr(e.recv, "ty", "")) == "i64":
+            return f"{name}({rcv()}, {args})"
         if name == "floor":
             return f"_rp_math.floor({rcv()})"
         if name == "ceil":
@@ -1213,7 +1219,7 @@ class CodeGen:
             "fold": "_rp_fold", "enumerate": "_rp_enumerate",
             "sum": "_rp_sum", "collect": "_rp_collect", "count": "_rp_count",
             "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
-            "chain": "_rp_chain", "scan": "_rp_scan",
+            "chain": "_rp_chain", "scan": "_rp_scan", "zip": "_rp_zip",
         }
         if name == "collect" and getattr(e, "from_iter_fn", None):
             return f"{e.from_iter_fn}({rcv()})"

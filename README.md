@@ -106,7 +106,7 @@ python -m rustinpeace run examples/fib.rs
 python -m rustinpeace run path/to/crate/        # Cargo dir: src/main.rs + mod files
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 161 tests, all passing (slowly)
+python -m unittest discover -s tests           # 168 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -121,7 +121,7 @@ python -m rustinpeace run -O <file.rs>   # run with CPython -OO ("optimizations"
 python -m rustinpeace --emit tokens <file.rs>   # token stream dump
 python -m rustinpeace --emit ast <file.rs>      # AST dump
 python -m rustinpeace explain E0382     # explain an error code
-python -m rustinpeace --version          # rustinpeace 0.5.0 (blazingly slow)
+python -m rustinpeace --version          # rustinpeace 0.6.0 (blazingly slow)
 ```
 
 ## The borrow checker (yes, really)
@@ -386,7 +386,7 @@ Try it: `python -m rustinpeace build examples/fib.rs && head -50 target/debug/fi
 
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for architecture notes, how to
 add a language feature, the honest list of limitations, and the roadmap
-(v0.2.0 → v0.5.0).
+(v0.2.0 → v0.6.0).
 
 ## FAQ
 

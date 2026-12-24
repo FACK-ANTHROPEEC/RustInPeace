@@ -71,6 +71,8 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             ("String", "char"): "_rp_collect_string",
             ("String", "String"): "_rp_collect_string",
             ("String", "str"): "_rp_collect_string",
+            ("HashMap", None): "_rp_collect_map",
+            ("BTreeMap", None): "_rp_collect_map",
         }
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.uses = {}             # local name -> full path tuple (mini-std imports)

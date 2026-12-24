@@ -17,6 +17,10 @@ class CollectMixin:
         ("std", "cmp", "max"), ("std", "cmp", "min"),
         ("std", "vec", "Vec"),
         ("std", "fs", "File"), ("std", "io", "Read"),
+        ("std", "collections", "HashMap"),
+        ("std", "collections", "BTreeMap"),
+        ("std", "collections", "hash_map", "HashMap"),
+        ("std", "collections", "btree_map", "BTreeMap"),
     }
 
     # ------------------------------------------------------ const / static
@@ -307,7 +311,7 @@ class CollectMixin:
             raise CompileError(
                 f"unresolved import `{'::'.join(path)}`", code="E0432", span=item.span,
                 labels=[Label(item.span, "no such item in this compiler's mini-std", True)],
-                note="the mini-std only knows `std::cmp::max`, `std::cmp::min`, `std::vec::Vec`, `std::fs::File` and `std::io::Read`")
+                note="the mini-std only knows `std::cmp::{max,min}`, `std::vec::Vec`, `std::collections::{HashMap,BTreeMap}`, `std::fs::File` and `std::io::Read`")
         if path == ("std", "vec", "Vec"):
             local = item.alias or "Vec"
         else:

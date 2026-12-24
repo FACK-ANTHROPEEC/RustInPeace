@@ -4,7 +4,7 @@ This is the developer-facing document: how the compiler is put together, how to 
 language feature to it, what it deliberately does *not* do yet, and the ordered
 plan for expanding it toward the full language.
 
-Status line: `rustinpeace 0.5.0` — Rust subset → Python source → CPython.
+Status line: `rustinpeace 0.6.0` — Rust subset → Python source → CPython.
 Everything here is stdlib-only Python. The v0.2.0 (P0), v0.3.0 (P1) and v0.4.0 (P2) roadmap items,
 the release/outreach work, and the v0.5.0 "Rust-ness hardening" items are implemented, and CI runs
 the suite on every push.
@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 161 tests, ~3 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 168 tests, ~30s on modern Python
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -265,7 +265,7 @@ Worked recipe — the same order every time:
 8. **Docs**: update the Supported subset / Not supported lists in `README.md`
    and tick the item in §6 below.
 
-## 5. Known limitations (honest list, 0.5.0)
+## 5. Known limitations (honest list, 0.6.0)
 
 Language / checker:
 
@@ -425,7 +425,7 @@ Item 9: `examples/nll.rs`; tests cover last-use acceptance, unused-borrow accept
 `borrow_fail.rs` still rejected, and `let s = r;` carrying the borrow.
 
 Item 10: closures (`|x| x * 2`, typed, pattern params, block bodies, `|| ...`,
-`fn(...)->...` types) and eager iterator adapters (`map`, `filter`, `enumerate`,
+`fn(...)->...` types) and lazy iterator adapters (`map`, `filter`, `enumerate`,
 `sum`, `collect`, `count`, `take`, `skip`, `rev`) on `Iter<T>` / `Chars`, plus
 `for (i, x) in ...` destructuring. `examples/iterators.rs`.
 

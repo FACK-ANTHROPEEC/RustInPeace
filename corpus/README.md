@@ -59,6 +59,7 @@ Source: <https://github.com/acmeism/RosettaCodeData> (`Task/<task>/Rust/*.rs`).
 | `rosettacode/tokenize-a-string.rs` | Tokenize a string (task `Tokenize-a-string`) | compiles unmodified; stdout matches `rustc 1.98.1` |
 | `rosettacode/happy-numbers.rs` | Happy numbers (task `Happy-numbers`) | compiles unmodified; stdout matches `rustc 1.98.1` |
 | `rosettacode/sum-digits-of-an-integer.rs` | Sum digits of an integer (task `Sum-digits-of-an-integer`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/hash-from-two-arrays.rs` | Hash from two arrays (task `Hash-from-two-arrays`) | compiles unmodified; zero warnings; dict contents match `rustc 1.98.1` |
 
 Reference outputs (rustc 1.98.1):
 
