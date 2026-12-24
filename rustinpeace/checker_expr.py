@@ -492,14 +492,22 @@ class ExprMixin:
             self.move_if_needed(args[0])
             e.call_kind = "builtin"
             return acc_ty
+        def unwrap_iter_elem(ty):
+            if ty == "Chars":
+                return "char"
+            for prefix in ("Iter<", "Once<", "IntoIter<", "vec::IntoIter<", "std::vec::IntoIter<"):
+                if ty.startswith(prefix) and ty.endswith(">"):
+                    return ty[len(prefix):-1]
+            return None
+
         if name == "chain":
             self._arity(1, args, e, "method `chain`")
             ot = base(self.resolve_ty(self.check_expr(args[0])))
-            if not (ot.startswith("Iter<") and ot.endswith(">")):
+            oel = unwrap_iter_elem(ot)
+            if oel is None:
                 raise CompileError(
                     f"the method `chain` expects an iterator, found `{ot}`",
                     code="E0277", span=args[0].span)
-            oel = ot[5:-1]
             if not (compat(elem, oel) or compat(oel, elem)
                     or "?" in oel or "?" in elem):
                 self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)
@@ -508,11 +516,11 @@ class ExprMixin:
         if name == "zip":
             self._arity(1, args, e, "method `zip`")
             ot = base(self.resolve_ty(self.check_expr(args[0])))
-            if not (ot.startswith("Iter<") and ot.endswith(">")):
+            oel = unwrap_iter_elem(ot)
+            if oel is None:
                 raise CompileError(
                     f"the method `zip` expects an iterator, found `{ot}`",
                     code="E0277", span=args[0].span)
-            oel = ot[5:-1]
             e.call_kind = "builtin"
             return f"Iter<({elem},{oel})>"
         if name == "scan":
@@ -600,11 +608,11 @@ class ExprMixin:
         if name == "eq":
             self._arity(1, args, e, "method `eq`")
             ot = base(self.resolve_ty(self.check_expr(args[0])))
-            if not (ot.startswith("Iter<") and ot.endswith(">")):
+            oel = unwrap_iter_elem(ot)
+            if oel is None:
                 raise CompileError(
                     f"the method `eq` expects an iterator, found `{ot}`",
                     code="E0277", span=args[0].span)
-            oel = ot[5:-1]
             if not (compat(elem, oel) or compat(oel, elem)
                     or "?" in oel or "?" in elem):
                 self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)

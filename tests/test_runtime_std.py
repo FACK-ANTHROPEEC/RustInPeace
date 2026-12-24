@@ -566,6 +566,53 @@ fn main() {
         unwrap_call.call_kind = "box_into_inner"
         self.assertEqual(cg.gen_call(unwrap_call), "7")
 
+    def test_iter_once_and_mem_swap_and_at_pattern(self):
+        from rustinpeace import ast_nodes as A
+        from rustinpeace.codegen import CodeGen
+
+        it = self.rt["_rp_iter_once"](99)
+        self.assertIsInstance(it, self.rt["_RpIterBase"])
+        self.assertEqual(it.next().value, 99)
+        self.assertIsNone(it.next())
+        self.assertEqual(list(self.rt["_rp_iter_once"]("x")), ["x"])
+
+        prog = A.Program(items=[])
+        cg = CodeGen(prog, "<w11>")
+        cg.push_scope()
+        cg.declare("a")
+        cg.declare("b")
+        cg.declare("self")
+        swap_locals = A.Call(
+            callee=A.Path(parts=["mem", "swap"]),
+            args=[A.Unary("&mut", A.Ident("a")), A.Unary("&mut", A.Ident("b"))],
+        )
+        swap_locals.call_kind = "mem_swap"
+        self.assertEqual(cg.gen_call(swap_locals), "None")
+        self.assertIn("a = b", "\n".join(cg.lines))
+
+        idx_place = A.Index(
+            recv=A.Field(recv=A.Ident("self"), name="stack"),
+            index=A.IntLit(0),
+        )
+        field_place = A.Field(recv=A.Ident("self"), name="curr")
+        cg.lines.clear()
+        swap_idx = A.Call(
+            callee=A.Path(parts=["mem", "swap"]),
+            args=[A.Unary("&mut", idx_place), A.Unary("&mut", field_place)],
+        )
+        swap_idx.call_kind = "mem_swap"
+        self.assertEqual(cg.gen_call(swap_idx), "None")
+        emitted = "\n".join(cg.lines)
+        self.assertIn("self.stack[0] = self.curr", emitted)
+        self.assertIn("self.curr =", emitted)
+
+        pat = A.PatIdent(name="leaf")
+        pat.subpat = A.PatPath(parts=["Some"], sub=[A.PatWild()])
+        cond, binds = cg.gen_pattern(pat, "_m")
+        self.assertEqual(cond, "isinstance(_m, _RpSome)")
+        self.assertEqual(binds[0][0], "leaf")
+        self.assertEqual(binds[0][1], "_m")
+
 
 if __name__ == "__main__":
     unittest.main()

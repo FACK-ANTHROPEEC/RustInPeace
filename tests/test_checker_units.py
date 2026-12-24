@@ -140,7 +140,10 @@ class CheckerSplitTests(unittest.TestCase):
             self.assertIn(name, Checker.__dict__)
         self.assertEqual(CollectMixin.MINI_STD, {
             ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
-            ("std", "vec", "Vec"),
+            ("std", "vec", "Vec"), ("std", "vec", "IntoIter"),
+            ("std", "mem"), ("std", "mem", "swap"),
+            ("std", "iter"), ("std", "iter", "once"), ("std", "iter", "Once"),
+            ("std", "iter", "IntoIterator"),
             ("std", "fs", "File"), ("std", "fmt", "Display"), ("std", "hash", "Hash"),
             ("std", "io"), ("std", "io", "Read"), ("std", "io", "Write"),
             ("std", "io", "BufRead"), ("std", "io", "BufReader"),

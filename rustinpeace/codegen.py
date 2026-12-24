@@ -791,6 +791,10 @@ class CodeGen:
         if isinstance(pat, A.PatWild):
             return "True", []
         if isinstance(pat, A.PatIdent):
+            subpat = getattr(pat, "subpat", None)
+            if subpat is not None:
+                cond, binds = self.gen_pattern(subpat, tmp)
+                return cond, [(pat.name, tmp, getattr(pat, "bound_ty", ""))] + binds
             return "True", [(pat.name, tmp, getattr(pat, "bound_ty", ""))]
         if isinstance(pat, A.PatAt):
             cond, binds = self.gen_pattern(pat.sub, tmp)
@@ -1112,6 +1116,25 @@ class CodeGen:
             exprs.append(self.gen_typed_value(a))
         return ", ".join(exprs), writebacks
 
+    def _swap_target(self, node):
+        if isinstance(node, A.Unary) and node.op == "&mut":
+            node = node.expr
+        if isinstance(node, A.Ident) and (
+            is_scalar_mut_ref(getattr(node, "ty", ""))
+            or getattr(node, "ty", "").startswith("&mut &mut ")
+        ):
+            return f"{self.lookup(node.name)}[0]"
+        return self.gen_place(node)
+
+    def _gen_mem_swap(self, e):
+        p0 = self._swap_target(e.args[0])
+        p1 = self._swap_target(e.args[1])
+        tmp = self.fresh("swp")
+        self.emit(f"{tmp} = {p0}")
+        self.emit(f"{p0} = {p1}")
+        self.emit(f"{p1} = {tmp}")
+        return "None"
+
     def _box_mut_string_arg(self, node):
         """Box a `&mut String` local as `[val]` and return `(expr, writebacks)`."""
         if (isinstance(node, A.Unary) and node.op == "&mut"
@@ -1148,6 +1171,8 @@ class CodeGen:
             else:
                 box = self.gen_expr(a0)
             return f"_rp_mem_replace({box}, {self.gen_typed_value(e.args[1])})"
+        if kind == "mem_swap":
+            return self._gen_mem_swap(e)
         args = ", ".join(self.gen_typed_value(a) for a in e.args)
         if kind == "tuple_struct":
             return f"{self.struct_py[e.callee.name]}({args})"
@@ -1162,7 +1187,7 @@ class CodeGen:
         if kind == "string_new":
             return '""'
         if kind == "iter_once":
-            return f"_rp_once({args})"
+            return f"_rp_iter_once({args})"
         if kind == "file_open":
             return f"_rp_file_open({args}, {self.loc(e)})"
         if kind == "from_utf8":

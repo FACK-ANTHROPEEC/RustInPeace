@@ -15,11 +15,14 @@ from .checker_types import (
 
 
 class CollectMixin:
-    EXTRA_BUILTIN_BOUNDS = ("Display", "Hash")
+    EXTRA_BUILTIN_BOUNDS = ("Display", "Hash", "IntoIterator")
 
     MINI_STD = {
         ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
-        ("std", "vec", "Vec"),
+        ("std", "vec", "Vec"), ("std", "vec", "IntoIter"),
+        ("std", "mem"), ("std", "mem", "swap"),
+        ("std", "iter"), ("std", "iter", "once"), ("std", "iter", "Once"),
+        ("std", "iter", "IntoIterator"),
         ("std", "fs", "File"),
         ("std", "fmt", "Display"),
         ("std", "hash", "Hash"),

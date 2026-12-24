@@ -336,6 +336,41 @@ class CliDiagnosticsTest(unittest.TestCase):
         c_lib = Checker(prog, require_main=False).check()
         self.assertEqual([e for e in c_lib.errors if e.code == "E0601"], [])
 
+    def test_modules_mini_std_and_enum_glob_flatten(self):
+        from rustinpeace.lexer import lex
+        from rustinpeace.modules import BUILTIN_TYPES, MINI_STD, flatten_program
+        from rustinpeace.parser import Parser
+
+        for entry in (
+            ("std", "vec", "IntoIter"),
+            ("std", "mem", "swap"),
+            ("std", "iter", "once"),
+            ("std", "iter", "Once"),
+            ("std", "iter", "IntoIterator"),
+        ):
+            self.assertIn(entry, MINI_STD)
+        for ty in ("IntoIter", "Once", "IntoIterator", "BTreeMap", "HashSet", "Error"):
+            self.assertIn(ty, BUILTIN_TYPES)
+
+        src = """
+        use std::{vec, mem, iter};
+        enum MyEnum { A, B }
+        use MyEnum::*;
+        mod inner {
+            enum Local { X, Y }
+            use Local::*;
+        }
+        fn main() {}
+        """
+        prog = Parser(lex(src)).parse_program()
+        flat = flatten_program(prog)
+        uses = [tuple(u.path) for u in flat.items if u.__class__.__name__ == "UseDecl"]
+        self.assertIn(("std", "vec"), uses)
+        self.assertIn(("std", "mem"), uses)
+        self.assertIn(("std", "iter"), uses)
+        self.assertIn(("MyEnum", "*"), uses)
+        self.assertIn(("_rpmod_inner__Local", "*"), uses)
+
 
 if __name__ == "__main__":
     unittest.main()

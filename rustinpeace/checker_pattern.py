@@ -40,9 +40,19 @@ class PatternMixin:
         if isinstance(pat, A.PatWild):
             return False, []
         if isinstance(pat, A.PatIdent):
-            bty = ref_mode + st if ref_mode else st
+            is_ref = getattr(pat, "is_ref", False)
+            is_mut = getattr(pat, "is_mut", False)
+            if is_ref:
+                bty = ("&mut " if is_mut else "&") + base(st)
+            else:
+                bty = ref_mode + st if ref_mode else st
             pat.bound_ty = bty
-            self.scopes[-1][pat.name] = self.bind_var(pat.name, bty, False, pat.span)
+            subpat = getattr(pat, "subpat", None)
+            if subpat is not None:
+                r, keys = self._check_pattern(subpat, st, ref_mode)
+                self.scopes[-1][pat.name] = self.bind_var(pat.name, bty, is_mut and not is_ref, pat.span)
+                return r, keys
+            self.scopes[-1][pat.name] = self.bind_var(pat.name, bty, is_mut and not is_ref, pat.span)
             return False, []
         if isinstance(pat, A.PatAt):
             bty = ref_mode + st if ref_mode else st

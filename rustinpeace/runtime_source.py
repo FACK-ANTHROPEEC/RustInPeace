@@ -763,8 +763,32 @@ def _rp_chars(s):
     return _RpChars(_rp_to_string(s))
 
 
+class _RpOnce(_RpIterBase):
+    __slots__ = ("_val", "_done")
+
+    def __init__(self, val):
+        self._val = val
+        self._done = False
+
+    def __next__(self):
+        if self._done:
+            raise StopIteration
+        self._done = True
+        return self._val
+
+    def next(self):
+        if self._done:
+            return None
+        self._done = True
+        return _RpSome(self._val)
+
+
+def _rp_iter_once(x):
+    return _RpOnce(x)
+
+
 def _rp_once(x):
-    return _RpListIter([x])
+    return _RpOnce(x)
 
 
 def _rp_chain(a, b):

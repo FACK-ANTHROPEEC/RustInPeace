@@ -241,6 +241,7 @@ class PatIdent:
     span: Span = field(default_factory=_default_span)
     is_ref: bool = False
     is_mut: bool = False
+    subpat: object = None
 
 
 @dataclass

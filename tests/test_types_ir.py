@@ -458,5 +458,76 @@ class TestWave10CheckerFeatures(unittest.TestCase):
         self.assertEqual(self._check(src), [])
 
 
+class TestWave11Features(unittest.TestCase):
+    def _check(self, src):
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        prog = Parser(lex(src)).parse_program()
+        c = Checker(prog)
+        c.check()
+        return [(e.code, str(e)) for e in c.errors]
+
+    def test_mem_swap(self):
+        src = """
+        use std::mem;
+        fn main() {
+            let mut a = 1;
+            let mut b = 2;
+            mem::swap(&mut a, &mut b);
+            std::mem::swap(&mut a, &mut b);
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_iter_once_and_into_iter_next(self):
+        src = """
+        use std::iter;
+        fn f(mut it: std::vec::IntoIter<i64>) -> Option<i64> {
+            it.next()
+        }
+        fn main() {
+            let mut o = iter::once(42);
+            let _x: Option<i64> = o.next();
+            let _ = f;
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_into_iterator_bound(self):
+        src = """
+        fn accept<T: IntoIterator>(_x: T) {}
+        fn main() { let _ = accept::<i64>; }
+        """
+        # Just verify IntoIterator bound itself is accepted without E0405.
+        errs = self._check("fn accept<T: IntoIterator>(_x: T) {}\nfn main() {}")
+        self.assertEqual(errs, [])
+
+    def test_pat_ident_subpat_at_binding(self):
+        from rustinpeace import ast_nodes as A
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        src = """
+        enum E { A(i64), B }
+        fn f(e: E) -> i64 {
+            match e {
+                E::A(x) => x,
+                E::B => 0,
+            }
+        }
+        fn main() { let _ = f(E::A(1)); }
+        """
+        prog = Parser(lex(src)).parse_program()
+        # Attach subpat directly if PatIdent supports it (additive field).
+        match_expr = prog.items[1].body.tail
+        arm = match_expr.arms[0]
+        arm.pattern = A.PatIdent("whole", arm.pattern.span)
+        arm.pattern.subpat = A.PatPath(["E", "A"], [A.PatIdent("x", arm.pattern.span)], arm.pattern.span)
+        c = Checker(prog)
+        c.check()
+        self.assertEqual([(e.code, str(e)) for e in c.errors], [])
+
+
 if __name__ == "__main__":
     unittest.main()

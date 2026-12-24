@@ -275,10 +275,34 @@ class RefPatternAndCfgAttrTests(unittest.TestCase):
         self.assertEqual((sub.name, sub.is_ref, sub.is_mut), ("v_iter", True, True))
 
     def test_cfg_test_attribute_accepted(self):
-        prog = parse("#[cfg(test)]\nmod tests {\n    fn helper() {}\n}\n")
+        prog = parse("#[cfg(test)]\nmod tests {\n    #[test]\n    fn helper() {}\n}\n")
         self.assertEqual(len(prog.items), 1)
         self.assertIsInstance(prog.items[0], A.ModDecl)
         self.assertEqual(prog.items[0].name, "tests")
+        self.assertEqual(len(prog.items[0].items), 1)
+
+    def test_at_binding_patterns_and_patident_subpat(self):
+        b = parse_fn_body("""
+        match x {
+            leaf @ List::Leaf(_) => leaf,
+            node @ List::Node(_) => node,
+            ref mut r @ List::Leaf(_) => r,
+            plain => plain,
+        };
+        """)
+        arms = b.stmts[0].expr.arms
+        p0, p1, p2, p3 = [a.pattern for a in arms]
+        self.assertIsInstance(p0, A.PatAt)
+        self.assertEqual(p0.name, "leaf")
+        self.assertIsInstance(p0.sub, A.PatPath)
+        self.assertIsInstance(p1, A.PatAt)
+        self.assertEqual(p1.name, "node")
+        self.assertIsInstance(p1.sub, A.PatPath)
+        self.assertIsInstance(p2, A.PatIdent)
+        self.assertEqual((p2.name, p2.is_ref, p2.is_mut), ("r", True, True))
+        self.assertIsInstance(p2.subpat, A.PatPath)
+        self.assertIsInstance(p3, A.PatIdent)
+        self.assertIsNone(p3.subpat)
 
 
 if __name__ == "__main__":

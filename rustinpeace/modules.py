@@ -17,7 +17,22 @@ DEF_ITEMS = (A.FnDecl, A.StructDecl, A.EnumDecl, A.TraitDecl, A.ConstDecl, A.Sta
 BUILTIN_TYPES = {
     "i64", "i8", "i16", "i32", "isize", "u8", "u16", "u32", "usize",
     "f64", "f32", "bool", "char", "str", "String", "Vec", "Option", "Result",
-    "OsString", "ArgsOs", "Chars", "Iter", "Self", "fn", "Box", "HashMap",
+    "OsString", "ArgsOs", "Chars", "Iter", "IntoIter", "Once", "IntoIterator",
+    "Self", "fn", "Box", "HashMap", "BTreeMap", "HashSet", "Error",
+}
+
+MINI_STD = {
+    ("std", "vec"),
+    ("std", "vec", "Vec"),
+    ("std", "vec", "IntoIter"),
+    ("std", "mem"),
+    ("std", "mem", "swap"),
+    ("std", "mem", "replace"),
+    ("std", "iter"),
+    ("std", "iter", "once"),
+    ("std", "iter", "Once"),
+    ("std", "iter", "Iterator"),
+    ("std", "iter", "IntoIterator"),
 }
 
 
@@ -239,7 +254,15 @@ class _Flattener:
                 if parts and parts[-1] == "*":
                     target = self._module_ref(path, parts[:-1])
                     if target is None:
-                        m.keep_uses.append(u)
+                        # Local enum glob (`use List::*;` or `use mod_a::List::*;`):
+                        # rewrite the enum prefix to its flattened name for the checker.
+                        enum_res = self.resolve_parts(path, parts[:-1])
+                        if enum_res is not None and len(enum_res) == 1:
+                            m.keep_uses.append(
+                                A.UseDecl([enum_res[0], "*"], span=u.span, allows=u.allows)
+                            )
+                        else:
+                            m.keep_uses.append(u)
                         continue
                     for nm, tgt in self.declared.items():
                         if nm[0] == target:

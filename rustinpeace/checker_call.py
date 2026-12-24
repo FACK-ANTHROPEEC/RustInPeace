@@ -174,6 +174,22 @@ class CallMixin:
                 self._arity(0, args, e, "function `std::env::args_os`")
                 e.call_kind = "args_os"
                 return "ArgsOs"
+            if full in (("mem", "swap"), ("std", "mem", "swap")):
+                self._arity(2, args, e, "function `std::mem::swap`")
+                t0 = self.resolve_ty(self.check_expr(args[0]))
+                t1 = self.resolve_ty(self.check_expr(args[1]))
+                if not t0.startswith("&mut "):
+                    raise CompileError(
+                        "mismatched types", code="E0308", span=args[0].span,
+                        labels=[Label(args[0].span, f"expected `&mut T`, found `{t0}`", True)])
+                if not t1.startswith("&mut "):
+                    raise CompileError(
+                        "mismatched types", code="E0308", span=args[1].span,
+                        labels=[Label(args[1].span, f"expected `&mut T`, found `{t1}`", True)])
+                if not compat(t0[5:], t1[5:]):
+                    self.type_mismatch(t0, t1, args[1].span)
+                e.call_kind = "mem_swap"
+                return "()"
             if parts == ["std", "mem", "replace"]:
                 self._arity(2, args, e, "function `std::mem::replace`")
                 t0 = self.check_expr(args[0])
@@ -229,12 +245,12 @@ class CallMixin:
                 self._arity(0, args, e, "function `String::new`")
                 e.call_kind = "string_new"
                 return "String"
-            if parts == ["std", "iter", "once"]:
+            if full in (("iter", "once"), ("std", "iter", "once")):
                 self._arity(1, args, e, "function `std::iter::once`")
                 t = self.check_expr(args[0])
                 self.move_if_needed(args[0])
                 e.call_kind = "iter_once"
-                return f"Iter<{base(t)}>"
+                return f"Once<{base(t)}>"
             if parts == ["String", "from"]:
                 self._arity(1, args, e, "function `String::from`")
                 t = base(self.check_expr(args[0]))
@@ -650,8 +666,26 @@ class CallMixin:
                 return rt
             self.no_method(name, rt, e.span)
 
-        if (rt.startswith("Iter<") and rt.endswith(">")) or rt == "Chars":
-            elem = rt[5:-1] if rt.startswith("Iter<") else "char"
+        if (
+            (rt.startswith("Iter<") and rt.endswith(">"))
+            or (rt.startswith("Once<") and rt.endswith(">"))
+            or (rt.startswith("IntoIter<") and rt.endswith(">"))
+            or (rt.startswith("vec::IntoIter<") and rt.endswith(">"))
+            or (rt.startswith("std::vec::IntoIter<") and rt.endswith(">"))
+            or rt == "Chars"
+        ):
+            if rt.startswith("Iter<"):
+                elem = rt[5:-1]
+            elif rt.startswith("Once<"):
+                elem = rt[5:-1]
+            elif rt.startswith("IntoIter<"):
+                elem = rt[9:-1]
+            elif rt.startswith("vec::IntoIter<"):
+                elem = rt[14:-1]
+            elif rt.startswith("std::vec::IntoIter<"):
+                elem = rt[19:-1]
+            else:
+                elem = "char"
             if name == "next":
                 self._arity(0, args, e, "method `next`")
                 self.require_mut_borrow(recv)
