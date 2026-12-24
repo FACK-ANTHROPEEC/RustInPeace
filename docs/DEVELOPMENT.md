@@ -381,8 +381,8 @@ Item 18: `--emit tokens` / `--emit ast` dumps (also `check --emit ...`).
 | 19 ✅ | CI + release | GitHub Actions: unittest + bench; tag `v0.2.0`, `v0.4.0` with Release Notes ("what we did not optimize") | Actions green |
 | 20 ✅ | Sharing material | terminal screenshot/GIF in README (`docs/demo.svg`), `docs/rust-python-cheatsheet.md` mapping, ASCII banner | repo front page has visuals |
 
-Notes: `v0.2.0` and `v0.4.0` are tagged and released; `v0.3.0` (items 7–12) shipped
-under commit history without its own tag (its items are listed in the `v0.4.0`
+Notes: `v0.2.0`, `v0.3.0` and `v0.4.0` are tagged and released (`v0.3.0` is
+back-tagged at `f13f392`; its items 7–12 are also summarised in the `v0.4.0`
 notes). CI runs `unittest` (Python 3.10 + 3.13) and a `fib.rs` smoke run on every push.
 
 ## 7. Testing & benchmarks
