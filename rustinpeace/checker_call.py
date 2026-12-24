@@ -899,6 +899,16 @@ class CallMixin:
                 self.move_if_needed(args[1])
                 e.call_kind = "builtin"
                 return f"Option<{rvt}>"
+            if name == "get":
+                self._arity(1, args, e, "method `get`")
+                ka = self.resolve_ty(self.check_expr(args[0], hint=kt))
+                rkt = self.resolve_ty(kt)
+                if not compat(rkt, ka):
+                    self.type_mismatch(rkt, base(ka), args[0].span)
+                self.unify_ty(rkt, base(ka))
+                rvt = self.resolve_ty(vt)
+                e.call_kind = "builtin"
+                return f"Option<&{rvt}>"
 
         if head == "Entry" and rargs is not None:
             kt = rargs[0] if len(rargs) >= 2 else "?"

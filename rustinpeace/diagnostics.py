@@ -732,6 +732,21 @@ A method call could not be resolved on the receiver type (neither as an
 inherent method, a built-in method, nor a trait method in scope). Check the
 method name and receiver type.
 """,
+    "E0601": """\
+error[E0601]: `main` function not found in crate
+
+A binary crate requires a `fn main()` entry point, but none was found at the
+top level of this program.
+
+Bad:
+    fn helper() -> i64 { 42 }
+
+Good:
+    fn helper() -> i64 { 42 }
+    fn main() {
+        println!("{}", helper());
+    }
+""",
     "E0605": """\
 error[E0605]: non-primitive cast
 

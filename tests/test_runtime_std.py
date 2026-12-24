@@ -495,5 +495,52 @@ fn main() {{
             self.assertEqual(proc.stdout, "11:hello world\n")
 
 
+class TestRuntimeWave9Fixes(unittest.TestCase):
+    def setUp(self):
+        self.rt = load_runtime()
+
+    def test_float_div_and_mod_by_zero(self):
+        import math
+        fdiv = self.rt["_rp_fdiv"]
+        fmod = self.rt["_rp_fmod"]
+        self.assertEqual(fdiv(1.0, 0.0), float("inf"))
+        self.assertEqual(fdiv(-1.0, 0.0), float("-inf"))
+        self.assertEqual(fdiv(1.0, -0.0), float("-inf"))
+        self.assertEqual(fdiv(-1.0, -0.0), float("inf"))
+        self.assertTrue(math.isnan(fdiv(0.0, 0.0)))
+        self.assertTrue(math.isnan(fdiv(-0.0, 0.0)))
+        self.assertEqual(fdiv(7.0, 2.0), 3.5)
+        self.assertTrue(math.isnan(fmod(1.0, 0.0)))
+        self.assertAlmostEqual(fmod(-5.5, 2.0), -1.5)
+
+    def test_float_div_zero_and_utf8_len_end_to_end(self):
+        import subprocess
+        from rustinpeace.cli import _compile
+
+        src = '''
+fn main() {
+    let a: f64 = 1.0 / 0.0;
+    let b: f64 = -1.0 / 0.0;
+    let c: f64 = 0.0 / 0.0;
+    println!("{} {} {}", a, b, c);
+    let s = "你好world";
+    println!("{} {}", s.len(), s.chars().count());
+}
+'''
+        py = _compile(src, "<wave9>")
+        with tempfile.TemporaryDirectory() as td:
+            out_py = os.path.join(td, "prog.py")
+            with open(out_py, "w", encoding="utf-8") as f:
+                f.write(py)
+            proc = subprocess.run([sys.executable, out_py], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout, "inf -inf NaN\n11 7\n")
+
+    def test_map_get_helper(self):
+        get = self.rt["_rp_map_get"]
+        m = {"a": 10, "b": 20}
+        self.assertEqual(get(m, "a").value, 10)
+        self.assertIsNone(get(m, "missing"))
+
+
 if __name__ == "__main__":
     unittest.main()

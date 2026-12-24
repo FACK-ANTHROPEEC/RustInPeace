@@ -307,6 +307,35 @@ class CliDiagnosticsTest(unittest.TestCase):
         self.assertEqual(r_explain.returncode, 0)
         self.assertIn("moved", r_explain.stdout)
 
+    def test_e0601_missing_main_and_explain(self):
+        r_exp = run_cli("--explain", "E0601")
+        self.assertEqual(r_exp.returncode, 0, msg=r_exp.stderr)
+        self.assertIn("main", r_exp.stdout)
+
+        with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False, encoding="utf-8") as f:
+            f.write("fn gcd(a: i64, b: i64) -> i64 { a + b }\n")
+            path = f.name
+        try:
+            r = run_cli("check", path)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("E0601", r.stderr)
+            self.assertIn("main", r.stderr)
+
+            r_json = run_cli("check", "--error-format", "json", path)
+            self.assertEqual(r_json.returncode, 1)
+            data = json.loads(r_json.stderr)
+            self.assertTrue(any(d["code"] == "E0601" for d in data))
+        finally:
+            Path(path).unlink(missing_ok=True)
+
+        # Library mode (`require_main=False`) allows snippets without `fn main()`.
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        prog = Parser(lex("fn helper() -> i64 { 1 }\n")).parse_program()
+        c_lib = Checker(prog, require_main=False).check()
+        self.assertEqual([e for e in c_lib.errors if e.code == "E0601"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

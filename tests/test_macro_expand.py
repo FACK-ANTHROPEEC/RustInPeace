@@ -47,7 +47,7 @@ class FragmentSpecTest(unittest.TestCase):
         out = expand_invocation(mty, _toks("HashMap<String, Vec<i64>>"))
         self.assertEqual(
             _texts(out),
-            ["let", "_x", ":", "HashMap", "<", "String", ",", "Vec", "<", "i64", ">", ">", ";"],
+            ["let", "__rip_m1__x", ":", "HashMap", "<", "String", ",", "Vec", "<", "i64", ">", ">", ";"],
         )
 
         mblk = _parse_macro("macro_rules! run_blk { ($b:block) => { $b }; }")
@@ -133,6 +133,54 @@ class RecursionAndEndToEndTest(unittest.TestCase):
         main_stmts = prog.items[1].body.stmts
         self.assertEqual(len(main_stmts), 9)
         self.assertTrue(all(isinstance(s, A.ExprStmt) for s in main_stmts))
+
+
+class HygieneTest(unittest.TestCase):
+    def test_swap_like_does_not_capture_caller_tmp(self):
+        from rustinpeace.cli import _compile
+        from rustinpeace.macro_expand import preprocess_macros
+        src = """
+macro_rules! swap_like {
+    ($a:expr, $b:expr) => {{
+        let tmp = $a;
+        $a = $b;
+        $b = tmp;
+    }};
+}
+fn main() {
+    let mut tmp = 1;
+    let mut y = 2;
+    swap_like!(tmp, y);
+    println!("{} {}", tmp, y);
+}
+"""
+        pre = preprocess_macros(src)
+        self.assertIn("__rip_m1_tmp", pre)
+        # Caller's `tmp` must still compile cleanly without E0384.
+        _compile(pre)
+
+    def test_repeated_and_nested_hygiene_unique_gensyms(self):
+        src = """
+macro_rules! inc_via_tmp {
+    ($x:expr) => {{
+        let tmp = $x;
+        tmp + 1
+    }};
+}
+fn main() {
+    let tmp = 10;
+    let a = inc_via_tmp!(tmp);
+    let b = inc_via_tmp!(a);
+    let c = inc_via_tmp!(inc_via_tmp!(tmp));
+    println!("{} {} {}", a, b, c);
+}
+"""
+        from rustinpeace.macro_expand import preprocess_macros
+        pre = preprocess_macros(src)
+        self.assertIn("__rip_m1_tmp", pre)
+        self.assertIn("__rip_m2_tmp", pre)
+        self.assertIn("__rip_m3_tmp", pre)
+        self.assertIn("__rip_m4_tmp", pre)
 
 
 if __name__ == "__main__":

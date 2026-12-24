@@ -76,6 +76,16 @@ class StmtMixin:
             return self.block_diverges(e.block)
         if isinstance(e, A.Macro) and e.name in ("panic", "unreachable"):
             return True
+        if isinstance(e, A.Call):
+            if getattr(e, "call_kind", None) == "process_exit":
+                return True
+            if isinstance(e.callee, A.Path):
+                parts = e.callee.parts
+                full = tuple(parts)
+                if parts and parts[0] in self.uses:
+                    full = tuple(self.uses[parts[0]]) + tuple(parts[1:])
+                if full == ("std", "process", "exit"):
+                    return True
         return False
 
     def stmt_diverges(self, s):
@@ -409,6 +419,8 @@ class StmtMixin:
             elem = self._iter_elem(bt, it.span)
             if it.op == "&":
                 elem = "&" + elem
+            elif it.op == "&mut":
+                elem = "&mut " + elem
         else:
             t = self.resolve_ty(self.check_expr(it))
             it.ty = t

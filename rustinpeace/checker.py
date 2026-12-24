@@ -42,8 +42,9 @@ from .checker_stmt import StmtMixin
 
 
 class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, CallMixin):
-    def __init__(self, program):
+    def __init__(self, program, require_main=True):
         self.program = program
+        self.require_main = require_main
         self.errors = []       # accumulated CompileErrors (checker keeps going)
         self.warnings = []     # lint warnings (unused vars, dead code, ...)
         self.fn_vars = {}      # id(Var) -> (name, Var, span) for bindings in the current fn
@@ -107,6 +108,15 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             for methods in list(by_type.values()):
                 for fn in list(methods.values()):
                     self._check_one(fn)
+        if self.require_main and "main" not in self.fns and not self.errors:
+            self.errors.append(
+                CompileError(
+                    "`main` function not found in crate",
+                    code="E0601",
+                    note="a binary crate requires a top-level `fn main()` entry point",
+                    help="add `fn main() { ... }` or instantiate `Checker(program, require_main=False)` for library snippets",
+                )
+            )
         self._warn_unused_imports()
         self._warn_dead_code()
         return self

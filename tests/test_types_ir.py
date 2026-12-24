@@ -363,5 +363,57 @@ class TestInferCtx(unittest.TestCase):
         )
 
 
+class TestWave9CheckerFixes(unittest.TestCase):
+    def _check(self, src):
+        from rustinpeace.checker import Checker
+        from rustinpeace.lexer import lex
+        from rustinpeace.parser import Parser
+        prog = Parser(lex(src)).parse_program()
+        c = Checker(prog)
+        c.check()
+        return [(e.code, str(e)) for e in c.errors]
+
+    def test_process_exit_diverges_as_never(self):
+        src = """
+        use std::process;
+        fn exit_err(code: i32) -> ! {
+            process::exit(code);
+        }
+        fn exit_full(code: i32) -> ! {
+            std::process::exit(code);
+        }
+        fn main() {
+            if false { exit_err(1); }
+            if false { exit_full(2); }
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_for_mut_ref_preserves_mut_elem_type(self):
+        src = """
+        fn main() {
+            let mut v = vec![1, 2, 3];
+            for x in &mut v {
+                *x *= 2;
+            }
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+    def test_btreemap_and_hashmap_get(self):
+        src = """
+        use std::collections::{BTreeMap, HashMap};
+        fn main() {
+            let mut bm: BTreeMap<String, i64> = BTreeMap::new();
+            bm.insert(String::from("a"), 1);
+            let _x: Option<&i64> = bm.get(&String::from("a"));
+            let mut hm: HashMap<String, i64> = HashMap::new();
+            hm.insert(String::from("b"), 2);
+            let _y: Option<&i64> = hm.get("b");
+        }
+        """
+        self.assertEqual(self._check(src), [])
+
+
 if __name__ == "__main__":
     unittest.main()

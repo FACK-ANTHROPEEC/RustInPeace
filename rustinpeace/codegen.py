@@ -529,6 +529,9 @@ class CodeGen:
                     helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
                               "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
                     val = f"{helper}({old}, {rhs}, {self.loc(e)})"
+                elif lt == "f64" and e.op in ("/", "%"):
+                    helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
+                    val = f"{helper}({old}, {rhs})"
                 else:
                     val = f"({old} {e.op} {rhs})"
                 self.emit(f"{ref}[0] = {val}")
@@ -540,6 +543,9 @@ class CodeGen:
                 helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
                           "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
                 val = f"{helper}({old}, {rhs}, {self.loc(e)})"
+            elif lt == "f64" and e.op in ("/", "%"):
+                helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
+                val = f"{helper}({old}, {rhs})"
             else:
                 val = f"({old} {e.op} {rhs})"
             if isinstance(e.place, A.Index):
@@ -636,6 +642,25 @@ class CodeGen:
                 rng = f"_rp_map_iter({rng}, sorted_keys=False)"
             elif it_head == "HashSet":
                 rng = f"_rp_iter({rng})"
+        if s.pat is None and is_scalar_mut_ref(getattr(s, "elem_ty", "")) and not isinstance(it, A.Range):
+            seq = self.fresh("seq")
+            idx = self.fresh("idx")
+            target = self.declare(s.var)
+            self.emit(f"{seq} = {rng}")
+            self.emit(f"for {idx} in range(len({seq})):")
+            self.ind += 1
+            self.emit(f"{target} = [{seq}[{idx}]]")
+            self.emit("try:")
+            self.ind += 1
+            self.gen_block(s.body, "void")
+            self.ind -= 1
+            self.emit("finally:")
+            self.ind += 1
+            self.emit(f"{seq}[{idx}] = {target}[0]")
+            self.ind -= 1
+            self.ind -= 1
+            self.pop_scope()
+            return
         if s.pat is not None:
             target = self.py_target(s.pat, declare=True)
         else:
@@ -1050,6 +1075,11 @@ class CodeGen:
                 return f"_rp_idiv({left}, {right}, {loc})"
             if op == "%":
                 return f"_rp_imod({left}, {right}, {loc})"
+        if lt == "f64":
+            if op == "/":
+                return f"_rp_fdiv({left}, {right})"
+            if op == "%":
+                return f"_rp_fmod({left}, {right})"
         return f"({left} {op} {right})"
 
     def _gen_args(self, arg_nodes):
@@ -1191,7 +1221,11 @@ class CodeGen:
         if name == "pop":
             return f"_rp_vec_pop({rcv()})"
         if name == "len":
+            if base(getattr(e.recv, "ty", "")) in ("str", "String"):
+                return f"len({rcv()}.encode('utf-8'))"
             return f"len({rcv()})"
+        if name == "get" and type_head(base(getattr(e.recv, "ty", "")))[0] in ("BTreeMap", "HashMap"):
+            return f"_rp_map_get({rcv()}, {args})"
         if name == "is_empty":
             return f"(len({rcv()}) == 0)"
         if name == "clear":

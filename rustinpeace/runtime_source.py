@@ -363,6 +363,21 @@ def _rp_imod(a, b, loc=None):
     return a - _rp_idiv(a, b, loc) * b
 
 
+def _rp_fdiv(a, b):
+    if b == 0.0:
+        if a == 0.0 or a != a:
+            return float("nan")
+        neg = (_rp_math.copysign(1.0, a) < 0.0) != (_rp_math.copysign(1.0, b) < 0.0)
+        return float("-inf") if neg else float("inf")
+    return a / b
+
+
+def _rp_fmod(a, b):
+    if b == 0.0:
+        return float("nan")
+    return _rp_math.fmod(a, b)
+
+
 def _rp_contains(haystack, needle):
     return _rp_to_string(needle) in haystack
 
@@ -1013,6 +1028,12 @@ def _rp_map_iter(m, sorted_keys=False):
     if sorted_keys:
         return _RpListIter([(k, m[k]) for k in sorted(m.keys())])
     return _RpListIter(list(m.items()))
+
+
+def _rp_map_get(m, key):
+    if key in m:
+        return _RpSome(m[key])
+    return None
 
 
 def _rp_iabs(x, loc=None):

@@ -411,6 +411,67 @@ def _find_rep_vars_in_template(tokens: Sequence[Token], env: Dict[str, _BindVal]
     return names
 
 
+def _collect_template_let_locals(template: Sequence[Token]) -> List[str]:
+    """Collect local variable names introduced by `let` / `let mut` in a macro template."""
+    names: List[str] = []
+    seen = set()
+    i = 0
+    n = len(template)
+    while i < n:
+        t = template[i]
+        if t.kind == "DOLLAR" and i + 1 < n and template[i + 1].kind == "IDENT":
+            i += 2
+            continue
+        if t.kind == "LET":
+            j = i + 1
+            if j < n and template[j].kind == "MUT":
+                j += 1
+            if j < n and template[j].kind == "IDENT":
+                nm = template[j].text
+                if nm != "_" and nm not in seen:
+                    seen.add(nm)
+                    names.append(nm)
+                i = j + 1
+                continue
+            if j < n and template[j].kind == "(":
+                try:
+                    inner, after = _read_group(template, j)
+                except CompileError:
+                    i += 1
+                    continue
+                for k, tok in enumerate(inner):
+                    if tok.kind == "IDENT" and tok.text != "_":
+                        prev_k = inner[k - 1].kind if k > 0 else ""
+                        next_k = inner[k + 1].kind if k + 1 < len(inner) else ""
+                        if prev_k not in ("::", "DOLLAR") and next_k != "::":
+                            if tok.text not in seen:
+                                seen.add(tok.text)
+                                names.append(tok.text)
+                i = after
+                continue
+        i += 1
+    return names
+
+
+def _gensym_template(template: Sequence[Token], rename: Dict[str, str]) -> List[Token]:
+    """Rename hygienic template-local identifiers before metavariable substitution."""
+    out: List[Token] = []
+    n = len(template)
+    for i, t in enumerate(template):
+        if t.kind == "IDENT" and t.text in rename:
+            prev_k = template[i - 1].kind if i > 0 else ""
+            next_k = template[i + 1].kind if i + 1 < n else ""
+            if prev_k not in (".", "::", "DOLLAR") and next_k not in ("::", "!"):
+                new_name = rename[t.text]
+                out.append(Token(
+                    "IDENT", new_name, new_name,
+                    t.line, t.col, t.end_line, t.end_col, t.file,
+                ))
+                continue
+        out.append(t)
+    return out
+
+
 def _transcribe(
     template: Sequence[Token],
     env: Dict[str, _BindVal],
@@ -507,6 +568,7 @@ class MacroExpander:
     ):
         self.macros: Dict[str, A.MacroRules] = {}
         self.max_depth = max_depth
+        self._hygiene_counter = 0
         if isinstance(macros, dict):
             for k, v in macros.items():
                 self.macros[k] = v
@@ -533,7 +595,14 @@ class MacroExpander:
             pat = _parse_pattern(arm["pattern"])
             res = _match_seq(pat, args_tokens, 0, {})
             if res is not None and res[0] == len(args_tokens):
-                expanded = _transcribe(arm["body"], res[1], call_span)
+                template = arm["body"]
+                local_names = _collect_template_let_locals(template)
+                if local_names:
+                    self._hygiene_counter += 1
+                    mid = self._hygiene_counter
+                    rename = {nm: f"__rip_m{mid}_{nm}" for nm in local_names}
+                    template = _gensym_template(template, rename)
+                expanded = _transcribe(template, res[1], call_span)
                 return self.expand_tokens(expanded, depth=depth + 1)
         raise CompileError(
             f"no rules expected the tokens supplied to `{macro_def.name}!`",
