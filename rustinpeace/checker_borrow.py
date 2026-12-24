@@ -4,12 +4,79 @@ Ownership flags live on `Var.moved`; borrows live on `self.borrows`. This
 mixin owns the snapshots used to merge branches/loops and the last-use
 expiry pass that approximates non-lexical lifetimes.
 """
+import dataclasses
+
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import Borrow
 
 
+class _UsesMap(dict):
+    """Mapping `name -> last_stmt_idx` carrying per-statement shadow info."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.shadows = {}  # stmt_idx -> dict[name, Span]
+
+
 class BorrowMixin:
+    def active_borrows(self, name=None, kind=None):
+        """Return currently active borrows, optionally filtered by name/kind."""
+        out = self.borrows
+        if name is not None:
+            out = [b for b in out if b.name == name]
+        if kind is not None:
+            out = [b for b in out if b.kind == kind]
+        return out
+
+    def _not_mutable_error(self, name, span, verb="borrow"):
+        if verb == "assign":
+            raise CompileError(
+                f"cannot assign to `{name}`, as it is not declared as mutable",
+                code="E0594",
+                labels=[Label(span, "cannot assign", True)],
+                help=f"consider changing this to be mutable: `let mut {name} = ...`")
+        raise CompileError(
+            f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
+            code="E0596",
+            labels=[Label(span, f"cannot borrow `{name}` as mutable", True)],
+            help=f"consider changing this to be mutable: `let mut {name} = ...`")
+
+    def _shared_ref_mut_error(self, name, span, code="E0596"):
+        if code == "E0594":
+            title = f"cannot assign to `*{name}`, which is behind a `&` reference"
+            lbl = f"`{name}` is a `&` reference, so the data it refers to cannot be written"
+        else:
+            title = f"cannot borrow `*{name}` as mutable, as it is behind a `&` reference"
+            lbl = f"`{name}` is a `&` reference, so the data it refers to cannot be borrowed as mutable"
+        raise CompileError(
+            title,
+            code=code,
+            labels=[Label(span, lbl, True)],
+            note=f"`{name}` has an immutable reference type; mutable access requires `&mut`",
+            help="consider changing this to be a mutable reference: `&mut ...`")
+
+    def _check_mut_borrow_conflicts(self, name, span):
+        active = self.active_borrows(name)
+        if not active:
+            return
+        mut_borrow = next((b for b in active if b.kind == "mut"), None)
+        if mut_borrow is not None:
+            raise CompileError(
+                f"cannot borrow `{name}` as mutable more than once at a time",
+                code="E0499",
+                labels=[Label(mut_borrow.span, "first mutable borrow occurs here", False),
+                        Label(span, "second mutable borrow occurs here", True)],
+                help="ensure the first mutable borrow is no longer used before borrowing again")
+        shared = active[0]
+        raise CompileError(
+            f"cannot borrow `{name}` as mutable because it is also borrowed as immutable",
+            code="E0502",
+            labels=[Label(shared.span, "immutable borrow occurs here", False),
+                    Label(span, "mutable borrow occurs here", True)],
+            note="mutable and immutable borrows of the same value cannot overlap",
+            help="ensure the immutable borrow is no longer used before borrowing mutably")
+
     def moved_use_error(self, name, var, span, verb="use"):
         if verb == "use":
             title = f"use of moved value: `{name}`"
@@ -26,6 +93,14 @@ class BorrowMixin:
             title, code="E0382", labels=labels,
             note=f"move occurs because `{name}` has type `{var.type}`, which does not implement the `Copy` trait",
             help="consider cloning the value if the performance cost is acceptable: `...clone()`")
+
+    @staticmethod
+    def _merge_entry(m1, at1, m2, at2):
+        if m1:
+            return True, at1
+        if m2:
+            return True, at2
+        return False, None
 
     def snapshot_moved(self):
         return [(scope, n, v.moved, v.moved_at)
@@ -44,11 +119,35 @@ class BorrowMixin:
             if n not in scope:
                 continue
             key = (id(scope), n)
-            (m1, at1), (m2, at2) = ma.get(key, (False, None)), mb.get(key, (False, None))
-            scope[n].moved = m1 or m2
-            scope[n].moved_at = at1 if m1 else (at2 if m2 else None)
+            (m1, at1) = ma.get(key, (False, None))
+            (m2, at2) = mb.get(key, (False, None))
+            scope[n].moved, scope[n].moved_at = self._merge_entry(m1, at1, m2, at2)
+
+    def check_move_out_of_ref(self, e, ref_ty=None):
+        """Reject moving a non-Copy value out of a shared or mutable reference (E0507)."""
+        if self.unsafe_depth:
+            return
+        if not (isinstance(e, A.Unary) and e.op == "*"):
+            return
+        inner_ty = ref_ty if ref_ty is not None else (getattr(e.expr, "ty", "") or "")
+        if not inner_ty.startswith("&"):
+            return
+        val_ty = inner_ty[5:] if inner_ty.startswith("&mut ") else inner_ty[1:]
+        if not val_ty or self.type_is_copy(val_ty):
+            return
+        ref_kind = "mutable" if inner_ty.startswith("&mut ") else "shared"
+        target = e.expr.name if isinstance(e.expr, A.Ident) else "value"
+        raise CompileError(
+            f"cannot move out of `*{target}` which is behind a {ref_kind} reference",
+            code="E0507",
+            labels=[Label(e.span, "move occurs because value has type "
+                                  f"`{val_ty}`, which does not implement the `Copy` trait", True)],
+            help="consider borrowing or cloning the value instead")
 
     def move_if_needed(self, e):
+        if isinstance(e, A.Unary) and e.op == "*":
+            self.check_move_out_of_ref(e)
+            return
         if not isinstance(e, A.Ident) or e.name == "self":
             return
         var = self.lookup(e.name)
@@ -67,14 +166,15 @@ class BorrowMixin:
         if self.unsafe_depth:
             # inside `unsafe`, ownership is your problem. (that is the joke)
             return
-        active = [b for b in self.borrows if b.name == e.name]
+        active = self.active_borrows(e.name)
         if active:
             b = active[0]
             raise CompileError(
                 f"cannot move out of `{e.name}` because it is borrowed",
                 code="E0505",
                 labels=[Label(b.span, f"borrow of `{e.name}` occurs here", False),
-                        Label(e.span, f"move out of `{e.name}` occurs here", True)])
+                        Label(e.span, f"move out of `{e.name}` occurs here", True)],
+                help="consider cloning the value if the borrow must remain active: `...clone()`")
         var.moved = True
         var.moved_at = e.span
 
@@ -86,13 +186,16 @@ class BorrowMixin:
             return
         if var.moved:
             self.moved_use_error(name, var, span, verb="borrow")
-        for b in self.borrows:
-            if b.name == name and b.kind == "mut":
-                raise CompileError(
-                    f"cannot borrow `{name}` as immutable because it is also borrowed as mutable",
-                    code="E0502",
-                    labels=[Label(b.span, "mutable borrow occurs here", False),
-                            Label(span, "immutable borrow occurs here", True)])
+        mut_borrows = self.active_borrows(name, kind="mut")
+        if mut_borrows:
+            b = mut_borrows[0]
+            raise CompileError(
+                f"cannot borrow `{name}` as immutable because it is also borrowed as mutable",
+                code="E0502",
+                labels=[Label(b.span, "mutable borrow occurs here", False),
+                        Label(span, "immutable borrow occurs here", True)],
+                note="immutable and mutable borrows of the same value cannot overlap",
+                help="ensure the mutable borrow is no longer used before borrowing immutably")
         self.borrows.append(Borrow(name, "shared", len(self.scopes), span, holder))
 
     def borrow_mut(self, name, span, holder=None):
@@ -104,78 +207,130 @@ class BorrowMixin:
         if var.moved:
             self.moved_use_error(name, var, span, verb="borrow")
         if not var.mutable:
-            raise CompileError(
-                f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
-                code="E0596",
-                labels=[Label(span, f"cannot borrow `{name}` as mutable", True)],
-                help=f"consider changing this to be mutable: `let mut {name} = ...`")
+            self._not_mutable_error(name, span, verb="borrow")
         var.mut_used = True
-        active = [b for b in self.borrows if b.name == name]
-        if active:
-            if any(b.kind == "mut" for b in active):
-                b = next(b for b in active if b.kind == "mut")
-                raise CompileError(
-                    f"cannot borrow `{name}` as mutable more than once at a time",
-                    code="E0499",
-                    labels=[Label(b.span, "first mutable borrow occurs here", False),
-                            Label(span, "second mutable borrow occurs here", True)])
-            b = active[0]
-            raise CompileError(
-                f"cannot borrow `{name}` as mutable because it is also borrowed as immutable",
-                code="E0502",
-                labels=[Label(b.span, "immutable borrow occurs here", False),
-                        Label(span, "mutable borrow occurs here", True)])
+        self._check_mut_borrow_conflicts(name, span)
         self.borrows.append(Borrow(name, "mut", len(self.scopes), span, holder))
 
     def require_mut_borrow(self, recv):
         """Implicit `&mut` borrow for a mutating method call (temporary)."""
         if self.unsafe_depth:
             return
+        recv_ty = getattr(recv, "ty", "") or ""
         # mutation through a `&mut` reference (e.g. `bodies.iter_mut()` where
         # `bodies: &mut [T]`) does not need the binding itself to be `mut`
-        if getattr(recv, "ty", "").startswith("&mut "):
+        if recv_ty.startswith("&mut "):
             return
+        if recv_ty.startswith("&"):
+            name = recv.name if isinstance(recv, A.Ident) else "value"
+            self._shared_ref_mut_error(name, recv.span, code="E0596")
         root = recv
-        while isinstance(root, A.Field):
+        while isinstance(root, (A.Field, A.Index)):
             root = root.recv
+        if isinstance(root, A.Unary) and root.op == "*":
+            inner_ty = getattr(root.expr, "ty", "") or ""
+            if inner_ty.startswith("&") and not inner_ty.startswith("&mut "):
+                name = root.expr.name if isinstance(root.expr, A.Ident) else "value"
+                self._shared_ref_mut_error(name, recv.span, code="E0596")
+            return
         if isinstance(root, A.Ident) and root.name != "self":
             name = root.name
             var = self.lookup(name)
             if var is None:
                 return
+            if var.type.startswith("&mut "):
+                return
+            if var.type.startswith("&"):
+                self._shared_ref_mut_error(name, recv.span, code="E0596")
+            if var.moved:
+                self.moved_use_error(name, var, recv.span, verb="borrow")
             if not var.mutable:
-                raise CompileError(
-                    f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
-                    code="E0596",
-                    labels=[Label(recv.span, f"cannot borrow `{name}` as mutable", True)],
-                    help=f"consider changing this to be mutable: `let mut {name} = ...`")
+                self._not_mutable_error(name, recv.span, verb="borrow")
             var.mut_used = True
-            active = [b for b in self.borrows if b.name == name]
-            for b in active:
-                if b.kind == "mut":
-                    raise CompileError(
-                        f"cannot borrow `{name}` as mutable more than once at a time",
-                        code="E0499",
-                        labels=[Label(b.span, "first mutable borrow occurs here", False),
-                                Label(recv.span, "second mutable borrow occurs here", True)])
-            for b in active:
+            self._check_mut_borrow_conflicts(name, recv.span)
+
+    def check_assign_borrow(self, name, span):
+        """Reject assigning to `name` while any borrow of it is still active (E0506)."""
+        if self.unsafe_depth:
+            return
+        active = self.active_borrows(name)
+        if active:
+            b = active[0]
+            raise CompileError(
+                f"cannot assign to `{name}` because it is borrowed",
+                code="E0506",
+                labels=[Label(b.span, f"borrow of `{name}` occurs here", False),
+                        Label(span, f"assignment to borrowed `{name}` occurs here", True)],
+                help="ensure the borrow is no longer used before assigning")
+
+    def check_mut_access(self, name, span, verb="assign"):
+        """Reject mutating an immutable binding or through a shared reference (E0594/E0596)."""
+        if self.unsafe_depth:
+            return
+        var = self.lookup(name)
+        if var is None:
+            return
+        if var.type.startswith("&mut "):
+            return
+        if var.type.startswith("&"):
+            self._shared_ref_mut_error(name, span, code="E0594" if verb == "assign" else "E0596")
+        if not var.mutable:
+            self._not_mutable_error(name, span, verb=verb)
+        var.mut_used = True
+
+    def check_return_borrow(self, expr, span=None):
+        """Reject returning a reference to a local variable declared inside the function (E0515)."""
+        if self.unsafe_depth or expr is None:
+            return
+        err_span = span if span is not None else getattr(expr, "span", None)
+
+        def _is_local(name):
+            # scopes[0] holds function parameters / `self`; scopes[1:] are local blocks
+            for depth in range(len(self.scopes) - 1, 0, -1):
+                if name in self.scopes[depth]:
+                    return True
+            return False
+
+        if isinstance(expr, A.Unary) and expr.op in ("&", "&mut") and isinstance(expr.expr, A.Ident):
+            target = expr.expr.name
+            if _is_local(target):
                 raise CompileError(
-                    f"cannot borrow `{name}` as mutable because it is also borrowed as immutable",
-                    code="E0502",
-                    labels=[Label(b.span, "immutable borrow occurs here", False),
-                            Label(recv.span, "mutable borrow occurs here", True)])
+                    f"cannot return reference to local variable `{target}`",
+                    code="E0515",
+                    labels=[Label(err_span, f"returns a reference to data owned by the current function", True)],
+                    help="consider returning an owned value instead")
+        elif isinstance(expr, A.Ident):
+            for b in self.active_borrows():
+                if b.holder == expr.name and _is_local(b.name):
+                    raise CompileError(
+                        f"cannot return value referencing local variable `{b.name}`",
+                        code="E0515",
+                        labels=[Label(b.span, f"`{b.name}` is borrowed here", False),
+                                Label(err_span, f"returns a value referencing data owned by the current function", True)],
+                        help="consider returning an owned value instead")
 
     def _block_uses(self, block):
         """name -> index of the last statement (tail = len(stmts)) that mentions
-        it. Used by NLL-lite: a borrow carried by `r` dies after that statement."""
+        it. Used by NLL-lite: a borrow carried by `r` dies after that statement.
+
+        Also records shadowing `let` bindings so a rebinding `let r = ...;`
+        expires any earlier borrow held by `r` instead of extending it to uses
+        of the new binding.
+        """
         key = id(block)
         cached = self._uses_cache.get(key)
         if cached is not None:
             return cached
-        uses = {}
+        uses = _UsesMap()
+        seen_lets = set()
         for i, s in enumerate(block.stmts):
             for n in self._names_in(s):
                 uses[n] = i
+            if isinstance(s, A.Let) and s.pat is None and s.name and s.name != "_":
+                sp = getattr(s, "span", None)
+                if s.name in seen_lets and sp is not None:
+                    uses.shadows.setdefault(i, {})[s.name] = (sp, s.value)
+                seen_lets.add(s.name)
         if block.tail is not None:
             for n in self._names_in(block.tail):
                 uses[n] = len(block.stmts)
@@ -183,7 +338,7 @@ class BorrowMixin:
         return uses
 
     def _names_in(self, node):
-        import dataclasses
+        """Collect variable names *referenced* inside `node` (excluding `let` binding names)."""
         out = set()
 
         def walk(x):
@@ -191,14 +346,10 @@ class BorrowMixin:
                 out.add(x.name)
             elif isinstance(x, (A.PatIdent, A.PatAt)):
                 out.add(x.name)
-            elif isinstance(x, A.LetPat):
-                if x.name:
-                    out.add(x.name)
-            elif isinstance(x, A.Let):
-                if x.name:
-                    out.add(x.name)
             if dataclasses.is_dataclass(x) and not isinstance(x, type):
                 for f in dataclasses.fields(x):
+                    if f.name == "span":
+                        continue
                     walk(getattr(x, f.name))
             elif isinstance(x, (list, tuple)):
                 for y in x:
@@ -207,13 +358,35 @@ class BorrowMixin:
         walk(node)
         return out
 
+    def _is_shadowed_at(self, b, shadows_at_idx):
+        if not shadows_at_idx or b.holder not in shadows_at_idx:
+            return False
+        sh_sp, sh_val = shadows_at_idx[b.holder]
+        # Re-shadowing with a copy of a reference (`let r = r;` or `let r = s;`
+        # where `s` carries the same borrow) transfers/preserves the borrow
+        # rather than ending it.
+        if isinstance(sh_val, A.Ident):
+            if sh_val.name == b.holder:
+                return False
+            if any(o.holder == sh_val.name and o.name == b.name
+                   and o.kind == b.kind and o.span == b.span
+                   for o in self.borrows):
+                return False
+        b_sp = b.span
+        if b_sp is None or sh_sp is None:
+            return False
+        return (b_sp.line, b_sp.col) < (sh_sp.line, sh_sp.col)
+
     def _expire_borrows(self, uses, idx):
-        """Drop borrows whose reference variable has had its last use."""
+        """Drop borrows whose reference variable has had its last use or was shadowed."""
         if not self.borrows:
             return
+        shadows = getattr(uses, "shadows", None)
+        shadows_at_idx = shadows.get(idx) if shadows else None
         self.borrows = [
             b for b in self.borrows
-            if b.holder is None or uses.get(b.holder, -1) > idx
+            if b.holder is None
+            or (uses.get(b.holder, -1) > idx and not self._is_shadowed_at(b, shadows_at_idx))
         ]
 
     def _merge_snap(self, a, b):
@@ -222,12 +395,8 @@ class BorrowMixin:
         out = []
         for s, n, m, at in b:
             m2, at2 = ma.get((id(s), n), (False, None))
-            if m:
-                out.append((s, n, m, at))
-            elif m2:
-                out.append((s, n, m2, at2))
-            else:
-                out.append((s, n, False, None))
+            merged_m, merged_at = self._merge_entry(m, at, m2, at2)
+            out.append((s, n, merged_m, merged_at))
         return out
 
     def _loop_two_passes(self, pass_fn, entry=None):

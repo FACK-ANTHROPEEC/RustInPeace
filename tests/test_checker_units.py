@@ -139,11 +139,20 @@ class CheckerSplitTests(unittest.TestCase):
         for name in ("check", "lookup", "type_mismatch", "no_method", "_check_one"):
             self.assertIn(name, Checker.__dict__)
         self.assertEqual(CollectMixin.MINI_STD, {
-            ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "vec", "Vec"),
-            ("std", "fs", "File"), ("std", "io", "Read"),
+            ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
+            ("std", "vec", "Vec"),
+            ("std", "fs", "File"), ("std", "fmt", "Display"), ("std", "hash", "Hash"),
+            ("std", "io"), ("std", "io", "Read"), ("std", "io", "Write"),
+            ("std", "io", "BufRead"), ("std", "io", "BufReader"),
+            ("std", "io", "stdin"), ("std", "io", "stdout"), ("std", "io", "stderr"),
+            ("std", "io", "Error"),
+            ("std", "process"), ("std", "process", "exit"),
+            ("std", "env"), ("std", "env", "args"),
             ("std", "collections", "HashMap"), ("std", "collections", "BTreeMap"),
+            ("std", "collections", "HashSet"),
             ("std", "collections", "hash_map", "HashMap"),
-            ("std", "collections", "btree_map", "BTreeMap")})
+            ("std", "collections", "btree_map", "BTreeMap"),
+            ("std", "collections", "hash_set", "HashSet")})
         self.assertTrue(hasattr(Checker, "MINI_STD"))
 
     def test_subst_assoc(self):
@@ -162,6 +171,57 @@ class CheckerSplitTests(unittest.TestCase):
         self.assertTrue(ctx.unify(t1, "i64"))
         self.assertEqual(ctx.resolve(f"Vec<{t0}>"), "Vec<i64>")
         self.assertFalse(ctx.unify(t0, "String"))
+
+    def test_infer_ctx_occurs_check_and_structural_bridge(self):
+        ctx = checker.InferCtx()
+        t0 = ctx.fresh()
+        # Occurs check rejects infinite recursive types.
+        self.assertFalse(ctx.unify(t0, f"Vec<{t0}>"))
+        self.assertEqual(ctx.resolve(t0), t0)
+
+        # Arrays, slices, fn pointers, and ref mutability unify structurally.
+        t1 = ctx.fresh()
+        t2 = ctx.fresh()
+        self.assertTrue(ctx.unify(f"fn([{t1};3],&mut {t2})->bool", "fn([u8;3],&mut String)->bool"))
+        self.assertEqual(ctx.resolve(t1), "u8")
+        self.assertEqual(ctx.resolve(t2), "String")
+        self.assertFalse(ctx.unify("&mut i64", "&i64"))
+        self.assertFalse(ctx.unify("[i64;2]", "[i64;3]"))
+
+        # Cycle safety via backing types.InferCtx.
+        a = ctx.fresh()
+        b = ctx.fresh()
+        ctx._inner._bindings[int(a[1:])] = checker_types._ir.InferVar(int(b[1:]))
+        ctx._inner._bindings[int(b[1:])] = checker_types._ir.InferVar(int(a[1:]))
+        self.assertIn(ctx.resolve(a), (a, b))
+
+    def test_wildcard_and_type_alias_normalization(self):
+        self.assertEqual(checker_types.normalize_type_alias("io::Result<String>"), "Result<String,String>")
+        self.assertEqual(checker_types.normalize_type_alias("std::io::Result<i64>"), "Result<i64,String>")
+        self.assertEqual(checker_types.normalize_type_alias("std::io::Error"), "io::Error")
+        self.assertEqual(checker_types.normalize_type_alias("io::Error"), "io::Error")
+        self.assertTrue(checker.compat("HashSet<_>", "HashSet<T>"))
+        self.assertTrue(checker.compat("Vec<_>", "Vec<i64>"))
+        self.assertTrue(checker.compat("HashMap<_,_>", "HashMap<str,i64>"))
+        self.assertTrue(checker.compat("Vec<Option<_>>", "Vec<Option<String>>"))
+        self.assertTrue(checker.compat("Result<String,String>", "io::Result<String>"))
+        self.assertTrue(checker.compat("io::Error", "std::io::Error"))
+        self.assertFalse(checker.compat("HashSet<_>", "Vec<i64>"))
+
+    def test_types_ir_helpers_bridge(self):
+        self.assertTrue(checker_types.unknown("?"))
+        self.assertTrue(checker_types.unknown("Vec<?0>"))
+        self.assertTrue(checker_types.unknown("_"))
+        self.assertFalse(checker_types.unknown("HashMap<String,i64>"))
+        self.assertTrue(checker_types.is_infer_var("?0"))
+        self.assertTrue(checker_types.is_infer_var("?12"))
+        self.assertFalse(checker_types.is_infer_var("?"))
+        self.assertFalse(checker_types.is_infer_var("Vec<?0>"))
+        self.assertEqual(checker_types._strip_all_refs("&mut &i64"), "i64")
+        self.assertEqual(
+            checker.subst_assoc("<T as Iterator>::Item", {"<T as Iterator>::Item": "char"}),
+            "char",
+        )
 
 
 if __name__ == "__main__":

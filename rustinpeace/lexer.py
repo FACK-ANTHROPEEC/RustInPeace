@@ -37,6 +37,8 @@ KEYWORDS = {
     "trait": "TRAIT",
     "const": "CONST",
     "static": "STATIC",
+    "extern": "EXTERN",
+    "crate": "CRATE",
 }
 
 # longest first
@@ -262,6 +264,11 @@ def lex(src: str, filename: str = ""):
                 matched = True
                 break
         if matched:
+            continue
+
+        if c == "$":
+            advance()
+            add("DOLLAR", "$", "$", sl, sc, line, col)
             continue
 
         if c in SINGLE:

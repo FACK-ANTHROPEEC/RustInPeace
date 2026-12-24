@@ -2,12 +2,24 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    array_parts, base, compat, fn_type_parts, is_fn_type, mentions_typevar, slice_elem, split_args,
-    subst_type, type_head,
+    array_parts, base, compat, fn_type_parts, is_fn_type, is_infer_var, mentions_typevar,
+    slice_elem, split_args, subst_type, type_head,
 )
 
 
 class CallMixin:
+    def _require_byte_vec(self, t, span, expected_desc="Vec<u8>"):
+        resolved = self.resolve_ty(t)
+        if resolved.startswith("Vec<") and resolved.endswith(">"):
+            elem = self.resolve_ty(resolved[4:-1])
+            if elem in ("u8", "i64"):
+                return True
+            if is_infer_var(elem) or elem == "?":
+                self.unify_ty(elem, "u8")
+                return True
+        self.type_mismatch(expected_desc, resolved, span)
+        return False
+
     def _check_call(self, e, hint=None):
         # borrows created by call arguments are temporaries: they end with the call
         marker = len(self.borrows)
@@ -109,6 +121,53 @@ class CallMixin:
                 self._arity(0, args, e, "method `flush`")
                 e.call_kind = "io_flush"
                 return "Result<(),String>"
+            if full == ("std", "io", "stderr"):
+                self._arity(0, args, e, "function `std::io::stderr`")
+                e.call_kind = "stderr"
+                return "Stderr"
+            if full == ("std", "io", "stdout"):
+                self._arity(0, args, e, "function `std::io::stdout`")
+                e.call_kind = "stdout"
+                return "Stdout"
+            if full == ("std", "io", "stdin"):
+                self._arity(0, args, e, "function `std::io::stdin`")
+                e.call_kind = "stdin"
+                return "Stdin"
+            if full == ("std", "process", "exit"):
+                self._arity(1, args, e, "function `std::process::exit`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("i64", "i32", "u8", "usize", "isize"):
+                    self.type_mismatch("i32", t, args[0].span)
+                e.call_kind = "process_exit"
+                return "!"
+            if full == ("std", "env", "args"):
+                self._arity(0, args, e, "function `std::env::args`")
+                e.call_kind = "env_args"
+                return "Iter<String>"
+            if full in (
+                ("BTreeMap", "new"),
+                ("std", "collections", "BTreeMap", "new"),
+                ("std", "collections", "btree_map", "BTreeMap", "new"),
+            ):
+                self._arity(0, args, e, "function `BTreeMap::new`")
+                e.call_kind = "btreemap_new"
+                return f"BTreeMap<{self.fresh_infer()},{self.fresh_infer()}>"
+            if full in (
+                ("HashMap", "new"),
+                ("std", "collections", "HashMap", "new"),
+                ("std", "collections", "hash_map", "HashMap", "new"),
+            ):
+                self._arity(0, args, e, "function `HashMap::new`")
+                e.call_kind = "hashmap_new"
+                return f"HashMap<{self.fresh_infer()},{self.fresh_infer()}>"
+            if full in (
+                ("HashSet", "new"),
+                ("std", "collections", "HashSet", "new"),
+                ("std", "collections", "hash_set", "HashSet", "new"),
+            ):
+                self._arity(0, args, e, "function `HashSet::new`")
+                e.call_kind = "hashset_new"
+                return f"HashSet<{self.fresh_infer()}>"
             if tuple(parts) in (("std", "cmp", "max"), ("std", "cmp", "min")):
                 return self._check_mini_std_call(tuple(parts), args, e)
             if parts == ["std", "env", "args_os"]:
@@ -131,16 +190,26 @@ class CallMixin:
                 return dst
             if parts == ["Vec", "from"]:
                 self._arity(1, args, e, "function `Vec::from`")
-                t = base(self.check_expr(args[0]))
-                if not (t.startswith("Vec<") and t.endswith(">")):
+                t = self.resolve_ty(base(self.check_expr(args[0])))
+                ap = array_parts(t)
+                se = slice_elem(t)
+                if t.startswith("Vec<") and t.endswith(">"):
+                    res_t = t
+                elif ap is not None:
+                    res_t = f"Vec<{ap[0]}>"
+                elif se is not None:
+                    res_t = f"Vec<{se}>"
+                elif t in ("str", "String"):
+                    res_t = "Vec<u8>"
+                else:
                     raise CompileError(
                         f"the trait bound `Vec<_>: From<{t}>` is not satisfied",
                         code="E0277", span=e.span,
                         labels=[Label(e.span, f"`{t}` cannot be converted into a `Vec` in this compiler", True)],
-                        note="this compiler only supports `Vec::from` on another `Vec`")
+                        note="supported `Vec::from` sources: `Vec<T>`, `[T; N]`, `&[T]`, `&str`, `String`")
                 self.move_if_needed(args[0])
                 e.call_kind = "vec_from"
-                return t
+                return res_t
             if parts == ["String", "new"]:
                 self._arity(0, args, e, "function `String::new`")
                 e.call_kind = "string_new"
@@ -161,8 +230,7 @@ class CallMixin:
             if parts == ["String", "from_utf8"]:
                 self._arity(1, args, e, "function `String::from_utf8`")
                 t = base(self.check_expr(args[0]))
-                if not (t.startswith("Vec<") and t.endswith(">")):
-                    self.type_mismatch("Vec<u8>", t, args[0].span)
+                self._require_byte_vec(t, args[0].span, "Vec<u8>")
                 self.move_if_needed(args[0])
                 e.call_kind = "from_utf8"
                 return "Result<String,String>"
@@ -250,6 +318,25 @@ class CallMixin:
             e.call_kind = "builtin_fn"
             e.builtin_fn = name
             return t1
+        if path == ("std", "io", "stderr"):
+            self._arity(0, args, e, "function `std::io::stderr`")
+            e.call_kind = "stderr"
+            return "Stderr"
+        if path == ("std", "io", "stdout"):
+            self._arity(0, args, e, "function `std::io::stdout`")
+            e.call_kind = "stdout"
+            return "Stdout"
+        if path == ("std", "process", "exit"):
+            self._arity(1, args, e, "function `std::process::exit`")
+            t = base(self.check_expr(args[0]))
+            if t not in ("i64", "i32", "u8", "usize", "isize"):
+                self.type_mismatch("i32", t, args[0].span)
+            e.call_kind = "process_exit"
+            return "!"
+        if path == ("std", "env", "args"):
+            self._arity(0, args, e, "function `std::env::args`")
+            e.call_kind = "env_args"
+            return "Vec<String>"
         if path == ("std", "vec", "Vec"):
             raise CompileError("`Vec` is a type, not a function", span=e.span)
         raise CompileError(
@@ -351,6 +438,14 @@ class CallMixin:
                 self.require_mut_borrow(recv)
                 e.call_kind = "builtin"
                 return f"Option<{elem}>"
+            if name == "nth":
+                self._arity(1, args, e, "method `nth`")
+                self.require_mut_borrow(recv)
+                it = base(self.check_expr(args[0]))
+                if it != "i64":
+                    self.type_mismatch("i64", it, args[0].span)
+                e.call_kind = "builtin"
+                return f"Option<{elem}>"
             adapted = self._check_adapter(e, elem, hint=hint)
             if adapted is not None:
                 return self._apply_turbofish(e, adapted)
@@ -430,6 +525,44 @@ class CallMixin:
                 self._arity(0, args, e, "method `iter`")
                 e.call_kind = "builtin"
                 return f"Iter<{elem}>"
+            if name == "dedup":
+                self._arity(0, args, e, "method `dedup`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return "()"
+            if name == "drain":
+                self._arity(1, args, e, "method `drain`")
+                self.require_mut_borrow(recv)
+                self.check_expr(args[0])
+                e.call_kind = "builtin"
+                return f"Iter<{elem}>"
+            if name == "extend":
+                self._arity(1, args, e, "method `extend`")
+                self.require_mut_borrow(recv)
+                self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "builtin"
+                return "()"
+            if name == "sort_unstable":
+                self._arity(0, args, e, "method `sort_unstable`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return "()"
+            if name == "sort_unstable_by_key":
+                self._arity(1, args, e, "method `sort_unstable_by_key`")
+                self.require_mut_borrow(recv)
+                cl = args[0]
+                if not isinstance(cl, A.Closure):
+                    t = base(self.check_expr(cl))
+                    raise CompileError(
+                        f"the method `sort_unstable_by_key` expects a closure here, found `{t}`",
+                        code="E0277", span=cl.span,
+                        labels=[Label(cl.span, f"`{t}` is not a closure", True)])
+                rel = self.resolve_ty(elem)
+                t = self._check_closure(cl, params=[rel] if rel != "?" else None)
+                cl.ty = t
+                e.call_kind = "builtin"
+                return "()"
             if name == "join" and base(elem) in ("String", "str"):
                 self._arity(1, args, e, "method `join`")
                 t = base(self.check_expr(args[0]))
@@ -503,6 +636,14 @@ class CallMixin:
             if name == "next":
                 self._arity(0, args, e, "method `next`")
                 self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return f"Option<{elem}>"
+            if name == "nth":
+                self._arity(1, args, e, "method `nth`")
+                self.require_mut_borrow(recv)
+                it = base(self.check_expr(args[0]))
+                if it != "i64":
+                    self.type_mismatch("i64", it, args[0].span)
                 e.call_kind = "builtin"
                 return f"Option<{elem}>"
             if name == "clone":
@@ -590,8 +731,35 @@ class CallMixin:
                 return "String"
             if name == "parse":
                 self._arity(0, args, e, "method `parse`")
+                parse_targets = {
+                    "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+                    "usize", "isize", "i128", "u128", "f64", "f32",
+                }
+                target = None
+                if e.turbofish:
+                    declared = base(self.norm_type(e.turbofish[0]))
+                    if declared in parse_targets:
+                        target = declared
+                    else:
+                        raise CompileError(
+                            f"the trait bound `{declared}: FromStr` is not satisfied",
+                            code="E0277", span=e.span,
+                            labels=[Label(e.span, f"cannot parse `&str` into `{declared}`", True)])
+                elif hint is not None:
+                    hb = base(hint)
+                    if hb.startswith("Result<") and hb.endswith(">"):
+                        hparts = split_args(hb[7:-1])
+                        if hparts:
+                            cand = base(hparts[0])
+                            if cand in parse_targets:
+                                target = cand
+                    elif hb in parse_targets:
+                        target = hb
+                if target is None:
+                    target = "i64"
                 e.call_kind = "builtin"
-                return "Result<i64, String>"
+                e.parse_target = target
+                return f"Result<{target}, String>"
             if name == "repeat":
                 self._arity(1, args, e, "method `repeat`")
                 t = base(self.check_expr(args[0]))
@@ -608,6 +776,11 @@ class CallMixin:
                 return "String"
             if name == "is_ascii_digit":
                 self._arity(0, args, e, "method `is_ascii_digit`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name in ("is_alphabetic", "is_alphanumeric", "is_numeric",
+                        "is_uppercase", "is_lowercase"):
+                self._arity(0, args, e, f"method `{name}`")
                 e.call_kind = "builtin"
                 return "bool"
             if name == "to_digit":
@@ -628,13 +801,158 @@ class CallMixin:
                 self._arity(1, args, e, "method `read_to_end`")
                 self.require_mut_borrow(recv)
                 t = base(self.check_expr(args[0]))
-                if not (t.startswith("Vec<") and t.endswith(">")):
-                    self.type_mismatch("&mut Vec<u8>", t, args[0].span)
+                self._require_byte_vec(t, args[0].span, "&mut Vec<u8>")
                 for local, upath in self.uses.items():
                     if upath == ("std", "io", "Read"):
                         self.used_imports.add(local)
                 e.call_kind = "builtin"
                 return "Result<i64,String>"
+            if name == "read_to_string":
+                self._arity(1, args, e, "method `read_to_string`")
+                self.require_mut_borrow(recv)
+                t = base(self.check_expr(args[0]))
+                if t != "String":
+                    self.type_mismatch("&mut String", t, args[0].span)
+                for local, upath in self.uses.items():
+                    if upath == ("std", "io", "Read"):
+                        self.used_imports.add(local)
+                e.call_kind = "builtin"
+                return "Result<i64,String>"
+            self.no_method(name, rt, e.span)
+
+        if rt == "Stdin":
+            if name == "read_line":
+                self._arity(1, args, e, "method `read_line`")
+                t = base(self.check_expr(args[0]))
+                if t != "String":
+                    self.type_mismatch("&mut String", t, args[0].span)
+                e.call_kind = "builtin"
+                return "Result<i64,String>"
+            self.no_method(name, rt, e.span)
+
+        if rt in ("io::Error", "std::io::Error", "Error"):
+            if name == "raw_os_error":
+                self._arity(0, args, e, "method `raw_os_error`")
+                e.call_kind = "builtin"
+                return "Option<i64>"
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            self.no_method(name, rt, e.span)
+
+        if head in ("HashMap", "BTreeMap") and rargs is not None and len(rargs) == 2:
+            kt, vt = rargs[0], rargs[1]
+            if name == "entry":
+                self._arity(1, args, e, "method `entry`")
+                self.require_mut_borrow(recv)
+                at = self.resolve_ty(self.check_expr(args[0], hint=kt))
+                rkt = self.resolve_ty(kt)
+                if not compat(rkt, at):
+                    self.type_mismatch(rkt, base(at), args[0].span)
+                self.unify_ty(rkt, base(at))
+                rkt = self.resolve_ty(rkt)
+                rvt = self.resolve_ty(vt)
+                self.move_if_needed(args[0])
+                e.call_kind = "builtin"
+                return f"Entry<{rkt},{rvt}>"
+            if name == "insert":
+                self._arity(2, args, e, "method `insert`")
+                self.require_mut_borrow(recv)
+                ka = self.resolve_ty(self.check_expr(args[0], hint=kt))
+                rkt = self.resolve_ty(kt)
+                if not compat(rkt, ka):
+                    self.type_mismatch(rkt, base(ka), args[0].span)
+                self.unify_ty(rkt, base(ka))
+                va = self.resolve_ty(self.check_expr(args[1], hint=vt))
+                rvt = self.resolve_ty(vt)
+                if not compat(rvt, va):
+                    self.type_mismatch(rvt, base(va), args[1].span)
+                self.unify_ty(rvt, base(va))
+                rvt = self.resolve_ty(rvt)
+                self.move_if_needed(args[0])
+                self.move_if_needed(args[1])
+                e.call_kind = "builtin"
+                return f"Option<{rvt}>"
+
+        if head == "Entry" and rargs is not None:
+            kt = rargs[0] if len(rargs) >= 2 else "?"
+            vt = rargs[1] if len(rargs) >= 2 else rargs[0]
+            if name == "or_insert":
+                self._arity(1, args, e, "method `or_insert`")
+                at = self.resolve_ty(self.check_expr(args[0], hint=vt))
+                rvt = self.resolve_ty(vt)
+                if not compat(rvt, at):
+                    self.type_mismatch(rvt, base(at), args[0].span)
+                self.unify_ty(rvt, base(at))
+                rvt = self.resolve_ty(rvt)
+                self.move_if_needed(args[0])
+                e.call_kind = "builtin"
+                return f"&mut {rvt}"
+            if name == "or_insert_with":
+                self._arity(1, args, e, "method `or_insert_with`")
+                cl = args[0]
+                if not isinstance(cl, A.Closure):
+                    t = base(self.check_expr(cl))
+                    raise CompileError(
+                        f"the method `or_insert_with` expects a closure here, found `{t}`",
+                        code="E0277", span=cl.span,
+                        labels=[Label(cl.span, f"`{t}` is not a closure", True)])
+                t = self._check_closure(cl, params=[])
+                cl.ty = t
+                cret = fn_type_parts(t)[1]
+                rvt = self.resolve_ty(vt)
+                if not compat(rvt, cret):
+                    self.type_mismatch(rvt, base(cret), cl.body.span)
+                self.unify_ty(rvt, base(cret))
+                rvt = self.resolve_ty(rvt)
+                e.call_kind = "builtin"
+                return f"&mut {rvt}"
+            if name == "and_modify":
+                self._arity(1, args, e, "method `and_modify`")
+                cl = args[0]
+                if not isinstance(cl, A.Closure):
+                    t = base(self.check_expr(cl))
+                    raise CompileError(
+                        f"the method `and_modify` expects a closure here, found `{t}`",
+                        code="E0277", span=cl.span,
+                        labels=[Label(cl.span, f"`{t}` is not a closure", True)])
+                rvt = self.resolve_ty(vt)
+                t = self._check_closure(cl, params=[f"&mut {rvt}"])
+                cl.ty = t
+                e.call_kind = "builtin"
+                return f"Entry<{kt},{rvt}>"
+            self.no_method(name, rt, e.span)
+
+        if head == "HashSet" and rargs is not None and len(rargs) == 1:
+            elem = rargs[0]
+            if name == "insert":
+                self._arity(1, args, e, "method `insert`")
+                self.require_mut_borrow(recv)
+                at = self.resolve_ty(self.check_expr(args[0], hint=elem))
+                rel = self.resolve_ty(elem)
+                if not compat(rel, at):
+                    self.type_mismatch(rel, base(at), args[0].span)
+                self.unify_ty(rel, base(at))
+                self.move_if_needed(args[0])
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "contains":
+                self._arity(1, args, e, "method `contains`")
+                at = base(self.resolve_ty(self.check_expr(args[0], hint=elem)))
+                rel = self.resolve_ty(elem)
+                if not compat(rel, at):
+                    self.type_mismatch(rel, at, args[0].span)
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "len":
+                self._arity(0, args, e, "method `len`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "is_empty":
+                self._arity(0, args, e, "method `is_empty`")
+                e.call_kind = "builtin"
+                return "bool"
             self.no_method(name, rt, e.span)
 
         if rt == "i64":
@@ -691,6 +1009,28 @@ class CallMixin:
                     self.type_mismatch(inner, base(t), args[0].span)
                 self.move_if_needed(args[0])
                 return inner
+            if name == "unwrap_or_else":
+                self._arity(1, args, e, "method `unwrap_or_else`")
+                cl = args[0]
+                if not isinstance(cl, A.Closure):
+                    t = base(self.check_expr(cl))
+                    raise CompileError(
+                        f"the method `unwrap_or_else` expects a closure here, found `{t}`",
+                        code="E0277", span=cl.span,
+                        labels=[Label(cl.span, f"`{t}` is not a closure", True)])
+                t = self._check_closure(cl, params=[])
+                cl.ty = t
+                cret = fn_type_parts(t)[1]
+                if not compat(inner, cret):
+                    self.type_mismatch(inner, base(cret), cl.body.span)
+                e.call_kind = "builtin"
+                return inner
+            if name == "ok_or":
+                self._arity(1, args, e, "method `ok_or`")
+                et = base(self.check_expr(args[0]))
+                self.move_if_needed(args[0])
+                e.call_kind = "builtin"
+                return f"Result<{inner},{et}>"
             if name == "expect":
                 self._arity(1, args, e, "method `expect`")
                 t = base(self.check_expr(args[0]))
@@ -745,6 +1085,7 @@ class CallMixin:
         if rt.startswith("Result<") and rt.endswith(">"):
             parts = split_args(rt[7:-1])
             ok_t = parts[0] if parts else "?"
+            err_t = parts[1] if len(parts) > 1 else "?"
             if name == "unwrap":
                 self._arity(0, args, e, "method `unwrap`")
                 return ok_t
@@ -754,6 +1095,22 @@ class CallMixin:
                 if not compat(ok_t, t):
                     self.type_mismatch(ok_t, base(t), args[0].span)
                 self.move_if_needed(args[0])
+                return ok_t
+            if name == "unwrap_or_else":
+                self._arity(1, args, e, "method `unwrap_or_else`")
+                cl = args[0]
+                if not isinstance(cl, A.Closure):
+                    t = base(self.check_expr(cl))
+                    raise CompileError(
+                        f"the method `unwrap_or_else` expects a closure here, found `{t}`",
+                        code="E0277", span=cl.span,
+                        labels=[Label(cl.span, f"`{t}` is not a closure", True)])
+                t = self._check_closure(cl, params=[err_t] if err_t != "?" else None)
+                cl.ty = t
+                cret = fn_type_parts(t)[1]
+                if not compat(ok_t, cret):
+                    self.type_mismatch(ok_t, base(cret), cl.body.span)
+                e.call_kind = "builtin"
                 return ok_t
             if name in ("is_ok", "is_err"):
                 self._arity(0, args, e, f"method `{name}`")

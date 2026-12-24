@@ -44,24 +44,35 @@ class _RpErr:
         return "Err(" + _rp_debug(self.value) + ")"
 
 
+def _rp_escape_char(s, for_str=False):
+    if s == "\\":
+        return "\\\\"
+    if s == "\n":
+        return "\\n"
+    if s == "\r":
+        return "\\r"
+    if s == "\t":
+        return "\\t"
+    if s == "\0":
+        return "\\0"
+    if for_str and s == '"':
+        return '\\"'
+    if not for_str and s == "'":
+        return "\\'"
+    o = ord(s)
+    if o < 0x20 or o == 0x7F:
+        return f"\\u{{{o:x}}}"
+    return s
+
+
 class _RpChar(str):
     """A single Rust char: behaves like a Python str everywhere except Debug."""
 
     def __repr__(self):
         s = str(self)
-        if s == "\\":
-            return "'\\\\'"
-        if s == "'":
-            return "'\\''"
-        if s == "\n":
-            return "'\\n'"
-        if s == "\r":
-            return "'\\r'"
-        if s == "\t":
-            return "'\\t'"
-        if s == "\0":
-            return "'\\0'"
-        return "'" + s + "'"
+        if len(s) == 1:
+            return "'" + _rp_escape_char(s, for_str=False) + "'"
+        return "'" + "".join(_rp_escape_char(c, for_str=False) for c in s) + "'"
 
 
 def _rp_debug(val):
@@ -72,8 +83,7 @@ def _rp_debug(val):
     if isinstance(val, _RpChar):
         return repr(val)
     if isinstance(val, str):
-        return '"' + val.replace("\\", "\\\\").replace('"', '\\"') \
-            .replace("\n", "\\n").replace("\t", "\\t") + '"'
+        return '"' + "".join(_rp_escape_char(c, for_str=True) for c in val) + '"'
     if isinstance(val, list):
         return "[" + ", ".join(_rp_debug(x) for x in val) + "]"
     if isinstance(val, tuple):
@@ -81,6 +91,8 @@ def _rp_debug(val):
         return "(" + inner + ("," if len(val) == 1 else "") + ")"
     if isinstance(val, dict):
         return "{" + ", ".join(f"{_rp_debug(k)}: {_rp_debug(v)}" for k, v in val.items()) + "}"
+    if isinstance(val, set):
+        return "{" + ", ".join(_rp_debug(x) for x in val) + "}"
     if isinstance(val, (_RpSome, _RpOk, _RpErr)):
         return repr(val)
     return repr(val)
@@ -360,15 +372,39 @@ def _rp_split(s, sep, loc=None):
     return _RpListIter(s.split(sep))
 
 
-def _rp_parse_i64(s):
+def _rp_parse_int(s, bits=64, signed=True):
     t = _rp_to_string(s)
-    body = t[1:] if t[:1] in "+-" else t
-    if body == "" or not body.isdigit():
+    neg = False
+    if t.startswith("-"):
+        if not signed:
+            return _RpErr("invalid digit found in string")
+        neg = True
+        body = t[1:]
+    elif t.startswith("+"):
+        body = t[1:]
+    else:
+        body = t
+    if body == "" or not (body.isascii() and body.isdigit()):
         return _RpErr("invalid digit found in string")
     try:
-        return _RpOk(int(t))
+        val = -int(body) if neg else int(body)
     except ValueError:
         return _RpErr("number too large to fit in target type")
+    if signed:
+        lo = -(1 << (bits - 1))
+        hi = (1 << (bits - 1)) - 1
+    else:
+        lo = 0
+        hi = (1 << bits) - 1
+    if val < lo:
+        return _RpErr("number too small to fit in target type")
+    if val > hi:
+        return _RpErr("number too large to fit in target type")
+    return _RpOk(val)
+
+
+def _rp_parse_i64(s):
+    return _rp_parse_int(s, 64, True)
 
 
 # iterator adapters: lazy stateful iterators (Rust's Iterator model)
@@ -423,7 +459,19 @@ def _rp_nth(it, i, loc=None):
         if 0 <= i < len(it._args):
             return _RpSome(it._args[i])
         return None
-    raise TypeError("nth is only implemented for std::env::args_os() in this compiler")
+    if i < 0:
+        return None
+    if isinstance(it, _RpIterBase) or hasattr(it, "__next__"):
+        for _ in range(i):
+            try:
+                next(it)
+            except StopIteration:
+                return None
+        try:
+            return _RpSome(next(it))
+        except StopIteration:
+            return None
+    raise TypeError("nth requires an iterator or std::env::args_os()")
 
 
 def _rp_into_string(x):
@@ -434,6 +482,26 @@ def _rp_result_ok(r):
     if isinstance(r, _RpOk):
         return _RpSome(r.value)
     return None
+
+
+def _rp_option_ok_or(opt, err):
+    if isinstance(opt, _RpSome):
+        return _RpOk(opt.value)
+    return _RpErr(err)
+
+
+def _rp_option_unwrap_or_else(opt, f):
+    if isinstance(opt, _RpSome):
+        return opt.value
+    return f()
+
+
+def _rp_result_unwrap_or_else(res, f):
+    if isinstance(res, _RpOk):
+        return res.value
+    if isinstance(res, _RpErr):
+        return f(res.value)
+    return res
 
 
 def _rp_and_then(opt, f):
@@ -677,6 +745,31 @@ def _rp_is_ascii_digit(c):
     return "0" <= c <= "9"
 
 
+def _rp_char_is_alphabetic(c):
+    s = str(c)
+    return len(s) == 1 and s.isalpha()
+
+
+def _rp_char_is_alphanumeric(c):
+    s = str(c)
+    return len(s) == 1 and s.isalnum()
+
+
+def _rp_char_is_numeric(c):
+    s = str(c)
+    return len(s) == 1 and s.isnumeric()
+
+
+def _rp_char_is_uppercase(c):
+    s = str(c)
+    return len(s) == 1 and s.isupper()
+
+
+def _rp_char_is_lowercase(c):
+    s = str(c)
+    return len(s) == 1 and s.islower()
+
+
 def _rp_to_digit(c, radix):
     if len(c) != 1:
         return None
@@ -772,6 +865,154 @@ def _rp_collect_map(it):
     return {k: v for k, v in it}
 
 
+def _rp_collect_set(it):
+    return set(it)
+
+
+def _rp_set_insert(s, x):
+    if x in s:
+        return False
+    s.add(x)
+    return True
+
+
+def _rp_set_contains(s, x):
+    return x in s
+
+
+def _rp_iter_all(it, pred):
+    for x in it:
+        if not pred(x):
+            return False
+    return True
+
+
+def _rp_iter_any(it, pred):
+    for x in it:
+        if pred(x):
+            return True
+    return False
+
+
+def _rp_iter_last(it):
+    found = False
+    last = None
+    for x in it:
+        found = True
+        last = x
+    return _RpSome(last) if found else None
+
+
+def _rp_iter_eq(it1, it2):
+    a = iter(it1)
+    b = iter(it2)
+    sentinel = object()
+    while True:
+        x = next(a, sentinel)
+        y = next(b, sentinel)
+        if x is sentinel and y is sentinel:
+            return True
+        if x is sentinel or y is sentinel or x != y:
+            return False
+
+
+def _rp_iter_for_each(it, f):
+    for x in it:
+        f(x)
+
+
+def _rp_vec_dedup(v):
+    if len(v) < 2:
+        return
+    write = 1
+    for read in range(1, len(v)):
+        if v[read] != v[write - 1]:
+            v[write] = v[read]
+            write += 1
+    del v[write:]
+
+
+def _rp_vec_drain(v, start=None, end=None, loc=None):
+    n = len(v)
+    s = 0 if start is None else start
+    e = n if end is None else end
+    if s < 0 or s > n:
+        _rp_panic("range start index " + str(s) + " out of range for slice of length " + str(n), loc)
+    if e < 0 or e > n:
+        _rp_panic("range end index " + str(e) + " out of range for slice of length " + str(n), loc)
+    if s > e:
+        _rp_panic("slice index starts at " + str(s) + " but ends at " + str(e), loc)
+    out = list(v[s:e])
+    del v[s:e]
+    return out
+
+
+def _rp_vec_extend(v, it):
+    v.extend(it)
+
+
+class _RpMapRef:
+    """One-element mutable ref box (`box[0]`) backed directly by `m[key]`."""
+    __slots__ = ("_map", "_key")
+
+    def __init__(self, m, key):
+        self._map = m
+        self._key = key
+
+    def __getitem__(self, idx):
+        if idx != 0:
+            raise IndexError(idx)
+        return self._map[self._key]
+
+    def __setitem__(self, idx, val):
+        if idx != 0:
+            raise IndexError(idx)
+        self._map[self._key] = val
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        yield self._map[self._key]
+
+    def __repr__(self):
+        return "[" + _rp_debug(self._map[self._key]) + "]"
+
+
+class _RpEntry:
+    """Rust `Entry<'a, K, V>` view over a Python dict."""
+    __slots__ = ("_map", "_key")
+
+    def __init__(self, m, key):
+        self._map = m
+        self._key = key
+
+    def or_insert(self, default):
+        if self._key not in self._map:
+            self._map[self._key] = default
+        return _RpMapRef(self._map, self._key)
+
+    def or_insert_with(self, f):
+        if self._key not in self._map:
+            self._map[self._key] = f()
+        return _RpMapRef(self._map, self._key)
+
+    def and_modify(self, f):
+        if self._key in self._map:
+            f(_RpMapRef(self._map, self._key))
+        return self
+
+
+def _rp_entry(m, key):
+    return _RpEntry(m, key)
+
+
+def _rp_map_iter(m, sorted_keys=False):
+    if sorted_keys:
+        return _RpListIter([(k, m[k]) for k in sorted(m.keys())])
+    return _RpListIter(list(m.items()))
+
+
 def _rp_iabs(x, loc=None):
     if _RP_OVERFLOW and x == -(1 << 63):
         _rp_panic("attempt to negate with overflow", loc)
@@ -798,18 +1039,50 @@ class _RpFile:
         self.f = f
 
 
+class _RpIoError:
+    """Minimal Rust `std::io::Error` representation."""
+    __slots__ = ("message", "errno")
+
+    def __init__(self, message, errno=None):
+        self.message = str(message)
+        self.errno = errno
+
+    def raw_os_error(self):
+        return self.errno
+
+    def to_string(self):
+        return str(self)
+
+    def __str__(self):
+        if self.errno is not None:
+            return f"{self.message} (os error {self.errno})"
+        return self.message
+
+    def __repr__(self):
+        return f"IoError({self.message!r}, errno={self.errno!r})"
+
+
+def _rp_io_error(exc_or_msg):
+    if isinstance(exc_or_msg, _RpIoError):
+        return exc_or_msg
+    if isinstance(exc_or_msg, OSError):
+        msg = exc_or_msg.strerror or str(exc_or_msg)
+        return _RpIoError(msg, exc_or_msg.errno)
+    return _RpIoError(str(exc_or_msg), None)
+
+
 def _rp_file_open(path, loc=None):
     try:
         return _RpOk(_RpFile(open(str(path), "rb")))
     except OSError as exc:
-        return _RpErr("No such file or directory (os error %s)" % (exc.errno,))
+        return _RpErr(_rp_io_error(exc))
 
 
 def _rp_file_read_to_end(f, buf, loc=None):
     try:
         data = f.f.read()
     except OSError as exc:
-        return _RpErr(str(exc))
+        return _RpErr(_rp_io_error(exc))
     buf.extend(data)
     return _RpOk(len(data))
 
@@ -823,6 +1096,96 @@ def _rp_from_utf8(data, loc=None):
 
 def _rp_io_flush():
     return _RpOk(None)
+
+
+def _rp_stderr():
+    return _rp_sys.stderr
+
+
+def _rp_stdout():
+    return _rp_sys.stdout
+
+
+def _rp_stdin():
+    return _rp_sys.stdin
+
+
+def _rp_read_line(stream, buf):
+    if isinstance(buf, _RpMapRef):
+        if not isinstance(buf[0], str):
+            return _RpErr("read_line buffer must be a mutable String box")
+    elif not (isinstance(buf, list) and len(buf) == 1 and isinstance(buf[0], str)):
+        return _RpErr("read_line buffer must be a mutable String box")
+    try:
+        line = stream.readline()
+    except OSError as exc:
+        return _RpErr(_rp_io_error(exc))
+    buf[0] = buf[0] + line
+    return _RpOk(len(line.encode("utf-8")))
+
+
+def _rp_vec_from(x):
+    if isinstance(x, str):
+        return list(x.encode("utf-8"))
+    if isinstance(x, (list, tuple)):
+        return [_rp_clone(e) for e in x]
+    return list(x)
+
+
+def _rp_write(target, text):
+    s = _rp_to_string(text)
+    if isinstance(target, _RpMapRef):
+        target[0] = target[0] + s
+        return _RpOk(None)
+    if isinstance(target, list):
+        if len(target) == 1 and isinstance(target[0], str):
+            target[0] = target[0] + s
+            return _RpOk(None)
+        return _RpErr("write target list is not a String box")
+    if isinstance(target, _RpFile):
+        try:
+            mode = getattr(target.f, "mode", "")
+            if "b" in mode:
+                target.f.write(s.encode("utf-8"))
+            else:
+                target.f.write(s)
+            return _RpOk(None)
+        except OSError as exc:
+            return _RpErr(_rp_io_error(exc))
+    if hasattr(target, "write"):
+        try:
+            target.write(s)
+            return _RpOk(None)
+        except OSError as exc:
+            return _RpErr(_rp_io_error(exc))
+    return _RpErr(_rp_io_error("unsupported write target"))
+
+
+def _rp_writeln(target, text):
+    return _rp_write(target, _rp_to_string(text) + "\n")
+
+
+def _rp_process_exit(code):
+    _rp_sys.exit(int(code))
+
+
+def _rp_env_args():
+    return list(_rp_sys.argv)
+
+
+def _rp_file_read_to_string(path, buf):
+    if isinstance(buf, _RpMapRef):
+        if not isinstance(buf[0], str):
+            return _RpErr("read_to_string buffer must be a mutable String box")
+    elif not (isinstance(buf, list) and len(buf) == 1 and isinstance(buf[0], str)):
+        return _RpErr("read_to_string buffer must be a mutable String box")
+    try:
+        with open(str(path), "r", encoding="utf-8") as f:
+            data = f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        return _RpErr(_rp_io_error(exc))
+    buf[0] = buf[0] + data
+    return _RpOk(len(data.encode("utf-8")))
 
 
 def _rp_count(it):

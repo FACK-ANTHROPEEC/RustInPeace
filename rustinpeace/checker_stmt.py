@@ -1,9 +1,10 @@
 """Statement / block / control-flow checking (fns, lets, loops, blocks)."""
 from . import ast_nodes as A
+from . import types as _ir
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Borrow, InferCtx, Var, array_parts, base, compat, is_tuple, norm_unknown, slice_elem, subst_type,
-    tuple_elems, type_head, unknown,
+    Borrow, InferCtx, Var, _format_compact, array_parts, base, compat, is_infer_var, is_tuple,
+    norm_unknown, slice_elem, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -177,6 +178,8 @@ class StmtMixin:
             self.check_let(s)
         elif isinstance(s, A.ExprStmt):
             self.check_expr(s.expr)
+        elif isinstance(s, A.WriteMacro):
+            self.check_expr(s)
         elif isinstance(s, A.Return):
             self.check_return(s)
         elif isinstance(s, A.While):
@@ -198,23 +201,72 @@ class StmtMixin:
         else:
             raise CompileError(f"unsupported statement: {type(s).__name__}", span=getattr(s, "span", None))
 
+    def _replace_wildcards(self, t):
+        """Replace every `_` wildcard in a type annotation with a fresh infer var."""
+        if "_" not in t:
+            return t
+        try:
+            parsed = _ir.parse_type(t)
+        except ValueError:
+            return t
+
+        def _walk(node):
+            if isinstance(node, _ir.WildcardType):
+                return _ir.InferVar(int(self.fresh_infer()[1:]))
+            if isinstance(node, _ir.RefType):
+                ni = _walk(node.inner)
+                return node if ni is node.inner else _ir.RefType(ni, mut=node.mut)
+            if isinstance(node, _ir.TupleType):
+                ne = tuple(_walk(x) for x in node.elems)
+                return node if ne == node.elems else _ir.TupleType(ne)
+            if isinstance(node, _ir.ArrayType):
+                ne = _walk(node.elem)
+                return node if ne is node.elem else _ir.ArrayType(ne, node.length)
+            if isinstance(node, _ir.SliceType):
+                ne = _walk(node.elem)
+                return node if ne is node.elem else _ir.SliceType(ne)
+            if isinstance(node, _ir.NamedType):
+                if not node.args:
+                    return node
+                na = tuple(_walk(a) for a in node.args)
+                return node if na == node.args else _ir.NamedType(node.name, na)
+            if isinstance(node, _ir.AssocType):
+                nb = _walk(node.base)
+                return node if nb is node.base else _ir.AssocType(nb, node.name, node.trait)
+            if isinstance(node, _ir.FnType):
+                np = tuple(_walk(p) for p in node.params)
+                nr = _walk(node.ret)
+                return node if (np == node.params and nr is node.ret) else _ir.FnType(np, nr)
+            return node
+
+        res = _walk(parsed)
+        return t if res is parsed else _format_compact(res)
+
     def check_let(self, s):
-        hint = self.norm_type(s.ty) if s.ty else None
+        hint = self._replace_wildcards(self.norm_type(s.ty)) if s.ty else None
         prev_target = self.borrow_target
         self.borrow_target = s.name if (s.pat is None and s.name and s.name != "_") else None
         try:
             t = self.check_expr(s.value, hint=hint)
         finally:
             self.borrow_target = prev_target
-        if hint is not None and "[_]" in hint:
+        hint_se = slice_elem(base(hint)) if hint is not None else None
+        if hint_se is not None and (hint_se == "_" or is_infer_var(hint_se)):
             a = base(t)
             ap = array_parts(a)
+            elem_src = None
             if ap is not None:
-                hint = hint.replace("[_]", f"[{ap[0]}]")
+                elem_src = ap[0]
             elif slice_elem(a) is not None:
-                hint = hint.replace("[_]", f"[{slice_elem(a)}]")
+                elem_src = slice_elem(a)
             elif a.startswith("Vec<") and a.endswith(">"):
-                hint = hint.replace("[_]", f"[{a[4:-1]}]")
+                elem_src = a[4:-1]
+            if elem_src is not None:
+                if is_infer_var(hint_se):
+                    self.unify_ty(hint_se, elem_src)
+                    hint = self.resolve_ty(hint)
+                else:
+                    hint = hint.replace("[_]", f"[{elem_src}]")
         if hint is not None:
             if not compat(hint, t):
                 self.type_mismatch(hint, base(t), s.value.span)
@@ -222,7 +274,11 @@ class StmtMixin:
             t = self.resolve_ty(hint)
         else:
             t = self.resolve_ty(norm_unknown(t, hint))
-            if unknown(t) and not (t.startswith("Vec<") and t.endswith(">")):
+            defer_infer = any(
+                t.startswith(p) and t.endswith(">")
+                for p in ("Vec<", "HashMap<", "BTreeMap<", "HashSet<")
+            )
+            if unknown(t) and not defer_infer:
                 shown = s.name if s.pat is None else "(..)"
                 raise CompileError(
                     "type annotations needed", code="E0282", span=s.span,
@@ -326,6 +382,12 @@ class StmtMixin:
         elem = None
         marker = len(self.borrows)
         if isinstance(it, A.Range):
+            if it.start is None or it.end is None:
+                raise CompileError(
+                    "open-ended ranges are not supported in `for` loops",
+                    code="E0277", span=it.span,
+                    labels=[Label(it.span, "write both ends, e.g. `0..n`", True)],
+                    note="this compiler's `for` loop lowers ranges to bounded `range(start, end)`")
             a = self.check_expr(it.start)
             b = self.check_expr(it.end)
             if base(a) != "i64":

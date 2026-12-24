@@ -24,6 +24,13 @@ _PY_TYPES = {
     "()": "None",
 }
 
+_INT_PARSE_SPEC = {
+    "i8": (8, True), "i16": (16, True), "i32": (32, True),
+    "i64": (64, True), "i128": (128, True), "isize": (64, True),
+    "u8": (8, False), "u16": (16, False), "u32": (32, False),
+    "u64": (64, False), "u128": (128, False), "usize": (64, False),
+}
+
 
 def sanitize(name):
     if name in keyword.kwlist or hasattr(builtins, name) or name.startswith("_rp_"):
@@ -150,7 +157,9 @@ class CodeGen:
                 if item.name == "main":
                     self.has_main = True
         for item in self.program.items:
-            if isinstance(item, A.StructDecl):
+            if isinstance(item, A.ExternCrate):
+                pass
+            elif isinstance(item, A.StructDecl):
                 self.gen_struct(item)
             elif isinstance(item, A.EnumDecl):
                 self.gen_enum(item)
@@ -599,6 +608,11 @@ class CodeGen:
                 rng = f"range({a}, {b})"
         else:
             rng = self.gen_expr(it)
+            it_head = type_head(base(getattr(it, "ty", "")))[0]
+            if it_head == "BTreeMap":
+                rng = f"_rp_map_iter({rng}, sorted_keys=True)"
+            elif it_head == "HashMap":
+                rng = f"_rp_map_iter({rng}, sorted_keys=False)"
         if s.pat is not None:
             target = self.py_target(s.pat, declare=True)
         else:
@@ -862,6 +876,8 @@ class CodeGen:
             return f"_rp_range({start}, {end}, {'True' if e.inclusive else 'False'})"
         if isinstance(e, A.Macro):
             return self.gen_macro(e)
+        if isinstance(e, A.WriteMacro):
+            return self.gen_write_macro(e)
         if isinstance(e, A.StructLit):
             cls = self.struct_py[e.name]
             if not e.fields:
@@ -1084,6 +1100,20 @@ class CodeGen:
             return f"_rp_from_utf8({args}, {self.loc(e)})"
         if kind == "io_flush":
             return "_rp_io_flush()"
+        if kind == "stderr":
+            return "_rp_stderr()"
+        if kind == "stdout":
+            return "_rp_stdout()"
+        if kind == "stdin":
+            return "_rp_stdin()"
+        if kind == "process_exit":
+            return f"_rp_process_exit({args})"
+        if kind == "env_args":
+            return "_rp_iter(_rp_env_args())"
+        if kind in ("btreemap_new", "hashmap_new"):
+            return "{}"
+        if kind == "hashset_new":
+            return "set()"
         if kind == "vec_new":
             return "[]"
         if kind == "enum_variant":
@@ -1097,7 +1127,7 @@ class CodeGen:
         if kind == "builtin_fn":
             return f"{e.builtin_fn}({args})"
         if kind == "vec_from":
-            return f"_rp_clone({args})"
+            return f"_rp_vec_from({args})"
         raise CompileError(f"internal codegen error: unknown call kind {kind!r}",
                            span=getattr(e, "span", None))
 
@@ -1135,24 +1165,65 @@ class CodeGen:
             return f"_rp_repeat({rcv()}, {args})"
         if name == "is_ascii_digit":
             return f"_rp_is_ascii_digit({rcv()})"
+        if name in ("is_alphabetic", "is_alphanumeric", "is_numeric", "is_uppercase", "is_lowercase"):
+            return f"_rp_char_{name}({rcv()})"
         if name == "to_digit":
             return f"_rp_to_digit({rcv()}, {args})"
         if name == "chars":
             return f"_rp_chars({rcv()})"
-        if name in ("iter", "into_iter"):
-            return f"_rp_iter({rcv()})"
         if name in ("iter", "into_iter", "iter_mut"):
+            recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
+            if recv_head == "BTreeMap":
+                return f"_rp_map_iter({rcv()}, sorted_keys=True)"
+            if recv_head == "HashMap":
+                return f"_rp_map_iter({rcv()}, sorted_keys=False)"
             return f"_rp_iter({rcv()})"
+        if name == "raw_os_error":
+            return f"{rcv()}.raw_os_error()"
         if name == "split_at_mut":
             return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
         if name == "read_to_end":
             return f"_rp_file_read_to_end({rcv()}, {args}, {self.loc(e)})"
+        if name == "read_to_string":
+            return f"_rp_file_read_to_string({rcv()}, {args})"
+        if name == "read_line":
+            return f"_rp_read_line({rcv()}, {args})"
+        if name == "sort_unstable":
+            return f"{rcv()}.sort()"
+        if name == "sort_unstable_by_key":
+            return f"{rcv()}.sort(key={args})"
+        if name == "entry":
+            return f"_rp_entry({rcv()}, {args})"
+        if name in ("or_insert", "or_insert_with", "and_modify"):
+            return f"{rcv()}.{name}({args})"
+        if name == "dedup":
+            return f"_rp_vec_dedup({rcv()})"
+        if name == "drain":
+            if len(e.args) == 1 and isinstance(e.args[0], A.Range):
+                r = e.args[0]
+                s = self.gen_expr(r.start) if r.start is not None else "None"
+                en = self.gen_expr(r.end) if r.end is not None else "None"
+                if r.inclusive and r.end is not None:
+                    en = f"({en}) + 1"
+                return f"_rp_vec_drain({rcv()}, {s}, {en}, {self.loc(e)})"
+            return f"_rp_vec_drain({rcv()}, None, None, {self.loc(e)})"
+        if name == "extend":
+            return f"_rp_vec_extend({rcv()}, {args})"
+        if name == "insert" and type_head(base(getattr(e.recv, "ty", "")))[0] == "HashSet":
+            return f"_rp_set_insert({rcv()}, {args})"
         if name == "join":
             return f"_rp_join({rcv()}, {args})"
         if name == "and_then":
             return f"_rp_and_then({rcv()}, {args})"
         if name == "ok":
             return f"_rp_result_ok({rcv()})"
+        if name == "ok_or":
+            return f"_rp_option_ok_or({rcv()}, {args})"
+        if name == "unwrap_or_else":
+            recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
+            if recv_head == "Result":
+                return f"_rp_result_unwrap_or_else({rcv()}, {args})"
+            return f"_rp_option_unwrap_or_else({rcv()}, {args})"
         if name == "into_string":
             return f"_rp_into_string({rcv()})"
         if name == "nth":
@@ -1201,6 +1272,8 @@ class CodeGen:
         if name == "to_lowercase":
             return f"{rcv()}.lower()"
         if name == "contains":
+            if type_head(base(getattr(e.recv, "ty", "")))[0] == "HashSet":
+                return f"_rp_set_contains({rcv()}, {args})"
             return f"_rp_contains({rcv()}, {args})"
         if name == "starts_with":
             return f"{rcv()}.startswith({args})"
@@ -1213,7 +1286,14 @@ class CodeGen:
         if name == "replace":
             return f"{rcv()}.replace({args})"
         if name == "parse":
-            return f"_rp_parse_i64({rcv()})"
+            ty = base(getattr(e, "ty", ""))
+            head, targs = type_head(ty)
+            target = targs[0] if head == "Result" and targs else ""
+            bits, signed = _INT_PARSE_SPEC.get(target, (64, True))
+            return f"_rp_parse_int({rcv()}, {bits}, {'True' if signed else 'False'})"
+        if name in ("all", "any", "last", "eq", "for_each"):
+            suffix = f", {args}" if args else ""
+            return f"_rp_iter_{name}({rcv()}{suffix})"
         adapters = {
             "map": "_rp_map", "filter": "_rp_filter", "filter_map": "_rp_filter_map",
             "fold": "_rp_fold", "enumerate": "_rp_enumerate",
@@ -1252,6 +1332,15 @@ class CodeGen:
                     arg_list.append(explicit[ei])
                     ei += 1
         return "".join(out_fmt), arg_list
+
+    def gen_write_macro(self, e):
+        target = self.gen_expr(e.target)
+        fn = "_rp_writeln" if e.newline else "_rp_write"
+        if e.fmt is None:
+            return f"{fn}({target}, '')"
+        new_fmt, arg_list = self._format_parts(e.fmt, e.args)
+        text = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
+        return f"{fn}({target}, {text})"
 
     def gen_macro(self, e):
         n = e.name

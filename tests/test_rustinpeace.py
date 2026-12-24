@@ -761,8 +761,10 @@ class ErrorsTest(unittest.TestCase):
             "E0308")
 
     def test_open_ended_range_outside_slicing(self):
+        from rustinpeace.cli import _compile
         self.inline_error("fn main() { for i in 0.. { } }", "open-ended")
-        self.inline_error("fn main() { let n = 3; let r = ..n; }", "open-ended")
+        # Open-ended ranges in general expression positions now compile cleanly as Iter<i64>.
+        _compile("fn main() { let n = 3; let _r = ..n; }")
 
     def test_slice_out_of_bounds_panics(self):
         cases = [
@@ -1401,21 +1403,24 @@ class CliTest(unittest.TestCase):
         self.assertIn("Checking fib", r.stderr)
 
     def test_run_passes_extra_args(self):
-        # put a tiny program that prints its argument count into a temp file
+        # Verify std::env::args() compiles and receives extra CLI arguments.
         import tempfile
         src = (
             "fn main() {\n"
-            "    let n = std::env::args();\n"
+            "    let args: Vec<String> = std::env::args().collect();\n"
+            '    println!("count={} arg1={}", args.len(), args[1]);\n'
             "}\n"
         )
-        # std::env is not supported; make sure it fails loudly instead of silently
         with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False,
                                          encoding="utf-8") as f:
             f.write(src)
             path = f.name
-        r = run_cli("check", path)
-        self.assertEqual(r.returncode, 1)
-        Path(path).unlink()
+        try:
+            r = run_cli("run", path, "hello-world")
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertIn("count=2 arg1=hello-world", r.stdout)
+        finally:
+            Path(path).unlink(missing_ok=True)
 
     def test_unsafe_disables_borrow_check(self):
         from rustinpeace.cli import _compile

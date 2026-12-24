@@ -107,12 +107,96 @@ class Parser:
                 items.append(self.parse_static(allows=allows))
             elif t.kind == "MOD":
                 items.append(self.parse_mod(allows=allows))
+            elif t.kind == "EXTERN":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
+                items.append(self.parse_extern_crate(allows=allows))
+            elif t.kind == "IDENT" and t.text == "macro_rules" and self.peek(1).kind == "!":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
+                items.append(self.parse_macro_rules(attrs=allows))
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
                 self.error(
-                    f"expected item (fn, struct, enum, impl, trait, const, static, use, mod), found `{_show(t)}`", t)
+                    f"expected item (fn, struct, enum, impl, trait, const, static, use, mod, extern crate), found `{_show(t)}`", t)
         return items
+
+    def _read_balanced_delim(self):
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        open_tok = self.peek()
+        if open_tok.kind not in pairs:
+            self.error(f"expected delimiter (`(`, `[`, or `{{`), found `{_show(open_tok)}`", open_tok)
+        close_kind = pairs[open_tok.kind]
+        self.eat()
+        stack = [close_kind]
+        inner = []
+        while not self.at("EOF"):
+            tok = self.peek()
+            if tok.kind in pairs:
+                stack.append(pairs[tok.kind])
+                inner.append(self.eat())
+            elif tok.kind == stack[-1]:
+                stack.pop()
+                if not stack:
+                    close_tok = self.eat()
+                    return open_tok, inner, close_tok
+                inner.append(self.eat())
+            elif tok.kind in (")", "]", "}"):
+                self.error(f"unexpected closing delimiter `{_show(tok)}`, expected `{stack[-1]}`", tok)
+            else:
+                inner.append(self.eat())
+        self.error(f"unclosed delimiter `{_show(open_tok)}`", open_tok)
+
+    def parse_macro_rules(self, attrs=None):
+        start = self.eat("IDENT")  # `macro_rules`
+        self.eat("!")
+        name = self.eat("IDENT")
+        outer_open, _unused, _outer_close = (None, None, None)
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        outer_open = self.peek()
+        if outer_open.kind not in pairs:
+            self.error(f"expected delimiter (`(`, `[`, or `{{`), found `{_show(outer_open)}`", outer_open)
+        close_kind = pairs[outer_open.kind]
+        self.eat()
+        rules = []
+        while not self.at(close_kind):
+            if self.at("EOF"):
+                self.error(f"unclosed `macro_rules! {name.text}` delimiter `{_show(outer_open)}`", outer_open)
+            pat_open, pat_tokens, _pat_close = self._read_balanced_delim()
+            self.expect("=>")
+            _body_open, body_tokens, body_close = self._read_balanced_delim()
+            rules.append({
+                "pattern": pat_tokens,
+                "body": body_tokens,
+                "span": _span(pat_open, body_close),
+            })
+            if self.at(";"):
+                self.eat(";")
+            elif not self.at(close_kind):
+                # In Rust, semicolons separate arms unless it's the final arm.
+                self.error(f"expected `;` or `{close_kind}`, found `{_show(self.peek())}`", self.peek())
+        outer_close = self.eat(close_kind)
+        if close_kind != "}" and self.at(";"):
+            outer_close = self.eat(";")
+        return A.MacroRules(
+            name=name.text,
+            rules=rules,
+            span=_span(start, outer_close),
+            attrs=list(attrs or []),
+        )
+
+    def parse_extern_crate(self, allows=None):
+        start = self.expect("EXTERN")
+        self.expect("CRATE")
+        name = self.expect("IDENT").text
+        alias = None
+        if self.at("AS"):
+            self.eat("AS")
+            alias = self.expect("IDENT").text
+        semi = self.expect(";")
+        return A.ExternCrate(name, alias=alias, span=_span(start, semi),
+                             allows=list(allows or []))
 
     def parse_mod(self, allows=None):
         start = self.expect("MOD")
@@ -533,23 +617,21 @@ class Parser:
     # ------------------------------------------------------------------ use
     def parse_use(self, allows=None):
         start = self.expect("USE")
+        allow_list = list(allows or [])
+
         def seg():
             if self.at("SELF"):
                 return self.eat("SELF").text
+            if self.at("CRATE"):
+                return self.eat("CRATE").text
             return self.expect("IDENT").text
-        segments = [seg()]
-        while self.at("::"):
-            self.eat("::")
+
+        def parse_tree(prefix):
             if self.at("{"):
                 self.eat("{")
-                names = []
+                out = []
                 while not self.at("}"):
-                    nm = seg()
-                    al = None
-                    if self.at("AS"):
-                        self.eat("AS")
-                        al = seg()
-                    names.append((nm, al))
+                    out.extend(parse_tree(prefix))
                     if self.at(","):
                         self.eat(",")
                         if self.at("}"):
@@ -557,20 +639,33 @@ class Parser:
                         continue
                     break
                 self.expect("}")
-                self.expect(";")
-                return [A.UseDecl(segments + [nm], span=_span(start), alias=al,
-                                  allows=list(allows or [])) for nm, al in names]
+                return out
             if self.at("*"):
                 self.eat("*")
-                segments.append("*")
-                break
-            segments.append(seg())
-        alias = None
-        if self.at("AS"):
-            self.eat("AS")
-            alias = seg()
-        self.expect(";")
-        return [A.UseDecl(segments, span=_span(start), alias=alias, allows=list(allows or []))]
+                return [(prefix + ["*"], None)]
+            segments = list(prefix) + [seg()]
+            while self.at("::"):
+                self.eat("::")
+                if self.at("{"):
+                    return parse_tree(segments)
+                if self.at("*"):
+                    self.eat("*")
+                    segments.append("*")
+                    break
+                segments.append(seg())
+            alias = None
+            if self.at("AS"):
+                self.eat("AS")
+                alias = seg()
+            return [(segments, alias)]
+
+        if self.at("::"):
+            self.eat("::")
+        entries = parse_tree([])
+        semi = self.expect(";")
+        span = _span(start, semi)
+        return [A.UseDecl(path, span=span, alias=alias, allows=list(allow_list))
+                for path, alias in entries]
 
     # ---------------------------------------------------------------- trait
     def parse_trait(self, allows=None):
@@ -843,30 +938,35 @@ class Parser:
             return A.Assign(left, right, span=left.span)
         return left
 
+    RANGE_TERMS = (",", ")", "]", "}", ";", "{", "EOF")
+
     def parse_range(self, allow_struct):
         if self.at("..") or self.at("..="):
             start_tok = self.peek()
             incl = self.at("..=")
-            if not self.in_index:
-                self.error("open-ended ranges are only supported inside `[...]` slices; write both ends (`0..n`)", start_tok)
             self.eat("..=" if incl else "..")
-            if self.at("]") or self.at(","):
+            if self.peek().kind in self.RANGE_TERMS:
                 if incl:
-                    self.error("`..=` needs an end (`v[..=n]`)", start_tok)
+                    self.error("`..=` needs an end (e.g. `..=n`)", start_tok)
                 return A.Range(None, None, False, span=_span(start_tok))
             right = self.parse_or(allow_struct)
-            return A.Range(None, right, incl, span=_span(start_tok))
+            sp = A.Span(start_tok.line, start_tok.col,
+                        right.span.end_line, right.span.end_col, start_tok.file)
+            return A.Range(None, right, incl, span=sp)
         left = self.parse_or(allow_struct)
         if self.at("..") or self.at("..="):
             incl = self.at("..=")
             op = self.eat()
-            if self.at("}") or self.at(";") or self.at("{") or self.at(",") or self.at(")") or self.at("]"):
-                if self.at("}") or self.at(";") or self.at("{"):
-                    if not self.in_index:
-                        self.error("open-ended ranges are not supported; write both ends (`0..n`)")
-                return A.Range(left, None, False, span=left.span)
+            if self.peek().kind in self.RANGE_TERMS:
+                if incl:
+                    self.error("`..=` needs an end (e.g. `a..=b`)", op)
+                sp = A.Span(left.span.line, left.span.col,
+                            op.end_line, op.end_col, left.span.file)
+                return A.Range(left, None, False, span=sp)
             right = self.parse_or(allow_struct)
-            return A.Range(left, right, incl, span=left.span)
+            sp = A.Span(left.span.line, left.span.col,
+                        right.span.end_line, right.span.end_col, left.span.file)
+            return A.Range(left, right, incl, span=sp)
         return left
 
     def parse_or(self, allow_struct):
@@ -1359,6 +1459,71 @@ class Parser:
             pat = self.parse_pattern()
             close = self.expect(")")
             return A.Macro("matches", None, [val, pat], False, span=_span(start))
+
+        if name == "try":
+            if not self.at("("):
+                self.error("expected `(` after `try!`")
+            self.eat("(")
+            if self.at(")"):
+                self.eat(")")
+                raise CompileError(
+                    "this macro takes 1 argument but 0 were supplied",
+                    code="E0061", span=_span(start),
+                    labels=[Label(_span(start), "expected 1 argument, found 0", True)])
+            expr = self.parse_expr()
+            if self.at(","):
+                self.eat(",")
+                if not self.at(")"):
+                    raise CompileError(
+                        "this macro takes 1 argument",
+                        code="E0061", span=_span(start),
+                        labels=[Label(_span(start), "unexpected extra argument to `try!`", True)])
+            close = self.expect(")")
+            return A.TryExpr(expr, span=_span(start, close))
+
+        if name in ("write", "writeln"):
+            if not self.at("("):
+                self.error(f"expected `(` after `{name}!`")
+            self.eat("(")
+            newline = name == "writeln"
+            need = 1 if newline else 2
+            if self.at(")"):
+                self.eat(")")
+                raise CompileError(
+                    f"this macro takes at least {need} argument{'s' if need != 1 else ''} "
+                    f"but 0 were supplied",
+                    code="E0061", span=_span(start),
+                    labels=[Label(_span(start),
+                                  f"expected at least {need} argument{'s' if need != 1 else ''}, found 0", True)])
+            target = self.parse_expr()
+            if self.at(")"):
+                close = self.eat(")")
+                if not newline:
+                    raise CompileError(
+                        "this macro takes at least 2 arguments but 1 was supplied",
+                        code="E0061", span=_span(start),
+                        labels=[Label(_span(start), "expected at least 2 arguments, found 1", True)])
+                return A.WriteMacro(target, None, [], True, span=_span(start, close))
+            self.expect(",")
+            if self.at(")"):
+                close = self.eat(")")
+                if not newline:
+                    raise CompileError(
+                        "this macro takes at least 2 arguments but 1 was supplied",
+                        code="E0061", span=_span(start),
+                        labels=[Label(_span(start), "expected at least 2 arguments, found 1", True)])
+                return A.WriteMacro(target, None, [], True, span=_span(start, close))
+            if not self.at("STR"):
+                self.error("the format string must be a string literal (no runtime format strings)")
+            fmt = self.eat("STR").value
+            args = []
+            while self.at(","):
+                self.eat(",")
+                if self.at(")"):
+                    break
+                args.append(self.parse_expr())
+            close = self.expect(")")
+            return A.WriteMacro(target, fmt, args, newline, span=_span(start, close))
 
         if name not in ("println", "print", "eprintln", "eprint", "format", "panic",
                         "unreachable", "assert", "assert_eq", "assert_ne"):

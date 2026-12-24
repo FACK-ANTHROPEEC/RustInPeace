@@ -125,6 +125,15 @@ class Macro:
 
 
 @dataclass
+class WriteMacro:
+    target: object
+    fmt: Optional[str] = None
+    args: list = field(default_factory=list)
+    newline: bool = False
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class StructLit:
     name: str
     fields: list               # list of (field_name, expr)
@@ -441,6 +450,22 @@ class UseDecl:
     span: Span = field(default_factory=_default_span)
     alias: Optional[str] = None
     allows: list = field(default_factory=list)
+
+
+@dataclass
+class ExternCrate:
+    name: str
+    alias: Optional[str] = None
+    span: Span = field(default_factory=_default_span)
+    allows: list = field(default_factory=list)
+
+
+@dataclass
+class MacroRules:
+    name: str
+    rules: list = field(default_factory=list)
+    span: Optional[Span] = None
+    attrs: list = field(default_factory=list)
 
 
 @dataclass

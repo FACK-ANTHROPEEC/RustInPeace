@@ -1,0 +1,367 @@
+"""Comprehensive unit tests for the structured Type IR and InferCtx."""
+
+import dataclasses
+import unittest
+
+from rustinpeace.types import (
+    NEVER,
+    UNIT,
+    UNKNOWN,
+    WILDCARD,
+    ArrayType,
+    AssocType,
+    FnType,
+    InferCtx,
+    InferVar,
+    NamedType,
+    NeverType,
+    ParamType,
+    PrimType,
+    RefType,
+    SliceType,
+    TupleType,
+    Type,
+    UnitType,
+    UnknownType,
+    WildcardType,
+    contains_unknown,
+    format_type,
+    free_infer_vars,
+    is_copy,
+    parse_type,
+    strip_refs,
+    subst_assoc,
+    subst_type_params,
+)
+
+
+class TestTypeNodes(unittest.TestCase):
+    def test_all_nodes_inherit_type_and_are_frozen(self):
+        nodes = [
+            PrimType("i64"),
+            UnitType(),
+            NeverType(),
+            UnknownType(),
+            WildcardType(),
+            InferVar(0),
+            ParamType("T"),
+            RefType(PrimType("i64")),
+            RefType(PrimType("i64"), mut=True),
+            TupleType((PrimType("i64"), PrimType("bool"))),
+            ArrayType(PrimType("i64"), 4),
+            SliceType(PrimType("str")),
+            NamedType("Vec", (PrimType("i64"),)),
+            AssocType(NamedType("Self"), "Item"),
+            AssocType(ParamType("T"), "Item", trait="Iterator"),
+            FnType((PrimType("i64"),), PrimType("bool")),
+        ]
+        for node in nodes:
+            self.assertIsInstance(node, Type)
+            self.assertTrue(dataclasses.is_dataclass(node))
+            # Verify immutability.
+            first_field = dataclasses.fields(node)
+            if first_field:
+                with self.assertRaises(dataclasses.FrozenInstanceError):
+                    setattr(node, first_field[0].name, "mutated")
+
+    def test_validation_errors(self):
+        with self.assertRaises(ValueError):
+            PrimType("i999")
+        with self.assertRaises(ValueError):
+            InferVar(-1)
+        with self.assertRaises(ValueError):
+            InferVar(True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ArrayType(PrimType("i64"), -3)
+        with self.assertRaises(ValueError):
+            ArrayType(PrimType("i64"), False)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            ParamType("")
+        with self.assertRaises(ValueError):
+            NamedType("")
+        with self.assertRaises(ValueError):
+            AssocType(NamedType("Self"), "")
+
+    def test_singletons_and_str(self):
+        self.assertEqual(str(UNIT), "()")
+        self.assertEqual(str(NEVER), "!")
+        self.assertEqual(str(UNKNOWN), "?")
+        self.assertEqual(str(WILDCARD), "_")
+
+
+class TestParseAndFormatRoundTrip(unittest.TestCase):
+    CANONICAL_CASES = [
+        "i8", "i16", "i32", "i64", "i128", "isize",
+        "u8", "u16", "u32", "u64", "u128", "usize",
+        "f32", "f64", "bool", "char", "str",
+        "()",
+        "!",
+        "?",
+        "_",
+        "?0",
+        "?42",
+        "String",
+        "MyStruct",
+        "std::collections::HashMap<String, i64>",
+        "&i64",
+        "&mut i64",
+        "&mut &Vec<i64>",
+        "(i64,)",
+        "(i64, bool)",
+        "(i64, String, Vec<Option<bool>>)",
+        "[i64; 3]",
+        "[[u8; 4]; 2]",
+        "[i64]",
+        "&[char]",
+        "&mut [String]",
+        "Vec<i64>",
+        "Vec<Vec<i64>>",
+        "HashMap<String, Vec<Option<(i64, bool)>>>",
+        "Self::Item",
+        "Self::Iter::Item",
+        "<T as Iterator>::Item",
+        "<&mut Vec<i64> as IntoIterator>::Item",
+        "<T as std::iter::Iterator>::Item",
+        "fn() -> ()",
+        "fn(i64) -> bool",
+        "fn(i64, &mut String) -> Option<Vec<i64>>",
+        "fn(fn(i64) -> bool, &str) -> Result<(), String>",
+        "fn(i64) -> fn(bool) -> str",
+    ]
+
+    def test_canonical_round_trip(self):
+        for s in self.CANONICAL_CASES:
+            with self.subTest(type_str=s):
+                parsed = parse_type(s)
+                formatted = format_type(parsed)
+                self.assertEqual(formatted, s)
+                reparsed = parse_type(formatted)
+                self.assertEqual(reparsed, parsed)
+
+    def test_compact_legacy_syntax_parses(self):
+        self.assertEqual(parse_type("[i64;3]"), ArrayType(PrimType("i64"), 3))
+        self.assertEqual(
+            parse_type("(i64,bool)"),
+            TupleType((PrimType("i64"), PrimType("bool"))),
+        )
+        self.assertEqual(
+            parse_type("fn(i64,f64)->bool"),
+            FnType((PrimType("i64"), PrimType("f64")), PrimType("bool")),
+        )
+        self.assertEqual(
+            parse_type("fn(i64)"),
+            FnType((PrimType("i64"),), UNIT),
+        )
+        self.assertEqual(
+            parse_type("HashMap<String,Vec<i64>>"),
+            NamedType("HashMap", (NamedType("String"), NamedType("Vec", (PrimType("i64"),)))),
+        )
+
+    def test_parenthesized_grouping_and_type_params(self):
+        self.assertEqual(parse_type("(i64)"), PrimType("i64"))
+        self.assertEqual(parse_type("T", type_params={"T"}), ParamType("T"))
+        self.assertEqual(
+            parse_type("<T as Iterator>::Item", type_params={"T"}),
+            AssocType(ParamType("T"), "Item", trait="Iterator"),
+        )
+        self.assertEqual(
+            parse_type("T::Item", type_params={"T"}),
+            AssocType(ParamType("T"), "Item"),
+        )
+
+    def test_malformed_types_raise_value_error(self):
+        bad_inputs = [
+            "",
+            "   ",
+            "Vec<i64",
+            "Vec<>i64",
+            "(i64, bool",
+            "[i64;]",
+            "[i64; abc]",
+            "[i64",
+            "<T Iterator>::Item",
+            "fn(i64 -> bool",
+            "i64 extra",
+            "&",
+            "123",
+        ]
+        for s in bad_inputs:
+            with self.subTest(bad=s):
+                with self.assertRaises(ValueError):
+                    parse_type(s)
+
+
+class TestTransforms(unittest.TestCase):
+    def test_subst_type_params(self):
+        t = parse_type("Result<Vec<(T, &mut E)>, fn(T) -> Self::Item>", type_params={"T", "E"})
+        mapping = {"T": PrimType("i64"), "E": NamedType("String"), "Self": NamedType("MyIter")}
+        out = subst_type_params(t, mapping)
+        self.assertEqual(
+            format_type(out),
+            "Result<Vec<(i64, &mut String)>, fn(i64) -> MyIter::Item>",
+        )
+
+    def test_subst_assoc_no_prefix_collision(self):
+        assoc_map = {"Item": PrimType("i64")}
+        self.assertEqual(subst_assoc(parse_type("Self::Item"), assoc_map), PrimType("i64"))
+        self.assertEqual(
+            subst_assoc(parse_type("Self::Item2"), assoc_map),
+            AssocType(NamedType("Self"), "Item2"),
+        )
+        self.assertEqual(
+            subst_assoc(parse_type("Other::Item"), assoc_map),
+            NamedType("Other::Item"),
+        )
+        nested = parse_type("Option<(Self::Item, &mut [Self::Item; 2], Self::ItemCount)>")
+        self.assertEqual(
+            format_type(subst_assoc(nested, assoc_map)),
+            "Option<(i64, &mut [i64; 2], Self::ItemCount)>",
+        )
+
+    def test_subst_assoc_qualified_key(self):
+        t = parse_type("<T as Iterator>::Item", type_params={"T"})
+        out = subst_assoc(t, {"<T as Iterator>::Item": PrimType("char")})
+        self.assertEqual(out, PrimType("char"))
+
+    def test_free_infer_vars_and_contains_unknown(self):
+        t = FnType(
+            (InferVar(1), NamedType("Vec", (InferVar(3),))),
+            TupleType((PrimType("i64"), InferVar(1))),
+        )
+        self.assertEqual(free_infer_vars(t), {1, 3})
+        self.assertTrue(contains_unknown(t))
+        self.assertTrue(contains_unknown(UNKNOWN))
+        self.assertTrue(contains_unknown(WILDCARD))
+        self.assertFalse(contains_unknown(parse_type("HashMap<String, Vec<i64>>")))
+
+    def test_strip_refs_and_is_copy(self):
+        self.assertEqual(strip_refs(parse_type("&mut &i64")), PrimType("i64"))
+        self.assertEqual(strip_refs(PrimType("bool")), PrimType("bool"))
+        self.assertTrue(is_copy(PrimType("i64")))
+        self.assertTrue(is_copy(parse_type("&mut Vec<i64>")))
+        self.assertTrue(is_copy(parse_type("Option<(i64, bool)>")))
+        self.assertTrue(is_copy(parse_type("[i64; 4]")))
+        self.assertFalse(is_copy(parse_type("Vec<i64>")))
+        self.assertFalse(is_copy(parse_type("Option<Vec<i64>>")))
+
+
+class TestInferCtx(unittest.TestCase):
+    def test_basic_unification_and_resolution(self):
+        ctx = InferCtx()
+        v0 = ctx.fresh()
+        v1 = ctx.fresh()
+        self.assertNotEqual(v0, v1)
+
+        ok, res = ctx.unify(
+            NamedType("Result", (v0, NamedType("String"))),
+            NamedType("Result", (PrimType("i64"), v1)),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(res, NamedType("Result", (PrimType("i64"), NamedType("String"))))
+        self.assertEqual(ctx.resolve(v0), PrimType("i64"))
+        self.assertEqual(ctx.resolve(v1), NamedType("String"))
+
+    def test_deep_unification_chain(self):
+        ctx = InferCtx()
+        vars_ = [ctx.fresh() for _ in range(12)]
+        for a, b in zip(vars_, vars_[1:]):
+            ok, _ = ctx.unify(a, b)
+            self.assertTrue(ok)
+        ok, res = ctx.unify(vars_[-1], PrimType("f64"))
+        self.assertTrue(ok)
+        self.assertEqual(res, PrimType("f64"))
+        for v in vars_:
+            self.assertEqual(ctx.resolve(v), PrimType("f64"))
+
+    def test_occurs_check_rejects_infinite_type(self):
+        ctx = InferCtx()
+        v0 = ctx.fresh()
+        ok, _ = ctx.unify(v0, NamedType("Vec", (v0,)))
+        self.assertFalse(ok)
+        # Ensure binding was not mutated.
+        self.assertEqual(ctx.resolve(v0), v0)
+
+        # Symmetric orientation.
+        ok2, _ = ctx.unify(NamedType("Option", (TupleType((PrimType("i64"), v0)),)), v0)
+        self.assertFalse(ok2)
+
+    def test_cycle_safe_resolve(self):
+        ctx = InferCtx()
+        v0 = ctx.fresh()
+        v1 = ctx.fresh()
+        # Simulate corrupted cyclic bindings directly.
+        ctx._bindings[v0.id] = v1
+        ctx._bindings[v1.id] = v0
+        resolved = ctx.resolve(v0)
+        self.assertIsInstance(resolved, InferVar)
+
+        # Structural cycle.
+        v2 = ctx.fresh()
+        ctx._bindings[v2.id] = NamedType("Vec", (v2,))
+        resolved2 = ctx.resolve(v2)
+        self.assertEqual(resolved2, NamedType("Vec", (v2,)))
+
+    def test_wildcard_and_unknown_handling(self):
+        ctx = InferCtx()
+        v0 = ctx.fresh()
+        ok, res = ctx.unify(v0, WILDCARD)
+        self.assertTrue(ok)
+        self.assertEqual(res, v0)
+        # v0 remains unbound so it can still be inferred concretely.
+        ok2, res2 = ctx.unify(v0, PrimType("bool"))
+        self.assertTrue(ok2)
+        self.assertEqual(res2, PrimType("bool"))
+
+        ok3, res3 = ctx.unify(UNKNOWN, PrimType("i64"))
+        self.assertTrue(ok3)
+        self.assertEqual(res3, PrimType("i64"))
+
+    def test_never_coercion_option(self):
+        ctx_coerce = InferCtx(coerce_never=True)
+        ok, res = ctx_coerce.unify(NEVER, PrimType("i64"))
+        self.assertTrue(ok)
+        self.assertEqual(res, PrimType("i64"))
+        ok_rev, res_rev = ctx_coerce.unify(PrimType("str"), NEVER)
+        self.assertTrue(ok_rev)
+        self.assertEqual(res_rev, PrimType("str"))
+
+        ctx_strict = InferCtx(coerce_never=False)
+        ok_s, _ = ctx_strict.unify(NEVER, PrimType("i64"))
+        self.assertFalse(ok_s)
+        ok_s2, res_s2 = ctx_strict.unify(NEVER, NEVER)
+        self.assertTrue(ok_s2)
+        self.assertEqual(res_s2, NEVER)
+
+        # Per-call override.
+        ok_ov, _ = ctx_coerce.unify(NEVER, PrimType("i64"), coerce_never=False)
+        self.assertFalse(ok_ov)
+
+    def test_structural_mismatches(self):
+        ctx = InferCtx()
+        self.assertFalse(ctx.unify(RefType(PrimType("i64"), mut=True), RefType(PrimType("i64"), mut=False))[0])
+        self.assertFalse(ctx.unify(ArrayType(PrimType("i64"), 3), ArrayType(PrimType("i64"), 4))[0])
+        self.assertFalse(ctx.unify(TupleType((PrimType("i64"),)), TupleType((PrimType("i64"), PrimType("i64"))))[0])
+        self.assertFalse(ctx.unify(NamedType("Vec", (PrimType("i64"),)), NamedType("Option", (PrimType("i64"),)))[0])
+        self.assertFalse(ctx.unify(FnType((PrimType("i64"),), PrimType("bool")), FnType((PrimType("i64"), PrimType("i64")), PrimType("bool")))[0])
+        self.assertFalse(ctx.unify(SliceType(PrimType("i64")), ArrayType(PrimType("i64"), 2))[0])
+        self.assertFalse(ctx.unify(AssocType(NamedType("Self"), "Item"), AssocType(NamedType("Self"), "Error"))[0])
+
+    def test_structural_fn_array_slice_assoc_unification(self):
+        ctx = InferCtx()
+        v0, v1, v2 = ctx.fresh(), ctx.fresh(), ctx.fresh()
+        ok, res = ctx.unify(
+            FnType((ArrayType(v0, 3), SliceType(v1)), AssocType(ParamType("T"), "Item", "Iterator")),
+            FnType((ArrayType(PrimType("u8"), 3), SliceType(PrimType("char"))), AssocType(v2, "Item", "Iterator")),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(ctx.resolve(v0), PrimType("u8"))
+        self.assertEqual(ctx.resolve(v1), PrimType("char"))
+        self.assertEqual(ctx.resolve(v2), ParamType("T"))
+        self.assertEqual(
+            format_type(res),
+            "fn([u8; 3], [char]) -> <T as Iterator>::Item",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

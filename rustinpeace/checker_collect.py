@@ -8,19 +8,39 @@ from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
     BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple,
-    mentions_typevar, slice_elem, split_args, subst_assoc, subst_type, tuple_elems, type_head, unknown,
+    mentions_typevar, normalize_type_alias, slice_elem, split_args, subst_assoc, subst_type, tuple_elems,
+    type_head, unknown,
 )
 
 
 class CollectMixin:
+    EXTRA_BUILTIN_BOUNDS = ("Display", "Hash")
+
     MINI_STD = {
-        ("std", "cmp", "max"), ("std", "cmp", "min"),
+        ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
         ("std", "vec", "Vec"),
-        ("std", "fs", "File"), ("std", "io", "Read"),
+        ("std", "fs", "File"),
+        ("std", "fmt", "Display"),
+        ("std", "hash", "Hash"),
+        ("std", "io"),
+        ("std", "io", "Read"),
+        ("std", "io", "Write"),
+        ("std", "io", "BufRead"),
+        ("std", "io", "BufReader"),
+        ("std", "io", "stdin"),
+        ("std", "io", "stdout"),
+        ("std", "io", "stderr"),
+        ("std", "io", "Error"),
+        ("std", "process"),
+        ("std", "process", "exit"),
+        ("std", "env"),
+        ("std", "env", "args"),
         ("std", "collections", "HashMap"),
         ("std", "collections", "BTreeMap"),
+        ("std", "collections", "HashSet"),
         ("std", "collections", "hash_map", "HashMap"),
         ("std", "collections", "btree_map", "BTreeMap"),
+        ("std", "collections", "hash_set", "HashSet"),
     }
 
     # ------------------------------------------------------ const / static
@@ -28,7 +48,10 @@ class CollectMixin:
         """Resolve const names used as array lengths: `[Planet;N]` -> `[Planet;5]`.
 
         Handles nested arrays (`[[bool; N]; M]`) and slice types `[T]`."""
-        if not t or "[" not in t:
+        if not t:
+            return t
+        t = normalize_type_alias(t)
+        if "[" not in t:
             return t
         out = []
         i = 0
@@ -258,14 +281,14 @@ class CollectMixin:
                 self.dup_error(tp.name, tp.span)
             seen.add(tp.name)
             for b in tp.bounds:
-                if (b not in BUILTIN_BOUNDS and b not in self.traits
-                        and not b.startswith("Fn(")):
+                if (b not in BUILTIN_BOUNDS and b not in self.EXTRA_BUILTIN_BOUNDS
+                        and b not in self.traits and not b.startswith("Fn(")):
                     known = ", ".join(f"`{x}`" for x in self.traits)
                     extra = f" or a trait declared here ({known})" if known else ""
                     raise CompileError(
                         f"cannot find trait `{b}` in this scope", code="E0405", span=tp.span,
                         labels=[Label(tp.span, "not found in this scope", True)],
-                        note="this compiler knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`"
+                        note="this compiler knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq`, `Display` and `Hash`"
                              + extra)
 
     def _self_kind(self, ty):
@@ -287,7 +310,7 @@ class CollectMixin:
         for item in self.program.items:
             if not isinstance(item, A.TraitDecl):
                 continue
-            if item.name in self.traits or item.name in BUILTIN_BOUNDS:
+            if item.name in self.traits or item.name in BUILTIN_BOUNDS or item.name in self.EXTRA_BUILTIN_BOUNDS:
                 self.dup_error(item.name, item.span)
             sig = {}
             for m in item.methods:
@@ -307,11 +330,17 @@ class CollectMixin:
 
     def _collect_use(self, item):
         path = tuple(item.path)
+        if len(path) >= 2 and path[-1] == "self":
+            path = path[:-1]
         if path not in self.MINI_STD:
             raise CompileError(
                 f"unresolved import `{'::'.join(path)}`", code="E0432", span=item.span,
                 labels=[Label(item.span, "no such item in this compiler's mini-std", True)],
-                note="the mini-std only knows `std::cmp::{max,min}`, `std::vec::Vec`, `std::collections::{HashMap,BTreeMap}`, `std::fs::File` and `std::io::Read`")
+                note="the mini-std knows `std::cmp::{max,min,Reverse}`, `std::vec::Vec`, "
+                     "`std::collections::{HashMap,BTreeMap,HashSet}`, `std::fs::File`, "
+                     "`std::fmt::Display`, `std::hash::Hash`, "
+                     "`std::io::{self,Read,Write,BufRead,BufReader,stdin,stdout,stderr,Error}`, "
+                     "`std::process::{self,exit}` and `std::env::{self,args}`")
         if path == ("std", "vec", "Vec"):
             local = item.alias or "Vec"
         else:
@@ -335,6 +364,14 @@ class CollectMixin:
                     self.errors.append(e)
 
     def _collect_one(self, item):
+        if isinstance(item, A.ExternCrate):
+            if item.name in ("std", "core", "alloc"):
+                return
+            raise CompileError(
+                f"can't find crate for `{item.name}`",
+                code="E0463", span=item.span,
+                labels=[Label(item.span, "external crates are not available in this compiler", True)],
+                note="only the built-in mini-std (`std`, `core`, `alloc`) is available")
         if isinstance(item, A.UseDecl):
             self._collect_use(item)
             return

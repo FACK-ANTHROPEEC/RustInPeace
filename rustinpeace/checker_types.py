@@ -9,6 +9,68 @@ import keyword
 from dataclasses import dataclass
 from typing import Optional
 
+from . import types as _ir
+
+
+def _format_compact(t: _ir.Type) -> str:
+    """Format a structured `Type` IR node into RustInPeace's compact legacy string form.
+
+    Matches existing checker/codegen conventions: no spaces after `,`/`;` or around `->`.
+    """
+    if isinstance(t, _ir.PrimType):
+        return t.name
+    if isinstance(t, _ir.UnitType):
+        return "()"
+    if isinstance(t, _ir.NeverType):
+        return "!"
+    if isinstance(t, _ir.UnknownType):
+        return "?"
+    if isinstance(t, _ir.WildcardType):
+        return "_"
+    if isinstance(t, _ir.InferVar):
+        return f"?{t.id}"
+    if isinstance(t, _ir.ParamType):
+        return t.name
+    if isinstance(t, _ir.RefType):
+        return ("&mut " if t.mut else "&") + _format_compact(t.inner)
+    if isinstance(t, _ir.TupleType):
+        if not t.elems:
+            return "()"
+        if len(t.elems) == 1:
+            return f"({_format_compact(t.elems[0])},)"
+        return "(" + ",".join(_format_compact(e) for e in t.elems) + ")"
+    if isinstance(t, _ir.ArrayType):
+        return f"[{_format_compact(t.elem)};{t.length}]"
+    if isinstance(t, _ir.SliceType):
+        return f"[{_format_compact(t.elem)}]"
+    if isinstance(t, _ir.NamedType):
+        if not t.args:
+            return t.name
+        return f"{t.name}<{','.join(_format_compact(a) for a in t.args)}>"
+    if isinstance(t, _ir.AssocType):
+        if t.trait is not None:
+            return f"<{_format_compact(t.base)} as {t.trait}>::{t.name}"
+        return f"{_format_compact(t.base)}::{t.name}"
+    if isinstance(t, _ir.FnType):
+        return (
+            "fn(" + ",".join(_format_compact(p) for p in t.params)
+            + ")->" + _format_compact(t.ret)
+        )
+    return _ir.format_type(t)
+
+
+def _strip_all_refs(t: str) -> str:
+    """Strip all outer `&` / `&mut ` layers, delegating to `types.strip_refs`."""
+    if not t.startswith("&"):
+        return t
+    try:
+        return _format_compact(_ir.strip_refs(_ir.parse_type(t)))
+    except ValueError:
+        cur = t
+        while cur.startswith("&"):
+            cur = base(cur)
+        return cur
+
 
 COPY_PRIMS = ("i64", "f64", "bool", "char", "str", "()")
 
@@ -179,33 +241,21 @@ def subst_type(t, mapping):
 
 
 def subst_assoc(t, assoc_map):
-    """Substitute `Self::Assoc` references in a type string using `assoc_map`."""
-    if not assoc_map or "Self::" not in t:
+    """Substitute `Self::Assoc` references in a type string using `assoc_map`.
+
+    Delegates to `rustinpeace.types.subst_assoc` so substitution is structural
+    and free of prefix collisions.
+    """
+    if not assoc_map or "::" not in t:
         return t
-    if t.startswith("Self::"):
-        name = t[6:]
-        if name in assoc_map:
-            return assoc_map[name]
-    if t.startswith("&mut "):
-        return "&mut " + subst_assoc(t[5:], assoc_map)
-    if t.startswith("&"):
-        return "&" + subst_assoc(t[1:], assoc_map)
-    if is_tuple(t):
-        return "(" + ",".join(subst_assoc(x, assoc_map) for x in tuple_elems(t)) + ")"
-    ap = array_parts(t)
-    if ap is not None:
-        return "[" + subst_assoc(ap[0], assoc_map) + ";" + str(ap[1]) + "]"
-    se = slice_elem(t)
-    if se is not None:
-        return "[" + subst_assoc(se, assoc_map) + "]"
-    if is_fn_type(t):
-        ptys, rt = fn_type_parts(t)
-        return ("fn(" + ",".join(subst_assoc(x, assoc_map) for x in ptys)
-                + ")->" + subst_assoc(rt, assoc_map))
-    head, args = type_head(t)
-    if args is not None:
-        return head + "<" + ",".join(subst_assoc(a, assoc_map) for a in args) + ">"
-    return t
+    try:
+        parsed = _ir.parse_type(t)
+        ir_map = {k: _ir.parse_type(v) if isinstance(v, str) else v
+                  for k, v in assoc_map.items()}
+    except ValueError:
+        return t
+    res = _ir.subst_assoc(parsed, ir_map)
+    return t if res is parsed else _format_compact(res)
 
 
 def mentions_typevar(t, names):
@@ -224,15 +274,28 @@ def mentions_typevar(t, names):
 BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq", "PartialEq", "Display")
 
 
+def normalize_type_alias(t):
+    """Normalize known std type aliases.
+
+    - `io::Result<T>` / `std::io::Result<T>` -> `Result<T,String>` (backward compatible
+      with existing `File` / `Write` signatures in the checker).
+    - `std::io::Error` -> `io::Error`.
+    """
+    if t == "std::io::Error":
+        return "io::Error"
+    for prefix in ("io::Result<", "std::io::Result<"):
+        if t.startswith(prefix) and t.endswith(">"):
+            inner = t[len(prefix):-1]
+            if len(split_args(inner)) == 1:
+                return f"Result<{inner},String>"
+    return t
+
+
 def compat(expected, actual):
     """Loose compatibility: references are auto-dereffed, str/String mix."""
-    e, a = base(expected), base(actual)
-    # `&mut &mut T` reborrows as `&mut T`; strip any remaining reference layers.
-    while e.startswith("&"):
-        e = base(e)
-    while a.startswith("&"):
-        a = base(a)
-    if e == "?" or a == "?" or is_infer_var(e) or is_infer_var(a) or a == "!":
+    e = normalize_type_alias(_strip_all_refs(expected))
+    a = normalize_type_alias(_strip_all_refs(actual))
+    if e in ("?", "_") or a in ("?", "_") or is_infer_var(e) or is_infer_var(a) or a == "!":
         return True
     if e == a:
         return True
@@ -277,84 +340,57 @@ def compat(expected, actual):
 
 
 def unknown(t):
-    return "?" in t
+    if "?" not in t and "_" not in t:
+        return False
+    try:
+        return _ir.contains_unknown(_ir.parse_type(t))
+    except ValueError:
+        return "?" in t
 
 
 def is_infer_var(t):
-    return len(t) >= 2 and t[0] == "?" and t[1:].isdigit()
+    if len(t) < 2 or t[0] != "?" or not t[1:].isdigit():
+        return False
+    try:
+        return isinstance(_ir.parse_type(t), _ir.InferVar)
+    except ValueError:
+        return False
 
 
 class InferCtx:
-    """Lightweight per-function local type-variable unification context."""
+    """Per-function local type-variable unification context (string facade).
 
-    def __init__(self):
-        self._next = 0
-        self._bindings = {}
+    Backed by `rustinpeace.types.InferCtx` for structural unification, occurs
+    check, and cycle-safe resolution while preserving the legacy string API.
+    """
 
-    def fresh(self):
-        name = f"?{self._next}"
-        self._next += 1
-        return name
+    def __init__(self, *, coerce_never: bool = True):
+        self._inner = _ir.InferCtx(coerce_never=coerce_never)
 
-    def resolve(self, t):
-        if not self._bindings or "?" not in t:
+    def fresh(self) -> str:
+        return _format_compact(self._inner.fresh())
+
+    def resolve(self, t: str) -> str:
+        if not self._inner._bindings or "?" not in t:
             return t
-        seen = set()
-        cur = t
-        while is_infer_var(cur) and cur in self._bindings and cur not in seen:
-            seen.add(cur)
-            cur = self._bindings[cur]
-        if cur.startswith("&mut "):
-            return "&mut " + self.resolve(cur[5:])
-        if cur.startswith("&"):
-            return "&" + self.resolve(cur[1:])
-        if is_tuple(cur):
-            return "(" + ",".join(self.resolve(x) for x in tuple_elems(cur)) + ")"
-        ap = array_parts(cur)
-        if ap is not None:
-            return "[" + self.resolve(ap[0]) + ";" + str(ap[1]) + "]"
-        se = slice_elem(cur)
-        if se is not None:
-            return "[" + self.resolve(se) + "]"
-        if is_fn_type(cur):
-            ptys, rt = fn_type_parts(cur)
-            return ("fn(" + ",".join(self.resolve(x) for x in ptys)
-                    + ")->" + self.resolve(rt))
-        head, args = type_head(cur)
-        if args is not None:
-            return head + "<" + ",".join(self.resolve(a) for a in args) + ">"
-        return cur
+        try:
+            parsed = _ir.parse_type(t)
+        except ValueError:
+            return t
+        resolved = self._inner.resolve(parsed)
+        return t if resolved is parsed else _format_compact(resolved)
 
-    def unify(self, a, b):
+    def unify(self, a: str, b: str) -> bool:
         """Record a constraint `a == b`, binding inference variables when possible."""
-        ra = self.resolve(a)
-        rb = self.resolve(b)
-        if ra == rb:
+        if a == b:
             return True
-        if is_infer_var(ra):
-            if rb != "?" and ra not in rb:
-                self._bindings[ra] = rb
-            return True
-        if is_infer_var(rb):
-            if ra != "?" and rb not in ra:
-                self._bindings[rb] = ra
-            return True
-        if ra == "?" or rb == "?":
-            return True
-        if ra.startswith("&mut ") and rb.startswith("&mut "):
-            return self.unify(ra[5:], rb[5:])
-        if ra.startswith("&") and rb.startswith("&"):
-            return self.unify(ra[1:], rb[1:])
-        if is_tuple(ra) and is_tuple(rb):
-            ea, eb = tuple_elems(ra), tuple_elems(rb)
-            if len(ea) != len(eb):
-                return False
-            return all(self.unify(x, y) for x, y in zip(ea, eb))
-        ha, aa = type_head(ra)
-        hb, ab = type_head(rb)
-        if aa is not None and ab is not None and ha == hb and len(aa) == len(ab):
-            return all(self.unify(x, y) for x, y in zip(aa, ab))
-        return False
+        try:
+            ta = _ir.parse_type(a)
+            tb = _ir.parse_type(b)
+        except ValueError:
+            return a == "?" or b == "?"
+        ok, _ = self._inner.unify(ta, tb)
+        return ok
 
 
 def norm_unknown(t, hint):

@@ -19,6 +19,8 @@ class ExprMixin:
             return "!"
         if isinstance(e, A.Return):
             self.check_return(e)
+            if e.expr is not None:
+                self.check_return_borrow(e.expr, e.span)
             return "!"
         if isinstance(e, A.IntLit):
             if not (-(1 << 63) <= e.value <= (1 << 63) - 1):
@@ -56,6 +58,8 @@ class ExprMixin:
             return self._check_index(e)
         if isinstance(e, A.Macro):
             return self._check_macro(e)
+        if isinstance(e, A.WriteMacro):
+            return self._check_write_macro(e)
         if isinstance(e, A.StructLit):
             return self._check_struct_lit(e, hint)
         if isinstance(e, A.IfExpr):
@@ -403,10 +407,31 @@ class ExprMixin:
         e.ret_ty = rt
         return f"fn({','.join(ptys)})->{rt}"
 
+    def _check_collection_iter(self, e, rt):
+        """Handle `.iter()` / `.into_iter()` on `HashSet`, `HashMap`, and `BTreeMap`."""
+        name = e.name
+        if name not in ("iter", "into_iter"):
+            return None
+        resolved = base(self.resolve_ty(rt))
+        head, rargs = type_head(resolved)
+        if head == "HashSet" and rargs is not None and len(rargs) == 1:
+            self._arity(0, e.args, e, f"method `{name}`")
+            elem = self.resolve_ty(rargs[0])
+            e.call_kind = "builtin"
+            return f"Iter<{elem}>"
+        if head in ("HashMap", "BTreeMap") and rargs is not None and len(rargs) == 2:
+            self._arity(0, e.args, e, f"method `{name}`")
+            kt = self.resolve_ty(rargs[0])
+            vt = self.resolve_ty(rargs[1])
+            e.call_kind = "builtin"
+            return f"Iter<({kt},{vt})>"
+        return None
+
     def _check_adapter(self, e, elem, hint=None):
         """Eager iterator adapters on `Iter<T>` / `Chars`. Returns the result
         type, or None when `e.name` is not an adapter."""
         name, args = e.name, e.args
+        elem = self.resolve_ty(elem)
         it_t = f"Iter<{elem}>"
 
         def closure_arg(what):
@@ -465,7 +490,7 @@ class ExprMixin:
             return acc_ty
         if name == "chain":
             self._arity(1, args, e, "method `chain`")
-            ot = base(self.check_expr(args[0]))
+            ot = base(self.resolve_ty(self.check_expr(args[0])))
             if not (ot.startswith("Iter<") and ot.endswith(">")):
                 raise CompileError(
                     f"the method `chain` expects an iterator, found `{ot}`",
@@ -478,7 +503,7 @@ class ExprMixin:
             return it_t
         if name == "zip":
             self._arity(1, args, e, "method `zip`")
-            ot = base(self.check_expr(args[0]))
+            ot = base(self.resolve_ty(self.check_expr(args[0])))
             if not (ot.startswith("Iter<") and ot.endswith(">")):
                 raise CompileError(
                     f"the method `zip` expects an iterator, found `{ot}`",
@@ -529,10 +554,19 @@ class ExprMixin:
             e.call_kind = "builtin"
             target = self.norm_type(e.turbofish[0]) if e.turbofish else (base(hint) if hint is not None else None)
             if target is not None:
+                target = self.resolve_ty(target)
+                thead, targs = type_head(target)
                 helper = self.resolve_from_iter(target, elem)
+                if thead == "HashSet":
+                    e.from_iter_fn = helper or "_rp_collect_set"
+                    if targs and len(targs) == 1 and not unknown(targs[0]):
+                        t_el = base(targs[0])
+                        if not (compat(t_el, elem) or compat(elem, t_el) or "?" in elem):
+                            self.type_mismatch(f"HashSet<{t_el}>", f"HashSet<{elem}>", e.span)
+                        return f"HashSet<{t_el}>"
+                    return f"HashSet<{elem}>"
                 if helper is not None:
                     e.from_iter_fn = helper
-                    thead, _ = type_head(target)
                     if thead == "Vec":
                         return f"Vec<{elem}>"
                     if thead in ("HashMap", "BTreeMap"):
@@ -541,8 +575,41 @@ class ExprMixin:
                         k_ty, v_ty = tuple_elems(elem)
                         return f"{thead}<{base(k_ty)},{base(v_ty)}>"
                     return target
+                if not unknown(target) and target != "()":
+                    raise CompileError(
+                        f"a value of type `{target}` cannot be built from an iterator over elements of type `{elem}`",
+                        code="E0277", span=e.span,
+                        labels=[Label(e.span, f"value of type `{target}` cannot be built from `Iter<{elem}>`", True)],
+                        help="consider collecting into `Vec<_>`, `String`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `HashSet<_>`")
             e.from_iter_fn = self.resolve_from_iter(f"Vec<{elem}>", elem)
             return f"Vec<{elem}>"
+        if name in ("all", "any"):
+            cl, ret = closure_arg(name)
+            if ret != "bool":
+                self.type_mismatch("bool", base(ret), cl.body.span)
+            e.call_kind = "builtin"
+            return "bool"
+        if name == "last":
+            self._arity(0, args, e, "method `last`")
+            e.call_kind = "builtin"
+            return f"Option<{elem}>"
+        if name == "eq":
+            self._arity(1, args, e, "method `eq`")
+            ot = base(self.resolve_ty(self.check_expr(args[0])))
+            if not (ot.startswith("Iter<") and ot.endswith(">")):
+                raise CompileError(
+                    f"the method `eq` expects an iterator, found `{ot}`",
+                    code="E0277", span=args[0].span)
+            oel = ot[5:-1]
+            if not (compat(elem, oel) or compat(oel, elem)
+                    or "?" in oel or "?" in elem):
+                self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)
+            e.call_kind = "builtin"
+            return "bool"
+        if name == "for_each":
+            closure_arg("for_each")
+            e.call_kind = "builtin"
+            return "()"
         if name == "count":
             self._arity(0, args, e, "method `count`")
             e.call_kind = "builtin"
@@ -569,6 +636,47 @@ class ExprMixin:
         if len(args) != len(decl_tps):
             return {}
         return {tp.name: a for tp, a in zip(decl_tps, args)}
+
+    def _check_write_macro(self, e):
+        marker = len(self.borrows)
+        try:
+            tt = self.check_expr(e.target)
+            bt = base(tt)
+            writable = ("String", "File", "Stdout", "Stderr", "io::Stdout", "io::Stderr")
+            if bt == "String" and not tt.startswith("&mut "):
+                self.type_mismatch("&mut String", tt, e.target.span)
+            elif bt not in writable:
+                raise CompileError(
+                    f"cannot write to `{tt}`", code="E0277", span=e.target.span,
+                    labels=[Label(e.target.span, f"`{tt}` does not implement `Write`", True)],
+                    help="write target must be `&mut String`, `File`, `io::Stdout`, or `io::Stderr`")
+            for a in e.args:
+                self.check_expr(a)
+            if e.fmt is not None:
+                try:
+                    parts = parse_format(e.fmt)
+                except ValueError as ex:
+                    raise CompileError(str(ex), span=e.span)
+                slots = sum(1 for p in parts if p[0] == "slot" and p[1] == "")
+                captures = [p[1] for p in parts if p[0] == "slot" and p[1]]
+                if slots != len(e.args):
+                    was = "was" if len(e.args) == 1 else "were"
+                    raise CompileError(
+                        f"{slots} positional argument{'s' if slots != 1 else ''} in format string, "
+                        f"but there {was} {len(e.args)} argument{'s' if len(e.args) != 1 else ''}",
+                        span=e.span)
+                for cname in captures:
+                    var = self.lookup(cname)
+                    if var is None:
+                        raise CompileError(
+                            f"cannot find value `{cname}` in this scope", code="E0425", span=e.span,
+                            labels=[Label(e.span, "not found in this scope", True)],
+                            help=f"inline format captures only see local variables; declare `{cname}` or pass it as an argument")
+                    if var.moved and not self.unsafe_depth:
+                        self.moved_use_error(cname, var, e.span)
+            return "Result<(),String>"
+        finally:
+            del self.borrows[marker:]
 
     def _check_macro(self, e):
         marker = len(self.borrows)

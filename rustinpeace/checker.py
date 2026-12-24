@@ -28,9 +28,9 @@ end of the block that created it.
 """
 from .checker_types import (  # re-exported for codegen and callers
     BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, InferCtx, Var, _py_ident, array_parts, base, compat,
-    count_placeholders, fn_type_parts, is_array, is_copy, is_fn_type, is_tuple, mentions_typevar,
-    norm_unknown, parse_format, slice_elem, split_args, subst_assoc, subst_type, trait_attr, tuple_elems,
-    type_head, unknown,
+    count_placeholders, fn_type_parts, is_array, is_copy, is_fn_type, is_infer_var, is_tuple,
+    mentions_typevar, norm_unknown, parse_format, slice_elem, split_args, subst_assoc, subst_type,
+    trait_attr, tuple_elems, type_head, unknown,
 )
 from .diagnostics import CompileError, Label, Warning
 from .checker_borrow import BorrowMixin
@@ -73,6 +73,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             ("String", "str"): "_rp_collect_string",
             ("HashMap", None): "_rp_collect_map",
             ("BTreeMap", None): "_rp_collect_map",
+            ("HashSet", None): "_rp_collect_set",
         }
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.uses = {}             # local name -> full path tuple (mini-std imports)
