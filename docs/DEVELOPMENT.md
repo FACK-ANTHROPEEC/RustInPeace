@@ -19,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 114 tests, ~55 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 127 tests, ~1 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -33,7 +33,14 @@ rustinpeace/
   ast_nodes.py       dataclass AST nodes (every node carries a Span; expr nodes get .ty set by the checker)
   lexer.py           hand-written lexer: tokens with 1-based line/col spans
   parser.py          hand-written recursive-descent parser → AST
-  checker.py         name resolution, type checking, move/borrow checking; annotates call_kind for codegen
+  checker.py         Checker facade: __init__, check() driver, lookup + shared error helpers
+  checker_types.py   Var/FnInfo/Borrow records + pure type/format helpers (re-exported by checker.py)
+  checker_collect.py CollectMixin: item collection (structs/enums/traits/impls/uses), bounds, unify
+  checker_borrow.py  BorrowMixin: moves, borrows, snapshots, NLL-lite last-use expiry
+  checker_stmt.py    StmtMixin: fns, blocks, statements, loops
+  checker_pattern.py PatternMixin: pattern checking (let / for / match / if-let / while-let)
+  checker_expr.py    ExprMixin: expressions, macros, closures/adapters, if/match/try, assignment
+  checker_call.py    CallMixin: calls, generic inference, methods, trait dispatch, mini-std
   diagnostics.py     CompileError + Label, rustc-style render(), EXPLAIN texts
   codegen.py         AST → self-contained Python source (target/debug/<name>.py)
   runtime_source.py  the runtime shim embedded at the top of every generated .py
@@ -44,7 +51,8 @@ examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_im
                      bench_hello, bench_loop, bench_string)
                      plus intentional failure cases: ownership_fail.rs (E0382), borrow_fail.rs
                      (E0502), multi_error.rs (three E0308s)
-tests/               unittest suite (examples, every error code branch, CLI behaviour)
+tests/               unittest suite (examples, every error code branch, CLI behaviour;
+                     test_checker_units.py: pure type/format helpers + mixin layout)
 benchmarks/bench.py  real measurement harness (median of 5)
 docs/                this file
 ```
@@ -69,8 +77,15 @@ Rules that keep it simple:
   `for`). No bytecode tricks. `target/debug/x.py` is meant to be opened and read.
 - **The generated file is self-contained.** `runtime_source.RUNTIME` is prepended
   verbatim; no import of the `rustinpeace` package from generated code.
+- **The checker is split by concern.** `checker.py` is a thin facade; the logic
+  lives in mixins (`checker_collect`, `checker_borrow`, `checker_stmt`,
+  `checker_pattern`, `checker_expr`, `checker_call`) composed into one `Checker`
+  so cross-cutting state (`self.scopes`, `self.errors`, `self.borrows`, …) stays
+  shared. Pure type/format helpers live in `checker_types.py` and are re-exported
+  from `checker.py` for codegen. When adding a feature, put it in the mixin that
+  owns that pass, not back into the facade.
 
-### Data model quick reference (`checker.py`)
+### Data model quick reference (`checker_types.py` + the `checker_*.py` mixins)
 
 - Types are plain strings: `i64`, `f64`, `bool`, `char`, `str`, `String`, `()`,
   `(T,U)` tuples (normalised, no spaces), `Vec<T>`, `Option<T>`, `Result<T,E>`,
@@ -143,8 +158,8 @@ Rules that keep it simple:
   variable consults `cur_tbounds` → trait signatures, a concrete type consults
   `trait_impls`; multiple hits are E0034. The call node gets
   `call_kind="trait_method"` + `trait_name`, and codegen emits
-  `recv.<trait_attr(trait, name)>(...)`. `trait_attr` (in `checker.py`, shared
-  with codegen) returns `_rp_t<len>_<Trait>_<method>` — a reserved `_rp_` name
+  `recv.<trait_attr(trait, name)>(...)`. `trait_attr` (in `checker_types.py`,
+  re-exported by `checker.py`, shared with codegen) returns `_rp_t<len>_<Trait>_<method>` — a reserved `_rp_` name
   that user fields/methods can never collide with (sanitize suffixes `_rp_`
   identifiers). `gen_trait_impl` emits each method as a class attribute under
   that name; dispatch is Python's dynamic attribute lookup. `satisfies_bound`
@@ -341,7 +356,7 @@ assignment. `examples/slicing.rs`; out-of-bounds cases panic with exit code 101.
 Item 12: `char` literals/types, String methods (`trim`, `to_uppercase`, `to_lowercase`,
 `contains`, `starts_with`, `ends_with`, `split`, `replace`, `push(char)`, `parse`), and
 inline format captures. `examples/strings.rs`; format parsing lives in
-`checker.parse_format` and is shared with codegen.
+`checker_types.parse_format` (re-exported by `checker.py`) and is shared with codegen.
 
 
 | # | Item | Scope | Acceptance |
@@ -390,7 +405,8 @@ notes). CI runs `unittest` (Python 3.10 + 3.13) and a `fib.rs` smoke run on ever
 - `python -m unittest discover -s tests -v` — covers all examples, every error
   code branch through inline `_compile` calls, and CLI behaviour (build creates
   `target/debug/<name>.py`, `--version` says "blazingly slow", `unsafe` disables
-  the borrow checker).
+  the borrow checker). `tests/test_checker_units.py` adds fast in-process tests
+  for the pure helpers in `checker_types.py` and the mixin layout of `Checker`.
 - When adding a diagnostic: add an `inline_error(source, "E0xxx")` test.
 - `python benchmarks/bench.py` — prints the real table used in the README.
   Numbers in the README must come from this script; never hand-edit them.

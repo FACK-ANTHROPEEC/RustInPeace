@@ -1,0 +1,145 @@
+"""Pattern checking shared by let / for / match / if-let / while-let."""
+from . import ast_nodes as A
+from .diagnostics import CompileError, Label
+from .checker_types import Var, base, compat, split_args, subst_type, tuple_elems, type_head
+
+
+class PatternMixin:
+    def _pat_moves(self, pat):
+        """Does this pattern bind a value by move (so matching moves the scrutinee)?"""
+        if isinstance(pat, A.PatIdent):
+            return True
+        if isinstance(pat, A.PatAt):
+            return True
+        if isinstance(pat, A.PatOr):
+            return any(self._pat_moves(p) for p in pat.alts)
+        if isinstance(pat, A.PatPath):
+            return any(self._pat_moves(p) for p in pat.sub)
+        if isinstance(pat, A.PatTuple):
+            return any(self._pat_moves(p) for p in pat.items)
+        return False
+
+    def _check_pattern(self, pat, st):
+        """Returns (refutable, coverage_keys). Binds variables into self.scopes[-1]."""
+        if isinstance(pat, A.PatWild):
+            return False, []
+        if isinstance(pat, A.PatIdent):
+            self.scopes[-1][pat.name] = Var(st, False)
+            return False, []
+        if isinstance(pat, A.PatAt):
+            r, keys = self._check_pattern(pat.sub, st)
+            self.scopes[-1][pat.name] = Var(st, False)
+            return r, keys
+        if isinstance(pat, A.PatTuple):
+            bt = base(st)
+            if not (bt.startswith("(") and bt.endswith(")")):
+                self.type_mismatch("(..)", bt, pat.span)
+            elems = tuple_elems(bt) if bt != "()" else []
+            if len(elems) != len(pat.items):
+                raise CompileError(
+                    f"this pattern has {len(pat.items)} field{'s' if len(pat.items) != 1 else ''}, "
+                    f"but the matching tuple has {len(elems)} field{'s' if len(elems) != 1 else ''}",
+                    code="E0023", span=pat.span)
+            refut = False
+            keys = []
+            for sub, et in zip(pat.items, elems):
+                r, k = self._check_pattern(sub, et)
+                refut = refut or r
+                keys.extend(k)
+            return refut, (keys if refut else [])
+        if isinstance(pat, A.PatOr):
+            results = []
+            for alt in pat.alts:
+                sub = {}
+                self.scopes.append(sub)
+                try:
+                    r, k = self._check_pattern(alt, st)
+                finally:
+                    self.scopes.pop()
+                results.append((r, k, sub))
+            first = results[0][2]
+            for r, k, sub in results[1:]:
+                if set(sub) != set(first):
+                    raise CompileError(
+                        "all alternatives of an or-pattern must bind the same variables",
+                        code="E0408", span=pat.span,
+                        labels=[Label(pat.span, "variable bindings differ between alternatives", True)],
+                        note=f"alternative binds {sorted(sub) or 'nothing'}, expected {sorted(first) or 'nothing'}")
+                for n in sub:
+                    if not (compat(first[n].type, sub[n].type) or compat(sub[n].type, first[n].type)):
+                        self.type_mismatch(first[n].type, base(sub[n].type), pat.span)
+            for n, v in first.items():
+                self.scopes[-1][n] = Var(v.type, False)
+            refut = all(r for r, _, _ in results)
+            keys = []
+            for _, k, _ in results:
+                keys.extend(k)
+            return refut, keys
+        if isinstance(pat, A.PatLit):
+            exp = {"int": "i64", "str": "str", "char": "char", "bool": "bool"}[pat.kind]
+            if not compat(exp, st):
+                self.type_mismatch(exp, base(st), pat.span)
+            if pat.kind == "bool":
+                return True, ["true" if pat.value else "false"]
+            return True, [("lit", pat.kind, pat.value)]
+        if isinstance(pat, A.PatPath):
+            parts = pat.parts
+            if parts == ["None"]:
+                if not st.startswith("Option<"):
+                    self.type_mismatch("Option<_>", base(st), pat.span)
+                if pat.sub:
+                    raise CompileError("`None` takes no fields", span=pat.span)
+                return True, ["None"]
+            if parts == ["Some"]:
+                if not (st.startswith("Option<") and st.endswith(">")):
+                    self.type_mismatch("Option<_>", base(st), pat.span)
+                if len(pat.sub) != 1:
+                    raise CompileError("`Some` takes 1 field", code="E0023", span=pat.span)
+                self._check_pattern(pat.sub[0], st[7:-1])
+                return True, ["Some"]
+            if parts == ["Ok"]:
+                if not (st.startswith("Result<") and st.endswith(">")):
+                    self.type_mismatch("Result<_,_>", base(st), pat.span)
+                if len(pat.sub) != 1:
+                    raise CompileError("`Ok` takes 1 field", code="E0023", span=pat.span)
+                self._check_pattern(pat.sub[0], split_args(st[7:-1])[0])
+                return True, ["Ok"]
+            if parts == ["Err"]:
+                if not (st.startswith("Result<") and st.endswith(">")):
+                    self.type_mismatch("Result<_,_>", base(st), pat.span)
+                if len(pat.sub) != 1:
+                    raise CompileError("`Err` takes 1 field", code="E0023", span=pat.span)
+                self._check_pattern(pat.sub[0], split_args(st[7:-1])[1])
+                return True, ["Err"]
+            if len(parts) == 2 and parts[0] in self.enums:
+                st_head, st_args = type_head(st)
+                if st_head != parts[0]:
+                    self.type_mismatch(st, parts[0], pat.span)
+                variants = self.enums[parts[0]]
+                vn = parts[1]
+                if vn not in variants:
+                    raise CompileError(
+                        f"no variant named `{vn}` found for enum `{parts[0]}`", code="E0599", span=pat.span)
+                fts = variants[vn]
+                if fts is None:
+                    if pat.sub:
+                        raise CompileError(
+                            f"variant `{parts[0]}::{vn}` has no fields", code="E0023", span=pat.span)
+                    return True, [vn]
+                if len(pat.sub) != len(fts):
+                    raise CompileError(
+                        f"this pattern has {len(pat.sub)} field{'s' if len(pat.sub) != 1 else ''}, "
+                        f"but variant `{parts[0]}::{vn}` has {len(fts)} field{'s' if len(fts) != 1 else ''}",
+                        code="E0023", span=pat.span)
+                decl_tps = self.enum_tparams.get(parts[0]) or []
+                subst = {}
+                if decl_tps:
+                    sargs = st_args if st_args is not None else ["?" for _ in decl_tps]
+                    if len(sargs) == len(decl_tps):
+                        subst = {tp.name: a for tp, a in zip(decl_tps, sargs)}
+                for sub, ft in zip(pat.sub, fts):
+                    self._check_pattern(sub, subst_type(ft, subst))
+                return True, [vn]
+            raise CompileError(
+                f"cannot find path `{'::'.join(parts)}` in this scope", code="E0433", span=pat.span)
+        raise CompileError(f"unsupported pattern: {type(pat).__name__}", span=getattr(pat, "span", None))

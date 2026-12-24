@@ -78,7 +78,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 114 tests, all passing (slowly)
+python -m unittest discover -s tests           # 127 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -271,7 +271,7 @@ stdlib; the mini-std is three paths and vibes. `mod` still does not exist.
       │  rustinpeace/parser.py     hand-written recursive-descent parser
       ▼
    AST  (rustinpeace/ast_nodes.py)
-      │  rustinpeace/checker.py    type checker + toy borrow checker
+      │  rustinpeace/checker.py    type checker + toy borrow checker (facade over checker_*.py mixins)
       ▼
   typed AST
       │  rustinpeace/codegen.py    lowers everything to Python source

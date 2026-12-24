@@ -1,0 +1,451 @@
+"""Calls: free functions, generic inference, methods, trait methods, mini-std."""
+from . import ast_nodes as A
+from .diagnostics import CompileError, Label
+from .checker_types import (
+    base, compat, fn_type_parts, is_fn_type, mentions_typevar, split_args, subst_type, type_head,
+)
+
+
+class CallMixin:
+    def _check_call(self, e, hint=None):
+        # borrows created by call arguments are temporaries: they end with the call
+        marker = len(self.borrows)
+        try:
+            return self._check_call_inner(e, hint)
+        finally:
+            del self.borrows[marker:]
+
+    def _check_call_inner(self, e, hint=None):
+        callee, args = e.callee, e.args
+        if isinstance(callee, A.Ident):
+            name = callee.name
+            cvar = self.lookup(name)
+            if cvar is not None and is_fn_type(cvar.type):
+                if cvar.moved and not self.unsafe_depth:
+                    self.moved_use_error(name, cvar, callee.span)
+                ptys, rty = fn_type_parts(cvar.type)
+                if len(args) != len(ptys):
+                    self._arity(len(ptys), args, e, f"closure `{name}`")
+                for pt, a in zip(ptys, args):
+                    t = self.check_expr(a, hint=pt)
+                    if not compat(pt, t):
+                        self.type_mismatch(pt, base(t), a.span)
+                    self.move_if_needed(a)
+                e.call_kind = "closure_call"
+                return rty
+            if name == "Some":
+                self._arity(1, args, e, "this function")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "some"
+                return f"Option<{t}>"
+            if name == "Ok":
+                self._arity(1, args, e, "this function")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "ok"
+                return f"Result<{t},?>"
+            if name == "Err":
+                self._arity(1, args, e, "this function")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "err"
+                return f"Result<?,{t}>"
+            fn = self.fns.get(name)
+            if fn is None:
+                path = self.uses.get(name)
+                if path is not None:
+                    return self._check_mini_std_call(path, args, e)
+                raise CompileError(
+                    f"cannot find function `{name}` in this scope", code="E0425", span=callee.span)
+            if fn.tparams:
+                e.call_kind = "fn"
+                return self._check_generic_call(fn, args, e, hint=hint)
+            self._check_call_args(fn, args, e)
+            e.call_kind = "fn"
+            return fn.ret
+        if isinstance(callee, A.Path):
+            parts = callee.parts
+            if tuple(parts) in (("std", "cmp", "max"), ("std", "cmp", "min")):
+                return self._check_mini_std_call(tuple(parts), args, e)
+            if parts == ["Vec", "from"]:
+                self._arity(1, args, e, "function `Vec::from`")
+                t = base(self.check_expr(args[0]))
+                if not (t.startswith("Vec<") and t.endswith(">")):
+                    raise CompileError(
+                        f"the trait bound `Vec<_>: From<{t}>` is not satisfied",
+                        code="E0277", span=e.span,
+                        labels=[Label(e.span, f"`{t}` cannot be converted into a `Vec` in this toy", True)],
+                        note="this toy only supports `Vec::from` on another `Vec`")
+                self.move_if_needed(args[0])
+                e.call_kind = "vec_from"
+                return t
+            if parts == ["String", "from"]:
+                self._arity(1, args, e, "function `String::from`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "string_from"
+                return "String"
+            if parts == ["Vec", "new"]:
+                self._arity(0, args, e, "function `Vec::new`")
+                e.call_kind = "vec_new"
+                return "Vec<?>"
+            if parts == ["Vec", "with_capacity"]:
+                self._arity(1, args, e, "function `Vec::with_capacity`")
+                t = base(self.check_expr(args[0]))
+                if t != "i64":
+                    self.type_mismatch("i64", t, args[0].span)
+                e.call_kind = "vec_new"
+                return "Vec<?>"
+            if len(parts) == 2 and parts[0] in self.enums and parts[1] in self.enums[parts[0]]:
+                en, vn = parts
+                variants = self.enums[en]
+                fts = variants[vn] or []
+                self._arity(len(fts), args, e, f"enum variant `{en}::{vn}`")
+                decl_tps = self.enum_tparams.get(en) or []
+                tnames = [tp.name for tp in decl_tps]
+                tmap = {}
+                for ft, a in zip(fts, args):
+                    hint_f = ft if not mentions_typevar(ft, tnames) else None
+                    t = self.check_expr(a, hint=hint_f)
+                    self.unify(ft, t, tmap, tnames, a.span)
+                    self.move_if_needed(a)
+                if tnames:
+                    if hint is not None and any(n not in tmap for n in tnames):
+                        hh, hargs = type_head(base(hint))
+                        if hh == en and hargs is not None and len(hargs) == len(tnames):
+                            self.unify(en + "<" + ",".join(tnames) + ">", base(hint),
+                                       tmap, tnames, e.span)
+                    missing = [n for n in tnames if n not in tmap]
+                    if missing:
+                        names = ", ".join(f"`{m}`" for m in missing)
+                        raise CompileError(
+                            "type annotations needed", code="E0282", span=e.span,
+                            labels=[Label(e.span, f"cannot infer type parameter {names}", True)],
+                            help=f"this toy has no turbofish; annotate the binding, e.g. `let x: {en}<i64> = ...`")
+                    self.check_tp_bounds(decl_tps, tmap, e.span)
+                    res_t = en + "<" + ",".join(subst_type(n, tmap) for n in tnames) + ">"
+                    self.check_type_bounds(en, type_head(res_t)[1], e.span)
+                    e.call_kind = "enum_variant"
+                    return res_t
+                e.call_kind = "enum_variant"
+                return en
+            if len(parts) == 2 and (parts[0], parts[1]) in self.assoc:
+                fn = self.assoc[(parts[0], parts[1])]
+                if fn.tparams:
+                    e.call_kind = "assoc"
+                    selfmap = {"Self": fn.self_type} if fn.self_type else {}
+                    return self._check_generic_call(fn, args, e, selfmap=selfmap, hint=hint)
+                self._check_call_args(fn, args, e)
+                e.call_kind = "assoc"
+                return fn.ret
+            if len(parts) == 2 and parts[0] in self.enums:
+                en, vn = parts
+                raise CompileError(
+                    f"no variant named `{vn}` found for enum `{en}`", code="E0599", span=callee.span)
+            raise CompileError(
+                f"cannot find function `{'::'.join(parts)}` in this scope",
+                code="E0425", span=callee.span)
+        self.check_expr(callee)
+        raise CompileError("this expression is not callable", code="E0618", span=e.span)
+
+    def _check_mini_std_call(self, path, args, e):
+        name = path[-1]
+        if path in (("std", "cmp", "max"), ("std", "cmp", "min")):
+            self._arity(2, args, e, f"function `std::cmp::{name}`")
+            t1 = base(self.check_expr(args[0]))
+            t2 = base(self.check_expr(args[1]))
+            if t1 != t2:
+                self.type_mismatch(t1, t2, args[1].span)
+            if t1 not in ("i64", "f64", "char", "str", "String"):
+                self.type_mismatch("i64", t1, args[0].span)
+            self.move_if_needed(args[0])
+            self.move_if_needed(args[1])
+            e.call_kind = "builtin_fn"
+            e.builtin_fn = name
+            return t1
+        if path == ("std", "vec", "Vec"):
+            raise CompileError("`Vec` is a type, not a function", span=e.span)
+        raise CompileError(
+            f"cannot find function `{'::'.join(path)}` in this scope",
+            code="E0425", span=e.span)
+
+    def _arity(self, expected, args, e, what):
+        if len(args) != expected:
+            was = "was" if len(args) == 1 else "were"
+            supplied = len(args)
+            raise CompileError(
+                f"{what} takes {expected} argument{'s' if expected != 1 else ''} but {supplied} {was} supplied",
+                code="E0061", span=e.span,
+                labels=[Label(e.span, f"expected {expected} argument{'s' if expected != 1 else ''}, found {supplied}", True)])
+
+    def _check_call_args(self, fn, args, e, subst=None):
+        if len(args) != len(fn.params):
+            self._arity(len(fn.params), args, e, f"function `{fn.name}`")
+        for p, a in zip(fn.params, args):
+            pty = subst_type(p.ty, subst or {})
+            t = self.check_expr(a, hint=pty)
+            if not compat(pty, t):
+                self.type_mismatch(pty, base(t), a.span)
+            if not p.ty.startswith("&"):
+                self.move_if_needed(a)
+
+    def _trait_method_candidates(self, head, name):
+        """Trait methods named `name` visible for a receiver of type `head`
+        (a type variable with bounds, or a concrete type with trait impls)."""
+        hits = []
+        if head in self.cur_tbounds:
+            for t in self.cur_tbounds[head]:
+                if t in self.traits and name in self.traits[t]:
+                    hits.append((t, self.traits[t][name]))
+            return hits
+        for t, by_type in self.trait_impls.items():
+            if t in self.traits and head in by_type and name in self.traits[t]:
+                hits.append((t, self.traits[t][name]))
+        return hits
+
+    def _check_method(self, e):
+        marker = len(self.borrows)
+        try:
+            return self._check_method_inner(e)
+        finally:
+            del self.borrows[marker:]
+
+    def _check_method_inner(self, e):
+        recv, name, args = e.recv, e.name, e.args
+        rt = base(self.check_expr(recv))
+        head, rargs = type_head(rt)
+        if (head, name) in self.methods:
+            fn = self.methods[(head, name)]
+            if fn.self_kind == "mut":
+                self.require_mut_borrow(recv)
+            subst = {"Self": rt}
+            if fn.tparams:
+                decl_tps = (self.struct_tparams.get(fn.target)
+                            or self.enum_tparams.get(fn.target) or [])
+                r_args = rargs if rargs is not None else ["?" for _ in decl_tps]
+                if len(r_args) == len(decl_tps):
+                    for tp, ra in zip(decl_tps, r_args):
+                        subst[tp.name] = ra
+            self.check_tp_bounds(fn.tparams, subst, e.span)
+            self._check_call_args(fn, args, e, subst=subst)
+            e.call_kind = "method"
+            e.method_target = head
+            return subst_type(fn.ret, subst)
+        trait_hit = self._trait_method_candidates(head, name)
+        if len(trait_hit) > 1:
+            names = ", ".join(f"`{t}`" for t, _ in trait_hit)
+            raise CompileError(
+                "multiple applicable items in scope", code="E0034", span=e.span,
+                labels=[Label(e.span, f"multiple `{name}` candidates found for type `{rt}`", True)],
+                note=f"candidate traits: {names}")
+        if len(trait_hit) == 1:
+            trait_name, tm = trait_hit[0]
+            if tm.self_kind == "mut":
+                self.require_mut_borrow(recv)
+            subst = {"Self": rt if head not in self.cur_tbounds else head}
+            self._check_call_args(tm, args, e, subst=subst)
+            e.call_kind = "trait_method"
+            e.trait_name = trait_name
+            e.method_target = head
+            return subst_type(tm.ret, subst)
+        if head in self.structs or head in self.enums:
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                derives = self.struct_derives.get(head) or self.enum_derives.get(head) or set()
+                if "Clone" not in derives:
+                    raise CompileError(
+                        f"no method named `clone` found for type `{rt}` in the current scope",
+                        code="E0599", span=e.span,
+                        labels=[Label(e.span, f"the trait `Clone` is not implemented for `{head}`", True)],
+                        help=f"add `#[derive(Clone)]` above the declaration of `{head}`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        if rt.startswith("Vec<") and rt.endswith(">"):
+            elem = rt[4:-1]
+            if name == "push":
+                self._arity(1, args, e, "method `push`")
+                self.require_mut_borrow(recv)
+                t = self.check_expr(args[0])
+                if not compat(elem, t):
+                    self.type_mismatch(elem, base(t), args[0].span)
+                self.move_if_needed(args[0])
+                return "()"
+            if name == "len":
+                self._arity(0, args, e, "method `len`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "is_empty":
+                self._arity(0, args, e, "method `is_empty`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "pop":
+                self._arity(0, args, e, "method `pop`")
+                self.require_mut_borrow(recv)
+                return f"Option<{elem}>"
+            if name == "clear":
+                self._arity(0, args, e, "method `clear`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return "()"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            if name == "iter":
+                self._arity(0, args, e, "method `iter`")
+                e.call_kind = "builtin"
+                return f"Iter<{elem}>"
+            self.no_method(name, rt, e.span)
+
+        if (rt.startswith("Iter<") and rt.endswith(">")) or rt == "Chars":
+            elem = rt[5:-1] if rt.startswith("Iter<") else "char"
+            adapted = self._check_adapter(e, elem)
+            if adapted is not None:
+                return adapted
+
+        if rt in ("String", "str"):
+            if name == "len":
+                self._arity(0, args, e, "method `len`")
+                e.call_kind = "builtin"
+                return "i64"
+            if name == "is_empty":
+                self._arity(0, args, e, "method `is_empty`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            if name == "chars":
+                self._arity(0, args, e, "method `chars`")
+                e.call_kind = "builtin"
+                return "Chars"
+            if name == "push_str" and rt == "String":
+                self._arity(1, args, e, "method `push_str`")
+                self.require_mut_borrow(recv)
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                return "()"
+            if name == "push" and rt == "String":
+                self._arity(1, args, e, "method `push`")
+                self.require_mut_borrow(recv)
+                t = base(self.check_expr(args[0]))
+                if t != "char":
+                    self.type_mismatch("char", t, args[0].span)
+                e.call_kind = "str_push"
+                return "()"
+            if name == "trim":
+                self._arity(0, args, e, "method `trim`")
+                e.call_kind = "builtin"
+                return "str"
+            if name in ("to_uppercase", "to_lowercase"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return "String"
+            if name in ("contains", "starts_with", "ends_with"):
+                self._arity(1, args, e, f"method `{name}`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "split":
+                self._arity(1, args, e, "method `split`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
+                return "Vec<str>"
+            if name == "replace":
+                self._arity(2, args, e, "method `replace`")
+                t0 = base(self.check_expr(args[0]))
+                if t0 not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t0, args[0].span)
+                t1 = base(self.check_expr(args[1]))
+                if t1 not in ("str", "String"):
+                    self.type_mismatch("&str", t1, args[1].span)
+                e.call_kind = "builtin"
+                return "String"
+            if name == "parse":
+                self._arity(0, args, e, "method `parse`")
+                e.call_kind = "builtin"
+                return "Result<i64, String>"
+            self.no_method(name, rt, e.span)
+
+        if rt == "char":
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return "char"
+            self.no_method(name, rt, e.span)
+
+        if rt in ("i64", "f64", "bool"):
+            if name == "to_string":
+                self._arity(0, args, e, "method `to_string`")
+                e.call_kind = "builtin"
+                return "String"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        if rt.startswith("Option<") and rt.endswith(">"):
+            inner = rt[7:-1]
+            if name == "unwrap":
+                self._arity(0, args, e, "method `unwrap`")
+                return inner
+            if name == "unwrap_or":
+                self._arity(1, args, e, "method `unwrap_or`")
+                t = self.check_expr(args[0])
+                if not compat(inner, t):
+                    self.type_mismatch(inner, base(t), args[0].span)
+                self.move_if_needed(args[0])
+                return inner
+            if name in ("is_some", "is_none"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        if rt.startswith("Result<") and rt.endswith(">"):
+            parts = split_args(rt[7:-1])
+            ok_t = parts[0] if parts else "?"
+            if name == "unwrap":
+                self._arity(0, args, e, "method `unwrap`")
+                return ok_t
+            if name == "unwrap_or":
+                self._arity(1, args, e, "method `unwrap_or`")
+                t = self.check_expr(args[0])
+                if not compat(ok_t, t):
+                    self.type_mismatch(ok_t, base(t), args[0].span)
+                self.move_if_needed(args[0])
+                return ok_t
+            if name in ("is_ok", "is_err"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "clone":
+                self._arity(0, args, e, "method `clone`")
+                e.call_kind = "builtin"
+                return rt
+            self.no_method(name, rt, e.span)
+
+        self.no_method(name, rt, e.span)
