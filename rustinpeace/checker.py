@@ -56,6 +56,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.methods = {}      # (target, name) -> FnInfo
         self.assoc = {}        # (target, name) -> FnInfo
         self.structs = {}      # name -> [(field, type)]
+        self.tuple_structs = {}  # name -> bool (positional tuple struct)
         self.enums = {}        # name -> {variant: [types] | None}
         self.struct_tparams = {}   # name -> list[TypeParam]
         self.enum_tparams = {}     # name -> list[TypeParam]

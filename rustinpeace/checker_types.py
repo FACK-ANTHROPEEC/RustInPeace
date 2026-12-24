@@ -191,7 +191,7 @@ def mentions_typevar(t, names):
     return False
 
 
-BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq")
+BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq", "PartialEq", "Display")
 
 
 def compat(expected, actual):

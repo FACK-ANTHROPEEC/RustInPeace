@@ -7,7 +7,7 @@ Also evaluates `const` items and normalizes const-named array lengths in types.
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, is_fn_type, is_tuple,
+    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple,
     mentions_typevar, slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
 )
 
@@ -254,7 +254,8 @@ class CollectMixin:
                 self.dup_error(tp.name, tp.span)
             seen.add(tp.name)
             for b in tp.bounds:
-                if b not in BUILTIN_BOUNDS and b not in self.traits:
+                if (b not in BUILTIN_BOUNDS and b not in self.traits
+                        and not b.startswith("Fn(")):
                     known = ", ".join(f"`{x}`" for x in self.traits)
                     extra = f" or a trait declared here ({known})" if known else ""
                     raise CompileError(
@@ -343,6 +344,7 @@ class CollectMixin:
         elif isinstance(item, A.StructDecl):
             self._validate_tparams(item.tparams)
             self.structs[item.name] = list(item.fields)
+            self.tuple_structs[item.name] = bool(getattr(item, "tuple", False))
             self.struct_tparams[item.name] = list(item.tparams)
             self.struct_derives[item.name] = set(getattr(item, "derives", []) or [])
         elif isinstance(item, A.EnumDecl):
@@ -438,6 +440,12 @@ class CollectMixin:
                 labels=[Label(item.span, "conflicting implementation in this scope", True)])
         sig = self.traits[trait]
         subst = {"Self": target}
+        assoc = getattr(item, "assoc", {}) or {}
+        if trait == "Iterator" and "Item" in assoc:
+            item_ty = self.norm_type(assoc["Item"]) if hasattr(self, "norm_type") else assoc["Item"]
+            for m in item.methods:
+                if "Self::Item" in m.ret:
+                    m.ret = m.ret.replace("Self::Item", item_ty)
         methods = {}
         for m in item.methods:
             if m.name not in sig:
@@ -608,6 +616,20 @@ class CollectMixin:
             return ty in ("i64", "f64", "char", "str", "String")
         if bound in ("Ord", "Eq"):
             return ty in ("i64", "char", "str", "String")
+        if bound == "PartialEq":
+            return ty in ("i64", "f64", "char", "str", "String", "bool")
+        if bound == "Display":
+            return ty in ("i64", "f64", "char", "str", "String", "bool")
+        if bound.startswith("Fn("):
+            bf = fn_type_parts("fn" + bound[2:])
+            af = fn_type_parts(ty) if ty.startswith("fn(") else None
+            if bf is None or af is None:
+                return False
+            ba, br = bf
+            aa, ar = af
+            return (len(ba) == len(aa)
+                    and all(compat(x, y) for x, y in zip(ba, aa))
+                    and compat(br, ar))
         return False
 
     def check_tp_bounds(self, tparams, tmap, span):
@@ -617,12 +639,23 @@ class CollectMixin:
                 continue
             ty = tmap[tp.name]
             for b in tp.bounds:
+                b = self._subst_bound(b, tmap)
                 if not self.satisfies_bound(ty, b):
                     raise CompileError(
                         f"the trait bound `{base(ty)}: {b}` is not satisfied",
                         code="E0277", span=span,
                         labels=[Label(span, f"`{base(ty)}` does not implement `{b}` in this compiler", True)],
                         note=f"required by type parameter `{tp.name}: {b}`")
+
+    def _subst_bound(self, b, tmap):
+        if b.startswith("Fn("):
+            parts = fn_type_parts("fn" + b[2:])
+            if parts is not None:
+                args, ret = parts
+                args = [subst_type(x, tmap) for x in args]
+                ret = subst_type(ret, tmap)
+                return "Fn(" + ",".join(args) + ")->" + ret
+        return b
 
     def check_type_bounds(self, name, args, span):
         tps = self.struct_tparams.get(name) or self.enum_tparams.get(name) or []

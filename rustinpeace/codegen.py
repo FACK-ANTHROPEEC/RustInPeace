@@ -179,7 +179,7 @@ class CodeGen:
     # ------------------------------------------------------------- classes
     def gen_struct(self, item):
         cls = self.struct_py[item.name] = sanitize(item.name)
-        fields = [(f, sanitize(f)) for f, _ in item.fields]
+        fields = [(f, ("f" + f if f.isdigit() else sanitize(f))) for f, _ in item.fields]
         self.emit(f"class {cls}:")
         self.ind += 1
         if "Copy" in (getattr(item, "derives", []) or []):
@@ -551,11 +551,20 @@ class CodeGen:
             if text:
                 self.emit(text)
 
+    def _is_struct_ty(self, ty):
+        ty = base(ty)
+        if ty.startswith("&"):
+            ty = base(ty)
+        head = type_head(ty)[0]
+        return head in self.struct_py
+
     def gen_place(self, place):
         if isinstance(place, A.Ident):
             return self.lookup(place.name)
         if isinstance(place, A.Field):
             if place.name.isdigit():
+                if self._is_struct_ty(getattr(place.recv, "ty", "")):
+                    return f"{self.gen_expr(place.recv)}.f{place.name}"
                 return f"{self.gen_expr(place.recv)}[{place.name}]"
             return f"{self.gen_expr(place.recv)}.{sanitize(place.name)}"
         if isinstance(place, A.Index):
@@ -782,6 +791,8 @@ class CodeGen:
                 return "None"
             if e.name == "Some":
                 return "_RpSome"
+            if e.name in self.fn_py and not any(e.name in s for s in self.scopes):
+                return self.fn_py[e.name]
             if e.name in self.consts:
                 return repr(self.consts[e.name])
             if getattr(e, "ty", "").startswith("&mut &mut "):
@@ -823,12 +834,18 @@ class CodeGen:
             return self.gen_method(e)
         if isinstance(e, A.Field):
             if e.name.isdigit():
+                if self._is_struct_ty(getattr(e.recv, "ty", "")):
+                    return f"{self.gen_expr(e.recv)}.f{e.name}"
                 return f"{self.gen_expr(e.recv)}[{e.name}]"
             return f"{self.gen_expr(e.recv)}.{sanitize(e.name)}"
         if isinstance(e, A.Index):
             if isinstance(e.index, A.Range):
                 return self.gen_slice(e)
             return f"_rp_index({self.gen_expr(e.recv)}, {self.gen_expr(e.index)}, {self.loc(e)})"
+        if isinstance(e, A.Range):
+            start = self.gen_expr(e.start) if e.start is not None else "None"
+            end = self.gen_expr(e.end) if e.end is not None else "None"
+            return f"_rp_range({start}, {end}, {'True' if e.inclusive else 'False'})"
         if isinstance(e, A.Macro):
             return self.gen_macro(e)
         if isinstance(e, A.StructLit):
@@ -1033,6 +1050,8 @@ class CodeGen:
                 box = self.gen_expr(a0)
             return f"_rp_mem_replace({box}, {self.gen_typed_value(e.args[1])})"
         args = ", ".join(self.gen_typed_value(a) for a in e.args)
+        if kind == "tuple_struct":
+            return f"{self.struct_py[e.callee.name]}({args})"
         if kind == "some":
             return f"_RpSome({args})"
         if kind == "ok":

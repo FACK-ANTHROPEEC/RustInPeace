@@ -106,7 +106,7 @@ python -m rustinpeace run examples/fib.rs
 python -m rustinpeace run path/to/crate/        # Cargo dir: src/main.rs + mod files
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 159 tests, all passing (slowly)
+python -m unittest discover -s tests           # 161 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -234,6 +234,8 @@ nested patterns (`Some(Some(x))`) / or-patterns (`1 | 2`, `A(x) | B(x)`) / `@` b
 fixed-size arrays `[T; N]`: type syntax (nested too), `[a, b, c]`, `[value; n]` (requires `Copy`; count is a literal or `const`),
 indexing/assignment (including nested `board[row][i] = true`), `len`, `is_empty`, `iter` / `into_iter`, `clone`, `for x in arr` ·
 tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns, tuple field access `x.1`) ·
+tuple structs `struct Meter(i64, i64);` (positional constructor + `.0` fields + `Self::Item` associated types in trait impls) ·
+range expressions as lazy `Iter<i64>` values (`(1..)`, `(0..n)`), not just `for` loops ·
 `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `expect`, `is_some`, `is_none`, `and_then`, `clone`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`, `ok`, `clone`) ·
 `f64` methods `sqrt`, `abs`, `floor`, `ceil`, `round`, `powi` · `Display` of `f64` matches Rust (`0`, not `0.0`) · trailing-dot float literals (`0.`) ·
@@ -256,8 +258,9 @@ closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|` / `|&x|` / `&(
 built-in `Iterator` trait (`fn next(&mut self) -> Option<Self::Item>` written as `-> Option<T>`):
 `impl Iterator for Counter { fn next(&mut self) -> Option<i64> { ... } }`, then `.next()`, adapters, `collect()`
 and `for x in counter` all work; `while let Some(v) = it.next()` too ·
-generics: `fn id<T>(x: T) -> T`, bounds `T: Copy` / `Clone` / `PartialOrd` / `Ord` / `Eq`,
-generic structs `struct Pair<T>` and enums `enum List<T>` / `Either<L, R>`, generic impls
+generics: `fn id<T>(x: T) -> T`, bounds `T: Copy` / `Clone` / `PartialOrd` / `Ord` / `Eq` / `PartialEq` / `Display`
+/ `F: Fn(T) -> T` (inline or `where` clause), function items as values (`f(g)`), generic structs
+`struct Pair<T>` and enums `enum List<T>` / `Either<L, R>`, generic impls
 `impl<T> Pair<T>` (methods + associated fns, `Self` works), type inference from arguments,
 annotations and expected return types ·
 traits: `trait Name { fn m(&self) -> T; }` signatures, `impl Trait for Type`, `T: Trait` bounds

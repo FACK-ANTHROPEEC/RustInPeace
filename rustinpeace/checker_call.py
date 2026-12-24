@@ -21,6 +21,20 @@ class CallMixin:
         if isinstance(callee, A.Ident):
             name = callee.name
             cvar = self.lookup(name)
+            if cvar is not None and not is_fn_type(cvar.type):
+                bound_fn = self._fn_bound_of(cvar.type)
+                if bound_fn is not None:
+                    cvar.used = True
+                    ptys, rty = bound_fn
+                    if len(args) != len(ptys):
+                        self._arity(len(ptys), args, e, f"closure `{name}`")
+                    for pt, a in zip(ptys, args):
+                        t = self.check_expr(a, hint=pt)
+                        if not compat(pt, t):
+                            self.type_mismatch(pt, base(t), a.span)
+                        self.move_if_needed(a)
+                    e.call_kind = "closure_call"
+                    return rty
             if cvar is not None and is_fn_type(cvar.type):
                 cvar.used = True
                 if cvar.moved and not self.unsafe_depth:
@@ -53,6 +67,16 @@ class CallMixin:
                 self.move_if_needed(args[0])
                 e.call_kind = "err"
                 return f"Result<?,{t}>"
+            if name in self.structs and getattr(self, "tuple_structs", {}).get(name):
+                fields = self.structs[name]
+                self._arity(len(fields), args, e, f"tuple struct `{name}`")
+                for (_fn, fty), a in zip(fields, args):
+                    t = self.check_expr(a, hint=fty)
+                    if not compat(fty, t):
+                        self.type_mismatch(fty, base(t), a.span)
+                    self.move_if_needed(a)
+                e.call_kind = "tuple_struct"
+                return name
             fn = self.fns.get(name)
             if fn is None:
                 path = self.uses.get(name)
@@ -204,6 +228,12 @@ class CallMixin:
                 code="E0425", span=callee.span)
         self.check_expr(callee)
         raise CompileError("this expression is not callable", code="E0618", span=e.span)
+
+    def _fn_bound_of(self, ty):
+        for b in getattr(self, "cur_tbounds", {}).get(ty, []):
+            if b.startswith("Fn("):
+                return fn_type_parts("fn" + b[2:])
+        return None
 
     def _check_mini_std_call(self, path, args, e):
         name = path[-1]

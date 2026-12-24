@@ -57,6 +57,8 @@ Source: <https://github.com/acmeism/RosettaCodeData> (`Task/<task>/Rust/*.rs`).
 | `rosettacode/run-length-encoding.rs` | Run-length encoding (task `Run-length-encoding`) | compiles unmodified; 3 lines match `rustc 1.98.1` |
 | `rosettacode/look-and-say-sequence.rs` | Look-and-say sequence (task `Look-and-say-sequence`) | compiles unmodified; 10 lines match `rustc 1.98.1` |
 | `rosettacode/tokenize-a-string.rs` | Tokenize a string (task `Tokenize-a-string`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/happy-numbers.rs` | Happy numbers (task `Happy-numbers`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/sum-digits-of-an-integer.rs` | Sum digits of an integer (task `Sum-digits-of-an-integer`) | compiles unmodified; stdout matches `rustc 1.98.1` |
 
 Reference outputs (rustc 1.98.1):
 

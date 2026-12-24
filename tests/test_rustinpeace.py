@@ -325,6 +325,16 @@ class CorpusRosettaCodeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["3", "2"])
 
+    def test_happy_numbers(self):
+        r = run_cli("run", "corpus/rosettacode/happy-numbers.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["[1, 7, 10, 13, 19, 23, 28, 31]"])
+
+    def test_sum_digits_of_an_integer(self):
+        r = run_cli("run", "corpus/rosettacode/sum-digits-of-an-integer.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["10"])
+
     def test_tokenize_a_string(self):
         r = run_cli("run", "corpus/rosettacode/tokenize-a-string.rs")
         self.assertEqual(r.returncode, 0, msg=r.stderr)

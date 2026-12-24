@@ -489,6 +489,32 @@ class _RpFilterMap(_RpIterBase):
                 return r.value
 
 
+class _RpRange(_RpIterBase):
+    __slots__ = ("_cur", "_end", "_incl")
+
+    def __init__(self, start, end, incl):
+        self._cur = start
+        self._end = end
+        self._incl = incl
+
+    def __next__(self):
+        if self._end is not None:
+            if self._incl:
+                if self._cur > self._end:
+                    raise StopIteration
+            elif self._cur >= self._end:
+                raise StopIteration
+        v = self._cur
+        self._cur = v + 1
+        return v
+
+
+def _rp_range(start, end, incl):
+    if start is None:
+        start = 0
+    return _RpRange(start, end, incl)
+
+
 class _RpChain(_RpIterBase):
     __slots__ = ("_a", "_b", "_first")
 

@@ -393,6 +393,7 @@ class StructDecl:
     tparams: list = field(default_factory=list)
     derives: list = field(default_factory=list)   # e.g. ['Debug', 'Clone', 'PartialEq']
     allows: list = field(default_factory=list)
+    tuple: bool = False        # `struct Foo(A, B);` positional fields named "0", "1", ...
 
 
 @dataclass
@@ -422,6 +423,7 @@ class ImplBlock:
     args: list = field(default_factory=list)        # target type args, e.g. ['T']
     trait_name: Optional[str] = None                # `impl Trait for Type`
     allows: list = field(default_factory=list)
+    assoc: dict = field(default_factory=dict)       # `type Item = ...;` -> {"Item": "i64"}
 
 
 @dataclass

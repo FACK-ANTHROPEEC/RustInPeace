@@ -77,9 +77,15 @@ class ExprMixin:
         if isinstance(e, A.Assign):
             return self._check_assign(e)
         if isinstance(e, A.Range):
-            raise CompileError(
-                "range expressions are only supported as the iterable of a `for` loop in this compiler",
-                span=e.span)
+            if e.start is not None:
+                st = base(self.check_expr(e.start))
+                if st != "i64":
+                    self.type_mismatch("i64", st, e.start.span)
+            if e.end is not None:
+                et = base(self.check_expr(e.end))
+                if et != "i64":
+                    self.type_mismatch("i64", et, e.end.span)
+            return "Iter<i64>"
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
 
     def _check_ident(self, e):
@@ -95,6 +101,11 @@ class ExprMixin:
             return self.consts[e.name][0]
         if e.name in self.statics:
             return self.statics[e.name][0]
+        if e.name in self.fns:
+            fn = self.fns[e.name]
+            if fn.self_kind is None:
+                self.referenced.add(e.name)
+                return "fn(" + ",".join(p.ty for p in fn.params) + ")->" + fn.ret
         if e.name == "self":
             raise CompileError("`self` is only available inside methods", code="E0424", span=e.span)
         raise CompileError(

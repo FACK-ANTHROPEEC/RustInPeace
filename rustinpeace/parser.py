@@ -137,6 +137,9 @@ class Parser:
             attr_tok = self.expect("IDENT")
             attr = attr_tok.text
             if not self.at("("):
+                if attr in ("inline", "cold", "must_use"):
+                    self.expect("]")
+                    continue
                 self.error(f"attribute `{attr}` needs arguments, e.g. `#[{attr}(...)]`")
             self.eat("(")
             names = []
@@ -177,6 +180,9 @@ class Parser:
 
     # ---------------------------------------------------------------- types
     def parse_type(self):
+        if self.at("!"):
+            self.eat("!")
+            return "!"
         if self.at("["):
             self.eat("[")
             elem = self.parse_type()
@@ -204,6 +210,9 @@ class Parser:
             return "&" + inner
         if self.at("SELFTYPE"):
             self.eat("SELFTYPE")
+            if self.at("::"):
+                self.eat("::")
+                return "Self::" + self.expect("IDENT").text
             return "Self"
         if self.at("("):
             self.eat("(")
@@ -354,9 +363,56 @@ class Parser:
         if self.at("->"):
             self.eat("->")
             ret = self.parse_type()
+        tparams = self.parse_where(tparams)
         body = self.parse_block()
         return A.FnDecl(name, params, ret, body, span=_span(start), tparams=tparams,
                         allows=list(allows or []))
+
+    def parse_where(self, tparams):
+        """Optional `where T: Bound + ..., F: Fn(T) -> T` clause after the return type."""
+        if not (self.at("IDENT") and self.peek().text == "where"):
+            return tparams
+        self.eat("IDENT")
+        while not self.at("{") and not self.at(";") and not self.at("EOF"):
+            name = self.expect("IDENT").text
+            self.expect(":")
+            bounds = []
+            while True:
+                b = self.expect("IDENT").text
+                while self.at("::"):
+                    self.eat("::")
+                    b = b + "::" + self.expect("IDENT").text
+                if self.at("("):
+                    self.eat("(")
+                    bargs = []
+                    if not self.at(")"):
+                        bargs.append(self.parse_type())
+                        while self.at(","):
+                            self.eat(",")
+                            if self.at(")"):
+                                break
+                            bargs.append(self.parse_type())
+                    self.expect(")")
+                    if self.at("->"):
+                        self.eat("->")
+                        b = f"{b}({','.join(bargs)})->{self.parse_type()}"
+                    else:
+                        b = f"{b}({','.join(bargs)})"
+                bounds.append(b)
+                if self.at("+"):
+                    self.eat("+")
+                    continue
+                break
+            for tp in tparams:
+                if tp.name == name:
+                    for b in bounds:
+                        if b not in tp.bounds:
+                            tp.bounds.append(b)
+            if self.at(","):
+                self.eat(",")
+                continue
+            break
+        return tparams
 
     def parse_param(self):
         start = self.peek()
@@ -391,6 +447,21 @@ class Parser:
         start = self.expect("STRUCT")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
+        if self.at("("):
+            self.eat("(")
+            tfields = []
+            while not self.at(")"):
+                tfields.append((str(len(tfields)), self.parse_type()))
+                if self.at(","):
+                    self.eat(",")
+                    continue
+                break
+            self.expect(")")
+            if self.at(";"):
+                self.eat(";")
+            return A.StructDecl(name, tfields, span=_span(start), tparams=tparams,
+                                derives=list(derives or []), allows=list(allows or []),
+                                tuple=True)
         self.expect("{")
         fields = []
         while not self.at("}"):
@@ -549,13 +620,23 @@ class Parser:
                     "(implement the trait for a plain struct/enum)")
             self.expect("{")
             methods = []
+            assoc = {}
             while not self.at("}"):
+                if self.at("IDENT") and self.peek().text == "type":
+                    self.eat("IDENT")
+                    aname = self.expect("IDENT").text
+                    self.expect("=")
+                    aty = self.parse_type()
+                    self.expect(";")
+                    assoc[aname] = aty
+                    continue
                 mattrs = self.parse_attrs()
                 self.skip_pub()
                 methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"]))
             self.expect("}")
             return A.ImplBlock(target, methods, span=_span(start), tparams=[],
-                               args=[], trait_name=first, allows=list(allows or []))
+                               args=[], trait_name=first, allows=list(allows or []),
+                               assoc=assoc)
         self.expect("{")
         methods = []
         while not self.at("}"):
@@ -750,8 +831,9 @@ class Parser:
             incl = self.at("..=")
             op = self.eat()
             if self.at("}") or self.at(";") or self.at("{") or self.at(",") or self.at(")") or self.at("]"):
-                if not self.in_index:
-                    self.error("open-ended ranges are not supported; write both ends (`0..n`)")
+                if self.at("}") or self.at(";") or self.at("{"):
+                    if not self.in_index:
+                        self.error("open-ended ranges are not supported; write both ends (`0..n`)")
                 return A.Range(left, None, False, span=left.span)
             right = self.parse_or(allow_struct)
             return A.Range(left, right, incl, span=left.span)
