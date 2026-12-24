@@ -215,8 +215,25 @@ def lex(src: str, filename: str = ""):
                     j = k
                     while j < n and src[j].isdigit():
                         j += 1
+            if j < n and src[j].isalpha():
+                # numeric literal suffix such as `0usize`, `1u8`, `2.5f64`.
+                k = j
+                while k < n and (src[k].isalnum() or src[k] == "_"):
+                    k += 1
+                suffix = src[j:k]
+                if suffix in ("u8", "u16", "u32", "u64", "u128", "usize",
+                              "i8", "i16", "i32", "i64", "i128", "isize"):
+                    j = k
+                elif suffix in ("f32", "f64"):
+                    is_float = True
+                    j = k
             text = src[i:j]
             clean = text.replace("_", "")
+            for suf in ("usize", "isize", "u128", "i128", "u64", "i64", "u32",
+                        "i32", "u16", "i16", "u8", "i8", "f32", "f64"):
+                if clean.endswith(suf):
+                    clean = clean[:-len(suf)]
+                    break
             k = j - i
             advance(k)
             if is_float:

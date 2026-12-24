@@ -31,7 +31,7 @@ class StmtMixin:
         self.cur_ret = ret_ty
         err_before = len(self.errors)
         try:
-            tail_t = self.check_block(fn.body)
+            tail_t = self.check_block(fn.body, tail_hint=ret_ty)
             if fn.body.tail is not None:
                 if not compat(ret_ty, tail_t):
                     self.type_mismatch(ret_ty, base(tail_t), fn.body.tail.span)
@@ -126,7 +126,7 @@ class StmtMixin:
                 return True
         return False
 
-    def check_block(self, block):
+    def check_block(self, block, tail_hint=None):
         self.scopes.append({})
         depth = len(self.scopes)
         uses = self._block_uses(block)
@@ -152,12 +152,18 @@ class StmtMixin:
                               block.tail.span,
                               label="any code following this expression is unreachable")
                 try:
-                    return self.check_expr(block.tail)
+                    return self.check_expr(block.tail, hint=tail_hint)
                 except CompileError as err:
                     self.errors.append(err)
                     return "?"
             if block.stmts and self.stmt_diverges(block.stmts[-1]):
                 return "!"
+            for vname, v in self.scopes[-1].items():
+                if getattr(v, "_deferred", False) and unknown(v.type):
+                    raise CompileError(
+                        "type annotations needed", code="E0282", span=v.span,
+                        labels=[Label(v.span, "cannot infer type", True)],
+                        help=f"add a type annotation: `let {vname}: Vec<i64> = ...`")
             return "()"
         finally:
             self.borrows = [b for b in self.borrows if b.depth < depth]
@@ -212,7 +218,7 @@ class StmtMixin:
             t = hint
         else:
             t = norm_unknown(t, hint)
-            if unknown(t):
+            if unknown(t) and not (t.startswith("Vec<") and t.endswith(">")):
                 shown = s.name if s.pat is None else "(..)"
                 raise CompileError(
                     "type annotations needed", code="E0282", span=s.span,
@@ -233,7 +239,10 @@ class StmtMixin:
                     self.borrows.append(
                         Borrow(b.name, b.kind, len(self.scopes), b.span, holder=s.name))
         self.move_if_needed(s.value)
-        self.scopes[-1][s.name] = self.bind_var(s.name, t, s.mutable, s.span)
+        var = self.bind_var(s.name, t, s.mutable, s.span)
+        if unknown(t):
+            var._deferred = True
+        self.scopes[-1][s.name] = var
 
     def _bind_let_pat(self, pat, t):
         if pat.items is None:
@@ -331,6 +340,8 @@ class StmtMixin:
                     self.borrow_mut(inner.name, it.span)
             bt = base(self.check_expr(inner))
             elem = self._iter_elem(bt, it.span)
+            if it.op == "&":
+                elem = "&" + elem
         else:
             t = self.check_expr(it)
             bt = base(t)

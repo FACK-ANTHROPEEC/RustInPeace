@@ -4,7 +4,7 @@ from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
     Var, array_parts, base, compat, fn_type_parts, is_fn_type, mentions_typevar, parse_format,
-    slice_elem, split_args, subst_type, type_head, unknown,
+    slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -49,7 +49,7 @@ class ExprMixin:
         if isinstance(e, A.Call):
             return self._check_call(e, hint)
         if isinstance(e, A.MethodCall):
-            return self._check_method(e)
+            return self._check_method(e, hint=hint)
         if isinstance(e, A.Field):
             return self._check_field(e)
         if isinstance(e, A.Index):
@@ -253,6 +253,17 @@ class ExprMixin:
         rt = base(self.check_expr(e.recv))
         head, _args = type_head(rt)
         fields = self.structs.get(head)
+        if fields is None and rt.startswith("(") and rt.endswith(")") and rt != "()":
+            elems = tuple_elems(rt)
+            if e.name.isdigit():
+                idx = int(e.name)
+                if 0 <= idx < len(elems):
+                    return elems[idx]
+                raise CompileError(
+                    f"no field `{e.name}` on type `{rt}`", code="E0609", span=e.span,
+                    note=f"this tuple has {len(elems)} field{'s' if len(elems) != 1 else ''}")
+            raise CompileError(
+                f"no field `{e.name}` on type `{rt}`", code="E0609", span=e.span)
         if fields is None:
             raise CompileError(
                 f"no field `{e.name}` on type `{rt}`", code="E0609", span=e.span)
@@ -278,6 +289,9 @@ class ExprMixin:
                 if et != "i64":
                     self.type_mismatch("i64", et, rng.end.span)
             if rt.startswith("Vec<") and rt.endswith(">"):
+                e.slice_kind = "vec"
+                return rt
+            if slice_elem(rt) is not None:
                 e.slice_kind = "vec"
                 return rt
             if rt in ("str", "String"):
@@ -356,7 +370,7 @@ class ExprMixin:
         e.ret_ty = rt
         return f"fn({','.join(ptys)})->{rt}"
 
-    def _check_adapter(self, e, elem):
+    def _check_adapter(self, e, elem, hint=None):
         """Eager iterator adapters on `Iter<T>` / `Chars`. Returns the result
         type, or None when `e.name` is not an adapter."""
         name, args = e.name, e.args
@@ -365,6 +379,9 @@ class ExprMixin:
         def closure_arg(what):
             self._arity(1, args, e, f"method `{what}`")
             cl = args[0]
+            if isinstance(cl, A.Ident) and cl.name == "Some":
+                cl.ty = f"fn({elem})->Option<{elem}>"
+                return cl, f"Option<{elem}>"
             if not isinstance(cl, A.Closure):
                 t = base(self.check_expr(cl))
                 raise CompileError(
@@ -405,6 +422,38 @@ class ExprMixin:
             self.move_if_needed(args[0])
             e.call_kind = "builtin"
             return acc_ty
+        if name == "chain":
+            self._arity(1, args, e, "method `chain`")
+            ot = base(self.check_expr(args[0]))
+            if not (ot.startswith("Iter<") and ot.endswith(">")):
+                raise CompileError(
+                    f"the method `chain` expects an iterator, found `{ot}`",
+                    code="E0277", span=args[0].span)
+            oel = ot[5:-1]
+            if not (compat(elem, oel) or compat(oel, elem)
+                    or "?" in oel or "?" in elem):
+                self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)
+            e.call_kind = "builtin"
+            return it_t
+        if name == "scan":
+            self._arity(2, args, e, "method `scan`")
+            init_t = base(self.check_expr(args[0]))
+            cl = args[1]
+            if not isinstance(cl, A.Closure):
+                t = base(self.check_expr(cl))
+                raise CompileError(
+                    f"the method `scan` expects a closure here, found `{t}`",
+                    code="E0277", span=cl.span,
+                    labels=[Label(cl.span, f"`{t}` is not a closure", True)],
+                    help="write a closure like `|state, x| Some(x)`")
+            t = self._check_closure(cl, params=[f"&mut {init_t}", elem])
+            cl.ty = t
+            ret = fn_type_parts(t)[1]
+            if not (ret.startswith("Option<") and ret.endswith(">")):
+                self.type_mismatch("Option<_>", base(ret), cl.body.span)
+            self.move_if_needed(args[0])
+            e.call_kind = "builtin"
+            return f"Iter<{ret[7:-1]}>"
         if name == "filter_map":
             cl, ret = closure_arg("filter_map")
             if not (ret.startswith("Option<") and ret.endswith(">")):
@@ -427,6 +476,9 @@ class ExprMixin:
         if name == "collect":
             self._arity(0, args, e, "method `collect`")
             e.call_kind = "builtin"
+            if hint is not None and base(hint) == "String" and elem in ("String", "char"):
+                e.collect_string = True
+                return "String"
             return f"Vec<{elem}>"
         if name == "count":
             self._arity(0, args, e, "method `count`")

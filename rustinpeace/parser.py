@@ -896,7 +896,13 @@ class Parser:
                 e = A.Call(e, args, span=e.span)
             elif t.kind == ".":
                 self.eat(".")
-                name_tok = self.expect("IDENT")
+                if self.at("INT"):
+                    nt = self.eat("INT")
+                    name_tok = Token("IDENT", str(nt.value), str(nt.value),
+                                     nt.line, nt.col, nt.end_line, nt.end_col,
+                                     nt.file)
+                else:
+                    name_tok = self.expect("IDENT")
                 targs = None
                 if self.at("::") and self.peek(1).kind == "<":
                     self.eat("::")

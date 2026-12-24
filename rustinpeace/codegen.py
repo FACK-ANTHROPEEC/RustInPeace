@@ -555,6 +555,8 @@ class CodeGen:
         if isinstance(place, A.Ident):
             return self.lookup(place.name)
         if isinstance(place, A.Field):
+            if place.name.isdigit():
+                return f"{self.gen_expr(place.recv)}[{place.name}]"
             return f"{self.gen_expr(place.recv)}.{sanitize(place.name)}"
         if isinstance(place, A.Index):
             return f"{self.gen_expr(place.recv)}[{self.gen_expr(place.index)}]"
@@ -778,6 +780,8 @@ class CodeGen:
         if isinstance(e, A.Ident):
             if e.name == "None":
                 return "None"
+            if e.name == "Some":
+                return "_RpSome"
             if e.name in self.consts:
                 return repr(self.consts[e.name])
             if getattr(e, "ty", "").startswith("&mut &mut "):
@@ -818,6 +822,8 @@ class CodeGen:
         if isinstance(e, A.MethodCall):
             return self.gen_method(e)
         if isinstance(e, A.Field):
+            if e.name.isdigit():
+                return f"{self.gen_expr(e.recv)}[{e.name}]"
             return f"{self.gen_expr(e.recv)}.{sanitize(e.name)}"
         if isinstance(e, A.Index):
             if isinstance(e.index, A.Range):
@@ -1035,6 +1041,10 @@ class CodeGen:
             return f"_RpErr({args})"
         if kind == "string_from":
             return f"_rp_to_string({args})"
+        if kind == "string_new":
+            return '""'
+        if kind == "iter_once":
+            return f"_rp_once({args})"
         if kind == "file_open":
             return f"_rp_file_open({args}, {self.loc(e)})"
         if kind == "from_utf8":
@@ -1088,6 +1098,12 @@ class CodeGen:
             return f"_rp_clone({rcv()})"
         if name == "to_string":
             return f"_rp_to_string({rcv()})"
+        if name == "repeat":
+            return f"_rp_repeat({rcv()}, {args})"
+        if name == "is_ascii_digit":
+            return f"_rp_is_ascii_digit({rcv()})"
+        if name == "to_digit":
+            return f"_rp_to_digit({rcv()}, {args})"
         if name == "chars":
             return f"_rp_chars({rcv()})"
         if name in ("iter", "into_iter"):
@@ -1164,7 +1180,10 @@ class CodeGen:
             "fold": "_rp_fold", "enumerate": "_rp_enumerate",
             "sum": "_rp_sum", "collect": "_rp_collect", "count": "_rp_count",
             "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
+            "chain": "_rp_chain", "scan": "_rp_scan",
         }
+        if name == "collect" and getattr(e, "collect_string", False):
+            return f"_rp_collect_string({rcv()})"
         if name in adapters:
             if name == "sum":
                 suffix = f", {self.loc(e)}" if not args else f", {args}"

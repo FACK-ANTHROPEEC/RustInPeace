@@ -489,6 +489,50 @@ class _RpFilterMap(_RpIterBase):
                 return r.value
 
 
+class _RpChain(_RpIterBase):
+    __slots__ = ("_a", "_b", "_first")
+
+    def __init__(self, a, b):
+        self._a = iter(a)
+        self._b = iter(b)
+        self._first = True
+
+    def __next__(self):
+        if self._first:
+            try:
+                return next(self._a)
+            except StopIteration:
+                self._first = False
+        return next(self._b)
+
+
+class _RpScan(_RpIterBase):
+    __slots__ = ("_it", "_f", "_state", "_done")
+
+    def __init__(self, it, init, f):
+        self._it = iter(it)
+        self._f = f
+        if isinstance(init, tuple):
+            self._state = tuple([x] for x in init)
+        else:
+            self._state = [init]
+        self._done = False
+
+    def __next__(self):
+        if self._done:
+            raise StopIteration
+        try:
+            x = next(self._it)
+        except StopIteration:
+            self._done = True
+            raise
+        r = self._f(self._state, x)
+        if r is None:
+            self._done = True
+            raise StopIteration
+        return r.value
+
+
 class _RpEnumerate(_RpIterBase):
     __slots__ = ("_it", "_i")
 
@@ -558,6 +602,45 @@ def _rp_chars(s):
     return _RpChars(_rp_to_string(s))
 
 
+def _rp_once(x):
+    return _RpListIter([x])
+
+
+def _rp_chain(a, b):
+    return _RpChain(a, b)
+
+
+def _rp_scan(it, init, f):
+    return _RpScan(it, init, f)
+
+
+def _rp_repeat(s, n):
+    if n < 0:
+        _rp_panic("repeat count overflows", None)
+    return s * int(n)
+
+
+def _rp_is_ascii_digit(c):
+    return "0" <= c <= "9"
+
+
+def _rp_to_digit(c, radix):
+    if len(c) != 1:
+        return None
+    o = ord(c)
+    if 48 <= o <= 57:
+        d = o - 48
+    elif 97 <= o <= 122:
+        d = o - 87
+    elif 65 <= o <= 90:
+        d = o - 55
+    else:
+        return None
+    if d < radix:
+        return _RpSome(d)
+    return None
+
+
 def _rp_map(it, f):
     return _RpMap(it, f)
 
@@ -611,6 +694,10 @@ def _rp_sum(it, loc=None):
 
 def _rp_collect(it):
     return list(it)
+
+
+def _rp_collect_string(it):
+    return "".join(_rp_to_string(x) for x in it)
 
 
 def _rp_join(seq, sep):

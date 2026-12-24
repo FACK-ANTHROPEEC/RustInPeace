@@ -117,6 +117,16 @@ class CallMixin:
                 self.move_if_needed(args[0])
                 e.call_kind = "vec_from"
                 return t
+            if parts == ["String", "new"]:
+                self._arity(0, args, e, "function `String::new`")
+                e.call_kind = "string_new"
+                return "String"
+            if parts == ["std", "iter", "once"]:
+                self._arity(1, args, e, "function `std::iter::once`")
+                t = self.check_expr(args[0])
+                self.move_if_needed(args[0])
+                e.call_kind = "iter_once"
+                return f"Iter<{base(t)}>"
             if parts == ["String", "from"]:
                 self._arity(1, args, e, "function `String::from`")
                 t = base(self.check_expr(args[0]))
@@ -260,14 +270,14 @@ class CallMixin:
             self.type_mismatch(declared, base(actual), e.span)
         return declared
 
-    def _check_method(self, e):
+    def _check_method(self, e, hint=None):
         marker = len(self.borrows)
         try:
-            return self._check_method_inner(e)
+            return self._check_method_inner(e, hint=hint)
         finally:
             del self.borrows[marker:]
 
-    def _check_method_inner(self, e):
+    def _check_method_inner(self, e, hint=None):
         recv, name, args = e.recv, e.name, e.args
         rt = base(self.check_expr(recv))
         while rt.startswith("&"):
@@ -299,7 +309,7 @@ class CallMixin:
                 self.require_mut_borrow(recv)
                 e.call_kind = "builtin"
                 return f"Option<{elem}>"
-            adapted = self._check_adapter(e, elem)
+            adapted = self._check_adapter(e, elem, hint=hint)
             if adapted is not None:
                 return self._apply_turbofish(e, adapted)
         trait_hit = self._trait_method_candidates(head, name)
@@ -349,6 +359,11 @@ class CallMixin:
                 t = self.check_expr(args[0])
                 if not compat(elem, t):
                     self.type_mismatch(elem, base(t), args[0].span)
+                if elem == "?" and isinstance(recv, A.Ident):
+                    var = self.lookup(recv.name)
+                    if var is not None and var.type.startswith("Vec<") and "?" in var.type:
+                        var.type = f"Vec<{base(t)}>"
+                        var._deferred = False
                 self.move_if_needed(args[0])
                 return "()"
             if name == "len":
@@ -455,7 +470,7 @@ class CallMixin:
                 self._arity(0, args, e, "method `clone`")
                 e.call_kind = "builtin"
                 return rt
-            adapted = self._check_adapter(e, elem)
+            adapted = self._check_adapter(e, elem, hint=hint)
             if adapted is not None:
                 return self._apply_turbofish(e, adapted)
 
@@ -538,6 +553,13 @@ class CallMixin:
                 self._arity(0, args, e, "method `parse`")
                 e.call_kind = "builtin"
                 return "Result<i64, String>"
+            if name == "repeat":
+                self._arity(1, args, e, "method `repeat`")
+                t = base(self.check_expr(args[0]))
+                if t != "i64":
+                    self.type_mismatch("usize", t, args[0].span)
+                e.call_kind = "builtin"
+                return "String"
             self.no_method(name, rt, e.span)
 
         if rt == "char":
@@ -545,6 +567,17 @@ class CallMixin:
                 self._arity(0, args, e, "method `to_string`")
                 e.call_kind = "builtin"
                 return "String"
+            if name == "is_ascii_digit":
+                self._arity(0, args, e, "method `is_ascii_digit`")
+                e.call_kind = "builtin"
+                return "bool"
+            if name == "to_digit":
+                self._arity(1, args, e, "method `to_digit`")
+                t = base(self.check_expr(args[0]))
+                if t != "i64":
+                    self.type_mismatch("u32", t, args[0].span)
+                e.call_kind = "builtin"
+                return "Option<i64>"
             if name == "clone":
                 self._arity(0, args, e, "method `clone`")
                 e.call_kind = "builtin"
@@ -599,6 +632,13 @@ class CallMixin:
                 if not compat(inner, t):
                     self.type_mismatch(inner, base(t), args[0].span)
                 self.move_if_needed(args[0])
+                return inner
+            if name == "expect":
+                self._arity(1, args, e, "method `expect`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
                 return inner
             if name in ("is_some", "is_none"):
                 self._arity(0, args, e, f"method `{name}`")

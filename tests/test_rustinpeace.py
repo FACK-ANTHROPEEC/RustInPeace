@@ -325,6 +325,26 @@ class CorpusRosettaCodeTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["3", "2"])
 
+    def test_look_and_say_sequence(self):
+        r = run_cli("run", "corpus/rosettacode/look-and-say-sequence.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(lines[0], "Sequence 0: [1]")
+        self.assertEqual(lines[1], "Sequence 1: [1, 1]")
+        self.assertEqual(lines[9],
+                         "Sequence 9: [1, 3, 2, 1, 1, 3, 1, 1, 1, 2, 3, 1, 1, 3, 1, 1, 2, 2, 1, 1]")
+
+    def test_run_length_encoding(self):
+        r = run_cli("run", "corpus/rosettacode/run-length-encoding.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        w = "W" * 12 + "B" + "W" * 12 + "B" * 3 + "W" * 24 + "B" + "W" * 14
+        self.assertEqual(r.stdout.splitlines(), [
+            f"original: {w}",
+            " encoded: 12W1B12W3B24W1B14W",
+            f" decoded: {w}",
+        ])
+
     def test_read_entire_file(self):
         import os
         import subprocess

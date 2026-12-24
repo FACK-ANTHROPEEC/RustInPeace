@@ -54,6 +54,8 @@ Source: <https://github.com/acmeism/RosettaCodeData> (`Task/<task>/Rust/*.rs`).
 | `rosettacode/sum-of-squares.rs` | Sum of squares (task `Sum-of-squares`) | compiles unmodified; stdout matches `rustc 1.98.1` |
 | `rosettacode/count-occurrences-of-a-substring.rs` | Count occurrences of a substring (task `Count-occurrences-of-a-substring`) | compiles unmodified; stdout matches `rustc 1.98.1` |
 | `rosettacode/read-entire-file.rs` | Read entire file (task `Read-entire-file`) | compiles unmodified; reads `somefile.txt` and stdout matches `rustc 1.98.1` |
+| `rosettacode/run-length-encoding.rs` | Run-length encoding (task `Run-length-encoding`) | compiles unmodified; 3 lines match `rustc 1.98.1` |
+| `rosettacode/look-and-say-sequence.rs` | Look-and-say sequence (task `Look-and-say-sequence`) | compiles unmodified; 10 lines match `rustc 1.98.1` |
 
 Reference outputs (rustc 1.98.1):
 

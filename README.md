@@ -106,7 +106,7 @@ python -m rustinpeace run examples/fib.rs
 python -m rustinpeace run path/to/crate/        # Cargo dir: src/main.rs + mod files
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 156 tests, all passing (slowly)
+python -m unittest discover -s tests           # 158 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -233,13 +233,14 @@ nested patterns (`Some(Some(x))`) / or-patterns (`1 | 2`, `A(x) | B(x)`) / `@` b
 (`pat if cond =>`), plus exhaustiveness checking (guarded arms don't count) ·
 fixed-size arrays `[T; N]`: type syntax (nested too), `[a, b, c]`, `[value; n]` (requires `Copy`; count is a literal or `const`),
 indexing/assignment (including nested `board[row][i] = true`), `len`, `is_empty`, `iter` / `into_iter`, `clone`, `for x in arr` ·
-tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
-`Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`, `and_then`, `clone`) ·
+tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns, tuple field access `x.1`) ·
+`Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `expect`, `is_some`, `is_none`, `and_then`, `clone`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`, `ok`, `clone`) ·
 `f64` methods `sqrt`, `abs`, `floor`, `ceil`, `round`, `powi` · `Display` of `f64` matches Rust (`0`, not `0.0`) · trailing-dot float literals (`0.`) ·
 `std::env::args_os()` (`.nth(i)` → `Option<OsString>`, `into_string()` → `Result<String, OsString>`) ·
 `std::mem::replace(&mut dst, value)` · `std::fs::File` (`File::open`, `read_to_end(&mut Vec<u8>)`) ·
 `String::from_utf8` · `std::io::Read` / `std::io::Write::flush` imports · iterator `clone()` (copies the current position) ·
+`String::new` · `str::repeat` · `char::is_ascii_digit` / `to_digit` · `Option::expect` · integer/float literal suffixes (`0usize`, `1u8`, `2.5f64`) ·
 `Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `join`, `clone`, indexing) ·
 slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` and `&s[1..3]` on strings
 (slices are copies; single-index reads/writes and slices panic with Rust-ish messages when out of bounds) ·
@@ -249,8 +250,9 @@ slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` 
 closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|` / `|&x|` / `&(a, b)` patterns, block bodies, zero-arg `|| ...`,
 `fn(i64) -> i64` types (closures stored in variables, called, passed to functions) ·
 **lazy** iterator adapters on `Iter<T>` / `Chars` / arrays / types implementing `Iterator`: `map`, `filter`,
-`filter_map`, `fold`, `enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
-`collect()` → `Vec<T>`, `sum()` → number, `count()` → `i64`; method turbofish like `collect::<Vec<String>>()` checks the type argument) ·
+`filter_map`, `chain`, `scan`, `fold`, `enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
+`collect()` → `Vec<T>` or `String` when the expected type is `String`, `sum()` → number, `count()` → `i64`; method turbofish like `collect::<Vec<String>>()` checks the type argument) ·
+`std::iter::once(x)`, `.map(Some)` function-item arguments · `scan` closure state is `&mut T` (tuple destructuring binds `&mut` fields) ·
 built-in `Iterator` trait (`fn next(&mut self) -> Option<Self::Item>` written as `-> Option<T>`):
 `impl Iterator for Counter { fn next(&mut self) -> Option<i64> { ... } }`, then `.next()`, adapters, `collect()`
 and `for x in counter` all work; `while let Some(v) = it.next()` too ·

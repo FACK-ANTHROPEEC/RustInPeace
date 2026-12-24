@@ -21,20 +21,34 @@ class PatternMixin:
             return any(self._pat_moves(p) for p in pat.items)
         return False
 
-    def _check_pattern(self, pat, st):
-        """Returns (refutable, coverage_keys). Binds variables into self.scopes[-1]."""
+    def _check_pattern(self, pat, st, ref_mode=""):
+        """Returns (refutable, coverage_keys). Binds variables into self.scopes[-1].
+        Matches through references with Rust-like match ergonomics: a plain
+        pattern matched against `&T` / `&mut T` auto-derefs and binds variables
+        as `&T` / `&mut T`."""
+        if not isinstance(pat, A.PatRef):
+            if st.startswith("&mut "):
+                if ref_mode == "":
+                    ref_mode = "&mut "
+                st = base(st)
+            elif st.startswith("&"):
+                if ref_mode == "":
+                    ref_mode = "&"
+                st = base(st)
         if isinstance(pat, A.PatRef):
-            return self._check_pattern(pat.sub, base(st))
+            return self._check_pattern(pat.sub, base(st), ref_mode="")
         if isinstance(pat, A.PatWild):
             return False, []
         if isinstance(pat, A.PatIdent):
-            pat.bound_ty = st
-            self.scopes[-1][pat.name] = self.bind_var(pat.name, st, False, pat.span)
+            bty = ref_mode + st if ref_mode else st
+            pat.bound_ty = bty
+            self.scopes[-1][pat.name] = self.bind_var(pat.name, bty, False, pat.span)
             return False, []
         if isinstance(pat, A.PatAt):
-            pat.bound_ty = st
-            r, keys = self._check_pattern(pat.sub, st)
-            self.scopes[-1][pat.name] = self.bind_var(pat.name, st, False, pat.span)
+            bty = ref_mode + st if ref_mode else st
+            pat.bound_ty = bty
+            r, keys = self._check_pattern(pat.sub, st, ref_mode)
+            self.scopes[-1][pat.name] = self.bind_var(pat.name, bty, False, pat.span)
             return r, keys
         if isinstance(pat, A.PatTuple):
             bt = base(st)
@@ -49,7 +63,7 @@ class PatternMixin:
             refut = False
             keys = []
             for sub, et in zip(pat.items, elems):
-                r, k = self._check_pattern(sub, et)
+                r, k = self._check_pattern(sub, et, ref_mode)
                 refut = refut or r
                 keys.extend(k)
             return refut, (keys if refut else [])
@@ -59,7 +73,7 @@ class PatternMixin:
                 sub = {}
                 self.scopes.append(sub)
                 try:
-                    r, k = self._check_pattern(alt, st)
+                    r, k = self._check_pattern(alt, st, ref_mode)
                 finally:
                     self.scopes.pop()
                 results.append((r, k, sub))
@@ -101,21 +115,21 @@ class PatternMixin:
                     self.type_mismatch("Option<_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Some` takes 1 field", code="E0023", span=pat.span)
-                self._check_pattern(pat.sub[0], st[7:-1])
+                self._check_pattern(pat.sub[0], st[7:-1], ref_mode)
                 return True, ["Some"]
             if parts == ["Ok"]:
                 if not (st.startswith("Result<") and st.endswith(">")):
                     self.type_mismatch("Result<_,_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Ok` takes 1 field", code="E0023", span=pat.span)
-                self._check_pattern(pat.sub[0], split_args(st[7:-1])[0])
+                self._check_pattern(pat.sub[0], split_args(st[7:-1])[0], ref_mode)
                 return True, ["Ok"]
             if parts == ["Err"]:
                 if not (st.startswith("Result<") and st.endswith(">")):
                     self.type_mismatch("Result<_,_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Err` takes 1 field", code="E0023", span=pat.span)
-                self._check_pattern(pat.sub[0], split_args(st[7:-1])[1])
+                self._check_pattern(pat.sub[0], split_args(st[7:-1])[1], ref_mode)
                 return True, ["Err"]
             if len(parts) == 2 and parts[0] in self.enums:
                 st_head, st_args = type_head(st)
@@ -144,7 +158,7 @@ class PatternMixin:
                     if len(sargs) == len(decl_tps):
                         subst = {tp.name: a for tp, a in zip(decl_tps, sargs)}
                 for sub, ft in zip(pat.sub, fts):
-                    self._check_pattern(sub, subst_type(ft, subst))
+                    self._check_pattern(sub, subst_type(ft, subst), ref_mode)
                 return True, [vn]
             raise CompileError(
                 f"cannot find path `{'::'.join(parts)}` in this scope", code="E0433", span=pat.span)

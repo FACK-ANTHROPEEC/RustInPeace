@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 156 tests, ~3 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 158 tests, ~3 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -531,6 +531,12 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   float literals (`0.`), Rust `f64` `Display` (`0` instead of `0.0`; exponent-expanded otherwise),
   `std::fs::File` / `std::io::Read` mini-std imports, `File::open`, `read_to_end(&mut Vec<u8>)`,
   `String::from_utf8`.
+- Third Rosetta batch: `run-length-encoding.rs`, `look-and-say-sequence.rs` compile unmodified and
+  match `rustc 1.98.1`. Added: numeric literal suffixes (`0usize`, `1u8`, `2.5f64`), tuple field access
+  (`x.1`), match ergonomics through `&mut` references (tuple destructuring binds `&mut` fields),
+  `Vec::new()` deferred element type, `[T]` slice indexing/iteration (`&seq[1..]`), `for x in &slice`,
+  `String::new`, `str::repeat`, `char::is_ascii_digit` / `to_digit`, `Option::expect`,
+  `Iterator::chain` / `scan` / `std::iter::once`, `.map(Some)`, and `collect()` into `String`.
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 
