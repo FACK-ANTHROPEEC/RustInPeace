@@ -232,7 +232,7 @@ def compat(expected, actual):
         e = base(e)
     while a.startswith("&"):
         a = base(a)
-    if e == "?" or a == "?" or a == "!":
+    if e == "?" or a == "?" or is_infer_var(e) or is_infer_var(a) or a == "!":
         return True
     if e == a:
         return True
@@ -278,6 +278,83 @@ def compat(expected, actual):
 
 def unknown(t):
     return "?" in t
+
+
+def is_infer_var(t):
+    return len(t) >= 2 and t[0] == "?" and t[1:].isdigit()
+
+
+class InferCtx:
+    """Lightweight per-function local type-variable unification context."""
+
+    def __init__(self):
+        self._next = 0
+        self._bindings = {}
+
+    def fresh(self):
+        name = f"?{self._next}"
+        self._next += 1
+        return name
+
+    def resolve(self, t):
+        if not self._bindings or "?" not in t:
+            return t
+        seen = set()
+        cur = t
+        while is_infer_var(cur) and cur in self._bindings and cur not in seen:
+            seen.add(cur)
+            cur = self._bindings[cur]
+        if cur.startswith("&mut "):
+            return "&mut " + self.resolve(cur[5:])
+        if cur.startswith("&"):
+            return "&" + self.resolve(cur[1:])
+        if is_tuple(cur):
+            return "(" + ",".join(self.resolve(x) for x in tuple_elems(cur)) + ")"
+        ap = array_parts(cur)
+        if ap is not None:
+            return "[" + self.resolve(ap[0]) + ";" + str(ap[1]) + "]"
+        se = slice_elem(cur)
+        if se is not None:
+            return "[" + self.resolve(se) + "]"
+        if is_fn_type(cur):
+            ptys, rt = fn_type_parts(cur)
+            return ("fn(" + ",".join(self.resolve(x) for x in ptys)
+                    + ")->" + self.resolve(rt))
+        head, args = type_head(cur)
+        if args is not None:
+            return head + "<" + ",".join(self.resolve(a) for a in args) + ">"
+        return cur
+
+    def unify(self, a, b):
+        """Record a constraint `a == b`, binding inference variables when possible."""
+        ra = self.resolve(a)
+        rb = self.resolve(b)
+        if ra == rb:
+            return True
+        if is_infer_var(ra):
+            if rb != "?" and ra not in rb:
+                self._bindings[ra] = rb
+            return True
+        if is_infer_var(rb):
+            if ra != "?" and rb not in ra:
+                self._bindings[rb] = ra
+            return True
+        if ra == "?" or rb == "?":
+            return True
+        if ra.startswith("&mut ") and rb.startswith("&mut "):
+            return self.unify(ra[5:], rb[5:])
+        if ra.startswith("&") and rb.startswith("&"):
+            return self.unify(ra[1:], rb[1:])
+        if is_tuple(ra) and is_tuple(rb):
+            ea, eb = tuple_elems(ra), tuple_elems(rb)
+            if len(ea) != len(eb):
+                return False
+            return all(self.unify(x, y) for x, y in zip(ea, eb))
+        ha, aa = type_head(ra)
+        hb, ab = type_head(rb)
+        if aa is not None and ab is not None and ha == hb and len(aa) == len(ab):
+            return all(self.unify(x, y) for x, y in zip(aa, ab))
+        return False
 
 
 def norm_unknown(t, hint):

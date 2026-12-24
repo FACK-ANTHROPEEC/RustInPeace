@@ -1340,6 +1340,24 @@ class ErrorsTest(unittest.TestCase):
             ["[Some(1), Some(2)]", "[2, 4, 6]", "[Meter(4), Meter(5)]", "[Num(6)]", "abc"],
         )
 
+    def test_vec_new_infer_var_unification(self):
+        r = self.run_source(
+            "fn main() {\n"
+            "    let mut v = Vec::new();\n"
+            "    v.push(10);\n"
+            "    v.push(20);\n"
+            '    println!("{:?}", v);\n'
+            "}\n"
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "[10, 20]")
+        self.inline_error(
+            'fn main() { let mut v = Vec::new(); v.push(10); v.push("no"); }',
+            "E0308")
+        self.inline_error(
+            "fn main() { let v = Vec::new(); }",
+            "E0282")
+
 
 class CliTest(unittest.TestCase):
     def test_version(self):

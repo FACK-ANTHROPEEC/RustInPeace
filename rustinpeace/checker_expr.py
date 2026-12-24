@@ -10,7 +10,7 @@ from .checker_types import (
 
 class ExprMixin:
     def check_expr(self, e, hint=None):
-        t = self._check_expr(e, hint)
+        t = self.resolve_ty(self._check_expr(e, hint))
         e.ty = t
         return t
 
@@ -649,7 +649,7 @@ class ExprMixin:
                     self.type_mismatch("i64", nt, e.args[1].span)
                 return f"Vec<{vt}>"
             if not e.args:
-                return "Vec<?>"
+                return f"Vec<{self.fresh_infer()}>"
             ts = [self.check_expr(a) for a in e.args]
             first = ts[0]
             for a, t in zip(e.args[1:], ts[1:]):

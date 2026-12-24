@@ -27,7 +27,7 @@ are released at the end of the call. Any borrow still alive is released at the
 end of the block that created it.
 """
 from .checker_types import (  # re-exported for codegen and callers
-    BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, Var, _py_ident, array_parts, base, compat,
+    BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, InferCtx, Var, _py_ident, array_parts, base, compat,
     count_placeholders, fn_type_parts, is_array, is_copy, is_fn_type, is_tuple, mentions_typevar,
     norm_unknown, parse_format, slice_elem, split_args, subst_assoc, subst_type, trait_attr, tuple_elems,
     type_head, unknown,
@@ -86,6 +86,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.borrow_target = None
         self._uses_cache = {}
         self.closure_outer = []     # stack of id(var) sets for outer captures
+        self.infer = InferCtx()
 
     def check(self):
         self._collect_traits_guarded()
@@ -118,6 +119,15 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             if name in scope:
                 return scope[name]
         return None
+
+    def fresh_infer(self):
+        return self.infer.fresh()
+
+    def resolve_ty(self, t):
+        return self.infer.resolve(t)
+
+    def unify_ty(self, a, b):
+        return self.infer.unify(a, b)
 
     def resolve_from_iter(self, target_ty, elem_ty):
         """Look up a `FromIterator<elem_ty>` implementation for `target_ty`."""

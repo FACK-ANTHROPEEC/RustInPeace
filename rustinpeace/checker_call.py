@@ -169,14 +169,14 @@ class CallMixin:
             if parts == ["Vec", "new"]:
                 self._arity(0, args, e, "function `Vec::new`")
                 e.call_kind = "vec_new"
-                return "Vec<?>"
+                return f"Vec<{self.fresh_infer()}>"
             if parts == ["Vec", "with_capacity"]:
                 self._arity(1, args, e, "function `Vec::with_capacity`")
                 t = base(self.check_expr(args[0]))
                 if t != "i64":
                     self.type_mismatch("i64", t, args[0].span)
                 e.call_kind = "vec_new"
-                return "Vec<?>"
+                return f"Vec<{self.fresh_infer()}>"
             if len(parts) == 2 and parts[0] in self.enums and parts[1] in self.enums[parts[0]]:
                 en, vn = parts
                 variants = self.enums[en]
@@ -386,14 +386,11 @@ class CallMixin:
             if name == "push":
                 self._arity(1, args, e, "method `push`")
                 self.require_mut_borrow(recv)
-                t = self.check_expr(args[0])
-                if not compat(elem, t):
-                    self.type_mismatch(elem, base(t), args[0].span)
-                if elem == "?" and isinstance(recv, A.Ident):
-                    var = self.lookup(recv.name)
-                    if var is not None and var.type.startswith("Vec<") and "?" in var.type:
-                        var.type = f"Vec<{base(t)}>"
-                        var._deferred = False
+                t = self.resolve_ty(self.check_expr(args[0]))
+                rel = self.resolve_ty(elem)
+                if not compat(rel, t):
+                    self.type_mismatch(rel, base(t), args[0].span)
+                self.unify_ty(rel, base(t))
                 self.move_if_needed(args[0])
                 return "()"
             if name == "len":

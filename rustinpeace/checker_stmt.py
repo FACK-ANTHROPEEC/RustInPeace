@@ -2,7 +2,7 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Borrow, Var, array_parts, base, compat, is_tuple, norm_unknown, slice_elem, subst_type,
+    Borrow, InferCtx, Var, array_parts, base, compat, is_tuple, norm_unknown, slice_elem, subst_type,
     tuple_elems, type_head, unknown,
 )
 
@@ -18,6 +18,7 @@ class StmtMixin:
         self.closure_outer = []
         self.cur_tbounds = {tp.name: list(tp.bounds) for tp in (fn.tparams or [])}
         self.fn_vars = {}
+        self.infer = InferCtx()
         self.cur_allows = self.expand_allows(getattr(fn, "allows", None) or [])
         self_type = getattr(fn, "self_type", None)
         if fn.self_kind is not None:
@@ -159,7 +160,9 @@ class StmtMixin:
             if block.stmts and self.stmt_diverges(block.stmts[-1]):
                 return "!"
             for vname, v in self.scopes[-1].items():
-                if getattr(v, "_deferred", False) and unknown(v.type):
+                resolved = self.resolve_ty(v.type)
+                v.type = resolved
+                if unknown(resolved):
                     raise CompileError(
                         "type annotations needed", code="E0282", span=v.span,
                         labels=[Label(v.span, "cannot infer type", True)],
@@ -215,9 +218,10 @@ class StmtMixin:
         if hint is not None:
             if not compat(hint, t):
                 self.type_mismatch(hint, base(t), s.value.span)
-            t = hint
+            self.unify_ty(hint, t)
+            t = self.resolve_ty(hint)
         else:
-            t = norm_unknown(t, hint)
+            t = self.resolve_ty(norm_unknown(t, hint))
             if unknown(t) and not (t.startswith("Vec<") and t.endswith(">")):
                 shown = s.name if s.pat is None else "(..)"
                 raise CompileError(
@@ -240,8 +244,6 @@ class StmtMixin:
                         Borrow(b.name, b.kind, len(self.scopes), b.span, holder=s.name))
         self.move_if_needed(s.value)
         var = self.bind_var(s.name, t, s.mutable, s.span)
-        if unknown(t):
-            var._deferred = True
         self.scopes[-1][s.name] = var
 
     def _bind_let_pat(self, pat, t):

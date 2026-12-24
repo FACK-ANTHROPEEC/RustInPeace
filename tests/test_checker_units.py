@@ -151,6 +151,15 @@ class CheckerSplitTests(unittest.TestCase):
         self.assertEqual(checker.subst_assoc("fn(Self::In)->Self::Out", {"In": "i64", "Out": "bool"}),
                          "fn(i64)->bool")
 
+    def test_infer_ctx_unification(self):
+        ctx = checker.InferCtx()
+        t0 = ctx.fresh()
+        t1 = ctx.fresh()
+        self.assertTrue(ctx.unify(f"Vec<{t0}>", f"Vec<{t1}>"))
+        self.assertTrue(ctx.unify(t1, "i64"))
+        self.assertEqual(ctx.resolve(f"Vec<{t0}>"), "Vec<i64>")
+        self.assertFalse(ctx.unify(t0, "String"))
+
 
 if __name__ == "__main__":
     unittest.main()
