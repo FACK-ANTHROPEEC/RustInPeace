@@ -43,18 +43,53 @@ For maximal drop-in vibes:  alias rustc='python -m rustinpeace'
 """
 
 
-def _cargo_meta(directory: Path):
-    """Read [package] name/version from a Cargo.toml, if there is one."""
+def _cargo_data(directory: Path):
+    """Parse the tiny slice of Cargo.toml we care about.
+
+    Uses `tomllib` on Python 3.11+, with a minimal section/key fallback so
+    Python 3.10 gets the same [package] and dependency names.
+    """
     cargo = directory / "Cargo.toml"
     if not cargo.is_file():
-        return None, "0.1.0"
+        return None
+    text = cargo.read_text(encoding="utf-8")
     try:
         import tomllib
-        data = tomllib.loads(cargo.read_text(encoding="utf-8"))
-        pkg = data.get("package", {})
-        return pkg.get("name"), pkg.get("version", "0.1.0")
+        return tomllib.loads(text)
     except Exception:
+        pass
+    data = {"package": {}}
+    section = None
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            if section.endswith("dependencies"):
+                data.setdefault("dependencies", {})
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().strip("\"'")
+        val = val.strip()
+        if section == "package":
+            if len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]:
+                val = val[1:-1]
+            data["package"][key] = val
+        elif section and section.endswith("dependencies"):
+            data.setdefault("dependencies", {})[key] = val
+    return data
+
+
+def _cargo_meta(directory: Path):
+    """Read [package] name/version from a Cargo.toml, if there is one."""
+    data = _cargo_data(directory)
+    if not data:
         return None, "0.1.0"
+    pkg = data.get("package", {}) or {}
+    return pkg.get("name"), pkg.get("version", "0.1.0")
 
 
 def _resolve(arg):
@@ -82,14 +117,7 @@ def _resolve(arg):
 
 def _cargo_deps(directory: Path):
     """External crate names declared in a Cargo.toml (not supported yet)."""
-    cargo = directory / "Cargo.toml"
-    if not cargo.is_file():
-        return []
-    try:
-        import tomllib
-        data = tomllib.loads(cargo.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+    data = _cargo_data(directory) or {}
     names = []
     for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
         deps = data.get(sec) or {}
