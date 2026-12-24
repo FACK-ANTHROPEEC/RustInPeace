@@ -166,10 +166,12 @@ Two common ways to hit this here:
    string, `s.chars()`, or an iterator adapter chain (`.map` / `.filter` / ...).
 3. An iterator adapter expects a closure: `.map` / `.filter` take `|x| ...`
    (not a plain value), and `.sum()` only works on `i64` / `f64` elements.
-4. A generic bound is not satisfied: `fn dup<T: Copy>` called with a `String`, or
-   a `Pair<String>` used where the impl requires `T: Copy`.
+4. A generic bound is not satisfied: `fn dup<T: Copy>` called with a `String`, a
+   `Pair<String>` used where the impl requires `T: Copy`, or `fn report<T: Area>`
+   called with a type that has no `impl Area for ...` (a declared trait bound).
 
-rustc checks real trait impls here; we check a hard-coded list and call it a day.
+rustc checks real trait impls here; we check a hard-coded list plus the trait
+impls declared in the file, and call it a day.
 """,
     "E0593": """\
 error[E0593]: closure is expected to take N arguments, but it takes M
@@ -182,9 +184,47 @@ adapter expects.
     "E0405": """\
 error[E0405]: cannot find trait `Foo` in this scope
 
-A type parameter bound names something this toy does not know. It only ships
-the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`; real traits
-(`trait` / `impl Trait for Type`) are not implemented here.
+A type parameter bound or an `impl Foo for Type` names a trait that was not
+declared. Declare it first with `trait Foo { ... }`, or use one of the built-in
+bounds (`Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq`). Traits must be declared at
+the top level; `use` does not exist here.
+""",
+    "E0046": """\
+error[E0046]: not all trait items implemented
+
+`impl Trait for Type` must provide every method the trait declares. Trait
+methods in this toy have no default bodies, so each one needs a `fn` in the
+impl with a matching signature (`&self` / `&mut self` / `self`, same argument
+types, same return type).
+""",
+    "E0407": """\
+error[E0407]: method is not a member of trait
+
+An `impl Trait for Type` block contains a method that the trait never
+declared. Trait impls may only implement the trait's methods; inherent methods
+have to go in a separate `impl Type { ... }` block.
+""",
+    "E0034": """\
+error[E0034]: multiple applicable items in scope
+
+Two traits implemented for the same type both declare a method with this name
+(and no inherent method shadows them). Rust requires disambiguating syntax;
+this toy simply refuses -- rename one of the trait methods, or add an inherent
+method with that name to the type to pick it.
+""",
+    "E0053": """\
+error[E0053]: method has an incompatible type for trait
+
+The `fn` in `impl Trait for Type` does not match the trait's signature: wrong
+receiver (`&self` vs `&mut self` vs `self`), wrong argument count, or an
+argument type that differs from the trait declaration (after substituting
+`Self` with the target type).
+""",
+    "E0119": """\
+error[E0119]: conflicting implementations of trait for type
+
+The same trait is implemented for the same type twice. Each `(trait, type)`
+pair may only have one `impl Trait for Type` block in this toy.
 """,
     "E0369": """\
 error[E0369]: binary operation cannot be applied to a type parameter
@@ -210,6 +250,7 @@ def explain(code: str) -> str:
     return (
         f"error: no explanation for `{code}`\n"
         "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596, E0004,\n"
-        "      E0277, E0405, E0408, E0593 and E0369. rustc knows all of them, and also every other one.\n"
+        "      E0277, E0405, E0408, E0593, E0369, E0046, E0407, E0034, E0053 and E0119.\n"
+        "      rustc knows all of them, and also every other one.\n"
         "      Try `rustc --explain`."
     )

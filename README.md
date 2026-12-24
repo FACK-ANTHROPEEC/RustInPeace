@@ -67,7 +67,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 87 tests, all passing (slowly)
+python -m unittest discover -s tests           # 102 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -131,9 +131,11 @@ Error codes implemented (each with rustc-flavoured diagnostics):
 `E0596` cannot borrow as mutable (not declared mut) · `E0599` no method ·
 `E0609` no field · `E0614` cannot dereference · `E0618` not callable ·
 `E0593` closure arity mismatch · `E0405` unknown trait in a bound · `E0369` operator on a type parameter ·
-`E0408` or-pattern bindings differ.
+`E0408` or-pattern bindings differ · `E0034` multiple applicable trait methods ·
+`E0046` not all trait items implemented · `E0407` method is not a member of trait ·
+`E0053` trait method signature mismatch · `E0119` conflicting trait impls.
 
-`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004, E0277, E0408, E0593, E0405, E0369).
+`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004, E0277, E0408, E0593, E0405, E0369, E0046, E0407, E0034, E0053, E0119).
 
 ### What "borrow checking" means here (honesty section)
 
@@ -187,17 +189,19 @@ generics: `fn id<T>(x: T) -> T`, bounds `T: Copy` / `Clone` / `PartialOrd` / `Or
 generic structs `struct Pair<T>` and enums `enum List<T>` / `Either<L, R>`, generic impls
 `impl<T> Pair<T>` (methods + associated fns, `Self` works), type inference from arguments,
 annotations and expected return types ·
+traits: `trait Name { fn m(&self) -> T; }` signatures, `impl Trait for Type`, `T: Trait` bounds
+(mixable with builtin bounds, e.g. `T: Area + Copy`), static dispatch through type parameters,
+trait methods on generic structs/impls, `&self` / `&mut self` receivers, requirement checks
+(missing/extra methods, signature mismatches, conflicting impls, ambiguous methods) ·
 `i64`, `f64`, `bool`, `char`, `str`, `clone()` on everything ·
 `println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
 inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
-Not supported (a non-exhaustive list, ironically): traits (`trait` / `impl Trait for`,
-so bounds are only the five builtin traits `Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq`),
-lifetimes, `use`, `mod`, fixed-size arrays, slice *views* (slicing copies into a new
-`Vec`/`str`, and string indices count chars, not UTF-8 bytes), `let-else`, refutable
-`let` patterns, struct update syntax, `as`, `assert!`, `std::*`, positional index
-arguments (`{0}`), and any macro that isn't one of the five above.
+Not supported (a non-exhaustive list, ironically): lifetimes, `use`, `mod`, fixed-size arrays,
+slice *views* (slicing copies into a new `Vec`/`str`, and string indices count chars, not UTF-8
+bytes), `let-else`, refutable `let` patterns, struct update syntax, `as`, `assert!`, `std::*`,
+positional index arguments (`{0}`), and any macro that isn't one of the five above.
 `?` only keeps compatible error types (no `From`).
 
 Generics are simplified: no turbofish (`id::<i64>(x)` — annotate the binding or the
@@ -210,6 +214,16 @@ this is deliberate. Bounds are checked where concrete types are plugged in
 (construction, generic call, struct literal, method call). Inference only comes from
 arguments, annotations and expected return types; if a type parameter is never
 constrained the compiler asks for an annotation (E0282).
+
+Traits are static dispatch only: no trait objects (`dyn Trait`, `Box<dyn Trait>`), no default
+method bodies (a trait is a list of signatures ending in `;`, and every `impl` writes every
+method), no supertraits (`trait A: B`), no associated types or consts, no generic traits or
+generic trait methods, and no generic trait impls (`impl<T> Trait for Pair<T>` is rejected —
+only plain structs/enums can implement traits, so `Vec`/`String`/`i64` can't either). One impl
+per `(trait, type)`; a trait method must take `self` / `&self` / `&mut self`. Inherent methods
+shadow trait methods; two trait methods with the same name on one type are ambiguous (E0034,
+no `Trait::method` UFCS disambiguation). At runtime trait impl methods are attached as
+`_rp_t...` class attributes, so the "static dispatch" genuinely is Python's dynamic lookup.
 
 Iterator adapters are eager Python lists (not lazy), and closures capture variables
 by Python reference (a later reassignment is visible to an already-created closure;

@@ -11,7 +11,6 @@ from .lexer import Token
 UNSUPPORTED_ITEMS = {
     "USE": "`use` is not supported: this toy has no stdlib, and no imports either",
     "MOD": "`mod` is not supported: every file is a single-module program here",
-    "TRAIT": "`trait` is not supported: we only have inherent impls in this toy",
 }
 
 
@@ -65,6 +64,8 @@ class Parser:
                 items.append(self.parse_enum())
             elif t.kind == "IMPL":
                 items.append(self.parse_impl())
+            elif t.kind == "TRAIT":
+                items.append(self.parse_trait())
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
@@ -263,30 +264,90 @@ class Parser:
         self.expect("}")
         return A.EnumDecl(name, variants, span=_span(start), tparams=tparams)
 
+    # ---------------------------------------------------------------- trait
+    def parse_trait(self):
+        start = self.expect("TRAIT")
+        name = self.expect("IDENT").text
+        if self.at("<"):
+            self.error("generic traits are not supported in this toy", self.peek())
+        if self.at(":"):
+            self.error("trait supertraits (`trait A: B`) are not supported in this toy", self.peek())
+        self.expect("{")
+        methods = []
+        while not self.at("}"):
+            self.skip_pub()
+            mstart = self.expect("FN")
+            mname = self.expect("IDENT").text
+            if self.at("<"):
+                self.error("generic trait methods are not supported in this toy", self.peek())
+            self.expect("(")
+            params = []
+            if not self.at(")"):
+                while True:
+                    params.append(self.parse_param())
+                    if self.at(","):
+                        self.eat(",")
+                        if self.at(")"):
+                            break
+                        continue
+                    break
+            self.expect(")")
+            ret = "()"
+            if self.at("->"):
+                self.eat("->")
+                ret = self.parse_type()
+            if self.at("{"):
+                self.error(
+                    "default trait method bodies are not supported in this toy; "
+                    "write a signature ending in `;` and implement it for each type")
+            self.expect(";")
+            methods.append(A.FnDecl(mname, params, ret, None, span=_span(mstart), tparams=[]))
+        self.expect("}")
+        return A.TraitDecl(name, methods, span=_span(start))
+
     # ---------------------------------------------------------------- impl
     def parse_impl(self):
         start = self.expect("IMPL")
         tparams = self.parse_tparams()
-        target = self.expect("IDENT").text
-        args = []
+        first_tok = self.expect("IDENT")
+        first = first_tok.text
+        first_args = []
         if self.at("<"):
             self.eat("<")
-            args.append(self.parse_type())
+            first_args.append(self.parse_type())
             while self.at(","):
                 self.eat(",")
                 if self.at(">"):
                     break
-                args.append(self.parse_type())
+                first_args.append(self.parse_type())
             self.expect(">")
         if self.at("FOR"):
-            self.error("trait impls (`impl Trait for Type`) are not supported; inherent impls only")
+            self.eat("FOR")
+            if tparams:
+                self.error("generic trait impls are not supported in this toy", start)
+            if first_args:
+                self.error("traits do not take type parameters in this toy", first_tok)
+            target_tok = self.expect("IDENT")
+            target = target_tok.text
+            if self.at("<"):
+                self.error(
+                    "trait impls for generic types are not supported in this toy "
+                    "(implement the trait for a plain struct/enum)")
+            self.expect("{")
+            methods = []
+            while not self.at("}"):
+                self.skip_pub()
+                methods.append(self.parse_fn())
+            self.expect("}")
+            return A.ImplBlock(target, methods, span=_span(start), tparams=[],
+                               args=[], trait_name=first)
         self.expect("{")
         methods = []
         while not self.at("}"):
             self.skip_pub()
             methods.append(self.parse_fn())
         self.expect("}")
-        return A.ImplBlock(target, methods, span=_span(start), tparams=tparams, args=args)
+        return A.ImplBlock(first, methods, span=_span(start), tparams=tparams, args=first_args)
 
     # --------------------------------------------------------------- blocks
     def parse_block(self):

@@ -8,7 +8,7 @@ import builtins
 import keyword
 
 from . import ast_nodes as A
-from .checker import base, parse_format
+from .checker import base, parse_format, trait_attr
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
 
@@ -107,7 +107,10 @@ class CodeGen:
                 self.gen_enum(item)
         for item in self.program.items:
             if isinstance(item, A.ImplBlock):
-                self.gen_impl(item)
+                if item.trait_name is not None:
+                    self.gen_trait_impl(item)
+                else:
+                    self.gen_impl(item)
         for item in self.program.items:
             if isinstance(item, A.FnDecl):
                 self.gen_fn(item)
@@ -215,6 +218,16 @@ class CodeGen:
             else:
                 self.assoc_py[(item.target, m.name)] = pyfn
                 self.gen_fn(m, name_override=pyfn)
+            self.emit("")
+
+    def gen_trait_impl(self, item):
+        cls = self.struct_py.get(item.target) or self.enum_py.get(item.target) or sanitize(item.target)
+        trait = item.trait_name
+        for m in item.methods:
+            pyfn = f"{cls}_{sanitize(trait)}_{sanitize(m.name)}"
+            self.gen_fn(m, name_override=pyfn)
+            attr = trait_attr(trait, m.name)
+            self.emit(f"{cls}.{attr} = {pyfn}")
             self.emit("")
 
     def program_fields(self, target):
@@ -790,6 +803,9 @@ class CodeGen:
 
     def gen_method(self, e):
         args = ", ".join(self.gen_expr(a) for a in e.args)
+        if getattr(e, "call_kind", None) == "trait_method":
+            recv = self.gen_expr(e.recv)
+            return f"{recv}.{trait_attr(e.trait_name, e.name)}({args})"
         if getattr(e, "call_kind", None) == "method":
             recv = self.gen_expr(e.recv)
             attr = self.method_attr.get(

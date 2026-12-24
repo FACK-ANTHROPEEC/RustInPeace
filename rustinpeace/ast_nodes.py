@@ -377,12 +377,20 @@ class EnumDecl:
 
 
 @dataclass
+class TraitDecl:
+    name: str
+    methods: list              # list[FnDecl] (bodies are None: signatures only)
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class ImplBlock:
     target: str
     methods: list              # list[FnDecl]
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)
     args: list = field(default_factory=list)        # target type args, e.g. ['T']
+    trait_name: Optional[str] = None                # `impl Trait for Type`
 
 
 @dataclass

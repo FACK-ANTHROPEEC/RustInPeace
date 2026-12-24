@@ -148,6 +148,17 @@ class ExamplesRunTest(unittest.TestCase):
             "total of firsts = 4",
         ])
 
+    def test_traits(self):
+        self.assertRun("traits.rs", [
+            "circle: area = 3.14",
+            "rect: area = 12.00",
+            "empty: area = 0.00",
+            "biggest = 18.00",
+            "direct = 12.00",
+            "wrapper score = 10.00",
+            "bump: 1 then 2",
+        ])
+
 
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
@@ -544,6 +555,116 @@ class ErrorsTest(unittest.TestCase):
             'struct Pair<T> { first: T }\n'
             'fn main() { let p: Pair<i64> = Pair { first: 1 }; let s: String = p.first; }',
             "E0308")
+
+    def test_trait_bound_not_satisfied(self):
+        self.inline_error(
+            'trait Speak { fn speak(&self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self) -> i64 { 1 } }\n'
+            'struct Rock {}\n'
+            'fn ask<T: Speak>(x: &T) -> i64 { x.speak() }\n'
+            'fn main() { let r = Rock {}; ask(&r); }', "E0277")
+
+    def test_trait_bound_not_satisfied_message(self):
+        from rustinpeace.cli import _compile
+        from rustinpeace.diagnostics import CompileError
+        src = ('trait Speak { fn speak(&self) -> i64; }\n'
+               'struct Rock {}\n'
+               'fn ask<T: Speak>(x: &T) -> i64 { x.speak() }\n'
+               'fn main() { let r = Rock {}; ask(&r); }')
+        with self.assertRaises(CompileError) as ctx:
+            _compile(src)
+        self.assertEqual(ctx.exception.code, "E0277")
+        self.assertIn("Rock: Speak", ctx.exception.title)
+
+    def test_trait_bound_unknown_trait(self):
+        self.inline_error("fn f<T: Nope>(x: T) {}\nfn main() {}", "E0405")
+
+    def test_trait_impl_unknown_trait(self):
+        self.inline_error(
+            "struct Dog {}\nimpl Nope for Dog { fn f(&self) -> i64 { 1 } }\nfn main() {}",
+            "E0405")
+
+    def test_trait_missing_method(self):
+        self.inline_error(
+            'trait Speak { fn speak(&self) -> i64; fn loud(&self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self) -> i64 { 1 } }\n'
+            'fn main() {}', "E0046")
+
+    def test_trait_extra_method(self):
+        self.inline_error(
+            'trait Speak { fn speak(&self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self) -> i64 { 1 } fn wag(&self) -> i64 { 2 } }\n'
+            'fn main() {}', "E0407")
+
+    def test_trait_incompatible_signature(self):
+        self.inline_error(
+            'trait Speak { fn speak(&self, n: i64) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self, n: bool) -> i64 { 1 } }\n'
+            'fn main() {}', "E0053")
+        self.inline_error(
+            'trait Speak { fn speak(&mut self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self) -> i64 { 1 } }\n'
+            'fn main() {}', "E0053")
+
+    def test_trait_return_type_mismatch(self):
+        self.inline_error(
+            'trait Speak { fn speak(&self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self) -> bool { true } }\n'
+            'fn main() {}', "E0308")
+
+    def test_trait_conflicting_impls(self):
+        self.inline_error(
+            'trait Speak { fn speak(&self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl Speak for Dog { fn speak(&self) -> i64 { 1 } }\n'
+            'impl Speak for Dog { fn speak(&self) -> i64 { 2 } }\n'
+            'fn main() {}', "E0119")
+
+    def test_trait_ambiguous_methods(self):
+        self.inline_error(
+            'trait A { fn go(&self) -> i64; }\n'
+            'trait B { fn go(&self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl A for Dog { fn go(&self) -> i64 { 1 } }\n'
+            'impl B for Dog { fn go(&self) -> i64 { 2 } }\n'
+            'fn main() { let d = Dog {}; d.go(); }', "E0034")
+
+    def test_trait_mut_receiver_requires_mut(self):
+        self.inline_error(
+            'trait A { fn go(&mut self) -> i64; }\n'
+            'struct Dog {}\n'
+            'impl A for Dog { fn go(&mut self) -> i64 { 1 } }\n'
+            'fn main() { let d = Dog {}; d.go(); }', "E0596")
+
+    def test_trait_method_on_unconstrained_typevar(self):
+        self.inline_error(
+            "fn ask<T>(x: &T) -> i64 { x.speak() }\nfn main() {}", "E0599")
+
+    def test_trait_bound_on_struct_literal(self):
+        self.inline_error(
+            'trait Area { fn area(&self) -> f64; }\n'
+            'struct Rock {}\n'
+            'struct Wrapper<T: Area> { inner: T }\n'
+            'fn main() { let w = Wrapper { inner: Rock {} }; }', "E0277")
+
+    def test_trait_unsupported_forms(self):
+        self.inline_error(
+            'trait A { fn go(&self) -> i64; }\n'
+            'struct Boxed<T> { v: T }\n'
+            'impl A for Boxed {}\nfn main() {}', "trait impls for generic types")
+        self.inline_error("trait A { fn go() -> i64; }\nfn main() {}", "without `self`")
+        self.inline_error(
+            "trait A { fn go(&self) -> i64 { 1 } }\nfn main() {}", "default trait method")
+        self.inline_error(
+            'trait A { fn go(&self) -> i64; }\nstruct D {}\n'
+            'impl<T> A for D { fn go(&self) -> i64 { 1 } }\nfn main() {}',
+            "generic trait impls")
 
     def test_closure_type_inferred_from_function_param(self):
         from rustinpeace.cli import _compile

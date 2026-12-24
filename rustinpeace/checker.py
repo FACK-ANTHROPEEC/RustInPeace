@@ -12,6 +12,8 @@ are released at the end of the call. Any borrow still alive is released at the
 end of the block that created it.
 """
 from dataclasses import dataclass
+import builtins
+import keyword
 from typing import Optional
 
 from . import ast_nodes as A
@@ -21,6 +23,20 @@ from .diagnostics import CompileError, Label
 # ------------------------------------------------------------- type helpers
 
 COPY_PRIMS = ("i64", "f64", "bool", "char", "str", "()")
+
+
+def _py_ident(name):
+    if name in keyword.kwlist or hasattr(builtins, name):
+        return name + "_"
+    return name
+
+
+def trait_attr(trait_name, method_name):
+    """Python attribute used for a trait method (deterministic, collision-free,
+    and reserved under `_rp_` so user fields can never shadow it)."""
+    t = _py_ident(trait_name)
+    m = _py_ident(method_name)
+    return f"_rp_t{len(t)}_{t}_{m}"
 
 
 def base(t):
@@ -278,6 +294,7 @@ class FnInfo:
     body: object = None
     tparams: list = None      # list[TypeParam]: generic fn params, or enclosing impl's
     self_type: Optional[str] = None   # concrete/general Self type for impl items
+    trait_name: Optional[str] = None  # set for methods of `impl Trait for Type`
 
 
 @dataclass
@@ -301,6 +318,8 @@ class Checker:
         self.enums = {}        # name -> {variant: [types] | None}
         self.struct_tparams = {}   # name -> list[TypeParam]
         self.enum_tparams = {}     # name -> list[TypeParam]
+        self.traits = {}           # trait name -> {method name: FnInfo (signature)}
+        self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.cur_tbounds = {}      # type param name -> [bound] in the fn being checked
         self.cur_ret = None        # resolved return type of the fn being checked
         self.fn_info = None
@@ -321,6 +340,10 @@ class Checker:
             self.check_fn(fn)
         for fn in self.assoc.values():
             self.check_fn(fn)
+        for by_type in self.trait_impls.values():
+            for methods in by_type.values():
+                for fn in methods.values():
+                    self.check_fn(fn)
         return self
 
     def _validate_tparams(self, tparams):
@@ -330,14 +353,51 @@ class Checker:
                 self.dup_error(tp.name, tp.span)
             seen.add(tp.name)
             for b in tp.bounds:
-                if b not in BUILTIN_BOUNDS:
+                if b not in BUILTIN_BOUNDS and b not in self.traits:
+                    known = ", ".join(f"`{x}`" for x in self.traits)
+                    extra = f" or a trait declared here ({known})" if known else ""
                     raise CompileError(
                         f"cannot find trait `{b}` in this scope", code="E0405", span=tp.span,
                         labels=[Label(tp.span, "not found in this scope", True)],
-                        note="this toy only knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`")
+                        note="this toy knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`"
+                             + extra)
+
+    def _self_kind(self, ty):
+        if ty == "&Self":
+            return "ref"
+        if ty == "&mut Self":
+            return "mut"
+        if ty == "Self":
+            return "value"
+        return None
+
+    def _collect_traits(self):
+        """First pass: trait declarations (so later bounds/impls can refer to them)."""
+        for item in self.program.items:
+            if not isinstance(item, A.TraitDecl):
+                continue
+            if item.name in self.traits or item.name in BUILTIN_BOUNDS:
+                self.dup_error(item.name, item.span)
+            sig = {}
+            for m in item.methods:
+                if m.name in sig:
+                    self.dup_error(m.name, m.span)
+                has_self = bool(m.params) and m.params[0].name == "self"
+                if not has_self:
+                    raise CompileError(
+                        "trait methods without `self` are not supported in this toy",
+                        span=m.span,
+                        labels=[Label(m.span, "trait methods here must take `self`, `&self` or `&mut self`", True)])
+                kind = self._self_kind(m.params[0].ty)
+                sig[m.name] = FnInfo(m.name, list(m.params[1:]), m.ret,
+                                     self_kind=kind, body=None, tparams=[])
+            self.traits[item.name] = sig
 
     def collect(self):
+        self._collect_traits()
         for item in self.program.items:
+            if isinstance(item, A.TraitDecl):
+                continue
             if isinstance(item, A.FnDecl):
                 if item.name in self.fns or item.name in ("Some", "Ok", "Err"):
                     self.dup_error(item.name, item.span)
@@ -356,6 +416,9 @@ class Checker:
                 self.enums[item.name] = {v: f for v, f in item.variants}
                 self.enum_tparams[item.name] = list(item.tparams)
             elif isinstance(item, A.ImplBlock):
+                if item.trait_name is not None:
+                    self._collect_trait_impl(item)
+                    continue
                 if item.target not in self.structs and item.target not in self.enums:
                     raise CompileError(
                         f"cannot find type `{item.target}` in this scope",
@@ -406,6 +469,90 @@ class Checker:
                     if key in table or key in (self.methods if not has_self else self.assoc):
                         self.dup_error(m.name, m.span)
                     table[key] = info
+
+    def _collect_trait_impl(self, item):
+        trait = item.trait_name
+        if trait not in self.traits:
+            raise CompileError(
+                f"cannot find trait `{trait}` in this scope", code="E0405", span=item.span,
+                labels=[Label(item.span, "not found in this scope", True)],
+                note="declare it first with `trait " + trait + " { ... }`")
+        if item.tparams:
+            raise CompileError(
+                "generic trait impls are not supported in this toy",
+                span=item.tparams[0].span,
+                labels=[Label(item.span, "generic `impl<T> Trait for Type` is out of scope here", True)])
+        target = item.target
+        if target not in self.structs and target not in self.enums:
+            raise CompileError(
+                f"cannot find type `{target}` in this scope", code="E0412", span=item.span)
+        if (self.struct_tparams.get(target) or self.enum_tparams.get(target) or []):
+            raise CompileError(
+                f"trait impls for generic types are not supported in this toy (`{target}` takes type parameters)",
+                span=item.span,
+                labels=[Label(item.span, "only plain structs/enums can implement traits here", True)])
+        by_type = self.trait_impls.setdefault(trait, {})
+        if target in by_type:
+            raise CompileError(
+                f"conflicting implementations of trait `{trait}` for type `{target}`",
+                code="E0119", span=item.span,
+                labels=[Label(item.span, "conflicting implementation in this scope", True)])
+        sig = self.traits[trait]
+        subst = {"Self": target}
+        methods = {}
+        for m in item.methods:
+            if m.name not in sig:
+                raise CompileError(
+                    f"method `{m.name}` is not a member of trait `{trait}`",
+                    code="E0407", span=m.span,
+                    labels=[Label(m.span, f"not a member of trait `{trait}`", True)])
+            if m.name in methods:
+                self.dup_error(m.name, m.span)
+            if m.tparams:
+                raise CompileError(
+                    "generic methods are not supported in this toy", span=m.tparams[0].span)
+            tm = sig[m.name]
+            has_self = bool(m.params) and m.params[0].name == "self"
+            kind = self._self_kind(m.params[0].ty) if has_self else None
+            if kind != tm.self_kind:
+                want = {"ref": "&self", "mut": "&mut self", "value": "self"}[tm.self_kind]
+                raise CompileError(
+                    f"method `{m.name}` has an incompatible type for trait `{trait}`",
+                    code="E0053", span=m.span,
+                    labels=[Label(m.span, f"expected receiver `{want}`, found `"
+                                          + (m.params[0].ty if has_self else "no receiver") + "`", True)])
+            rest = list(m.params[1:]) if has_self else list(m.params)
+            if len(rest) != len(tm.params):
+                raise CompileError(
+                    f"method `{m.name}` has an incompatible type for trait `{trait}`",
+                    code="E0053", span=m.span,
+                    labels=[Label(m.span,
+                                  f"expected {len(tm.params)} argument{'s' if len(tm.params) != 1 else ''}, "
+                                  f"found {len(rest)}", True)])
+            for ip, tp in zip(rest, tm.params):
+                exp = subst_type(tp.ty, subst)
+                if exp != ip.ty:
+                    raise CompileError(
+                        f"method `{m.name}` has an incompatible type for trait `{trait}`",
+                        code="E0053", span=ip.span,
+                        labels=[Label(ip.span, f"expected `{exp}`, found `{ip.ty}`", True)])
+            exp_ret = subst_type(tm.ret, subst)
+            if exp_ret != m.ret and not (compat(exp_ret, m.ret) and compat(m.ret, exp_ret)):
+                raise CompileError(
+                    "mismatched types", code="E0308", span=m.span,
+                    labels=[Label(m.span, f"expected `{exp_ret}`, found `{m.ret}`", True)],
+                    note=f"return type of `{m.name}` in `impl {trait} for {target}`")
+            methods[m.name] = FnInfo(m.name, rest, m.ret, self_kind=tm.self_kind,
+                                     target=target, body=m.body, tparams=[],
+                                     self_type=target, trait_name=trait)
+        missing = [name for name in sig if name not in methods]
+        if missing:
+            names = ", ".join(f"`{x}`" for x in missing)
+            raise CompileError(
+                f"not all trait items implemented, missing: {names}",
+                code="E0046", span=item.span,
+                labels=[Label(item.span, f"missing {names} in implementation of `{trait}` for `{target}`", True)])
+        by_type[target] = methods
 
     def dup_error(self, name, span):
         raise CompileError(
@@ -536,6 +683,8 @@ class Checker:
             if bound == "Eq" and "Ord" in bs:
                 return True
             return False
+        if bound in self.traits:
+            return base(ty) in self.trait_impls.get(bound, {})
         if bound == "Copy":
             return self.type_is_copy(ty)
         if bound == "Clone":
@@ -1442,6 +1591,20 @@ class Checker:
             if not p.ty.startswith("&"):
                 self.move_if_needed(a)
 
+    def _trait_method_candidates(self, head, name):
+        """Trait methods named `name` visible for a receiver of type `head`
+        (a type variable with bounds, or a concrete type with trait impls)."""
+        hits = []
+        if head in self.cur_tbounds:
+            for t in self.cur_tbounds[head]:
+                if t in self.traits and name in self.traits[t]:
+                    hits.append((t, self.traits[t][name]))
+            return hits
+        for t, by_type in self.trait_impls.items():
+            if t in self.traits and head in by_type and name in self.traits[t]:
+                hits.append((t, self.traits[t][name]))
+        return hits
+
     def _check_method(self, e):
         marker = len(self.borrows)
         try:
@@ -1470,6 +1633,23 @@ class Checker:
             e.call_kind = "method"
             e.method_target = head
             return subst_type(fn.ret, subst)
+        trait_hit = self._trait_method_candidates(head, name)
+        if len(trait_hit) > 1:
+            names = ", ".join(f"`{t}`" for t, _ in trait_hit)
+            raise CompileError(
+                "multiple applicable items in scope", code="E0034", span=e.span,
+                labels=[Label(e.span, f"multiple `{name}` candidates found for type `{rt}`", True)],
+                note=f"candidate traits: {names}")
+        if len(trait_hit) == 1:
+            trait_name, tm = trait_hit[0]
+            if tm.self_kind == "mut":
+                self.require_mut_borrow(recv)
+            subst = {"Self": rt if head not in self.cur_tbounds else head}
+            self._check_call_args(tm, args, e, subst=subst)
+            e.call_kind = "trait_method"
+            e.trait_name = trait_name
+            e.method_target = head
+            return subst_type(tm.ret, subst)
         if head in self.structs or head in self.enums:
             if name == "clone":
                 self._arity(0, args, e, "method `clone`")

@@ -19,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 87 tests, ~40 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 102 tests, ~45 s (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32): rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -40,7 +40,7 @@ rustinpeace/
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
-                     iterators, slicing, generics, bench_fib)
+                     iterators, slicing, generics, traits, bench_fib)
                      plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
@@ -130,6 +130,25 @@ Rules that keep it simple:
   Python classes without type parameters; `method_attr[(target, name)]` maps a
   method to a Python attribute (adding `__method` when it collides with a field
   or a reserved attribute name).
+- Traits (static dispatch): `TraitDecl` holds `FnDecl` signatures with
+  `body=None`; `_collect_traits` (a pre-pass in `collect`) fills
+  `self.traits[trait][method] = FnInfo` (params excluding `self`, `self_kind`,
+  return type). `impl Trait for Type` lives in
+  `self.trait_impls[trait][target][method] = FnInfo`; `_collect_trait_impl`
+  validates method sets (E0046 / E0407), receiver and argument types (E0053),
+  return types (E0308), duplicate/conflicting impls (E0119) and rejects generic
+  targets. Trait method calls are resolved in `_trait_method_candidates`: a type
+  variable consults `cur_tbounds` → trait signatures, a concrete type consults
+  `trait_impls`; multiple hits are E0034. The call node gets
+  `call_kind="trait_method"` + `trait_name`, and codegen emits
+  `recv.<trait_attr(trait, name)>(...)`. `trait_attr` (in `checker.py`, shared
+  with codegen) returns `_rp_t<len>_<Trait>_<method>` — a reserved `_rp_` name
+  that user fields/methods can never collide with (sanitize suffixes `_rp_`
+  identifiers). `gen_trait_impl` emits each method as a class attribute under
+  that name; dispatch is Python's dynamic attribute lookup. `satisfies_bound`
+  treats a bound that names a declared trait as `base(ty) in trait_impls[bound]`
+  (or membership in `cur_tbounds`), so `T: Area` works in fn/struct/impl bounds
+  and is checked at generic call sites, struct literals and constructors.
 
 ## 4. How to add a language feature
 
@@ -207,8 +226,7 @@ Language / checker:
   closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures cannot be
   stored in struct fields or returned from functions, and nothing tracks
   borrows captured by a closure.
-- Generics are simplified: no traits (only the five builtin bounds; bounds are
-  never dispatched), no turbofish (`id::<i64>(x)`), no generic methods
+- Generics are simplified: no turbofish (`id::<i64>(x)`), no generic methods
   (`impl<T> Pair<T>` only; impls must be written `impl<T> Pair<T>` and inherit
   bounds from the type declaration), no `where` clauses / associated types /
   const generics, and type parameters are erased at runtime. A type parameter
@@ -217,7 +235,15 @@ Language / checker:
   types are plugged in, not inside the generic body. Inference only uses
   arguments, annotations and expected return types; unconstrained parameters
   are E0282.
-- No traits, no lifetimes, no `use`/`mod`, no fixed-size arrays or slice views
+- Traits are static dispatch only: `trait` declarations are signature-only
+  (no default bodies, no supertraits, no associated types/consts, no generic
+  traits/methods), `impl Trait for Type` only targets plain (non-generic)
+  structs/enums, there is one impl per `(trait, type)`, trait methods must take
+  `self`/`&self`/`&mut self`, and there are no trait objects (`dyn Trait`),
+  `Box<dyn Trait>` or UFCS (`Trait::method`) disambiguation — two traits with
+  the same method name on one type is E0034. Inherent methods shadow trait
+  methods. At runtime impl methods become `_rp_t...` class attributes.
+- No lifetimes, no `use`/`mod`, no fixed-size arrays or slice views
   (see the slicing bullet), no `as`, no `assert!`.
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
@@ -248,7 +274,7 @@ All six items are done: examples `if_let.rs`, `question_mark.rs`, `match_enhance
 | 5 ✅ | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
 | 6 ✅ | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
 
-### v0.3.0 — Rust-y features (P1) — items 7, 9, 10, 11 and 12 done
+### v0.3.0 — Rust-y features (P1) — all six items (7–12) done
 
 Item 7: generics — generic fns (`fn id<T>`, `fn largest<T: Copy + PartialOrd>`),
 generic structs (`struct Pair<T>`) and enums (`enum List<T>`, `enum Either<L, R>`),
@@ -256,6 +282,13 @@ generic impls (`impl<T> Pair<T>` with bounds inherited from the type declaration
 `Self`, inference from arguments/annotations/return hints, and the five builtin
 bounds `Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq` checked at use sites.
 `examples/generics.rs`.
+
+Item 8: traits — `trait Name { fn m(&self) -> T; ... }` declarations,
+`impl Trait for Type` (signature/method-set validation: E0046, E0407, E0053,
+E0119), `T: Trait` bounds (combined with builtin bounds), static dispatch from
+generic fns/impls (`shape.area()` on `T: Area`), concrete trait-method calls,
+and trait bounds on generic structs. `examples/traits.rs` is a trait-flavoured
+rewrite of `enum_match.rs` (Circle / Rect / Empty structs implementing `Area`).
 
 Item 9: `examples/nll.rs`; tests cover last-use acceptance, unused-borrow acceptance,
 `borrow_fail.rs` still rejected, and `let s = r;` carrying the borrow.
@@ -278,7 +311,7 @@ inline format captures. `examples/strings.rs`; format parsing lives in
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
 | 7 ✅ | Generics | generic fns, `struct Pair<T>`, payload-carrying enums with type params, simple bounds (`T: Copy`) via type variables in the checker | `examples/generics.rs` runs; mismatches report E0308 |
-| 8 | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
+| 8 ✅ | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
 | 9 ✅ | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
 | 10 ✅ | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |
 | 11 ✅ | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
