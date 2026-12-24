@@ -12,6 +12,13 @@ UNSUPPORTED_ITEMS = {
     "MOD": "`mod` is not supported: every file is a single-module program here",
 }
 
+# Integer widths are aliased to i64 (this compiler has one integer type).
+PRIM_ALIASES = {
+    "i8": "i64", "i16": "i64", "i32": "i64", "isize": "i64",
+    "u8": "i64", "u16": "i64", "u32": "i64", "usize": "i64",
+    "f32": "f64",
+}
+
 
 def _span(a, b=None):
     b = b or a
@@ -78,6 +85,14 @@ class Parser:
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.extend(self.parse_use(allows=allows))
+            elif t.kind == "CONST":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
+                items.append(self.parse_const(allows=allows))
+            elif t.kind == "STATIC":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
+                items.append(self.parse_static(allows=allows))
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
@@ -140,12 +155,22 @@ class Parser:
         if self.at("["):
             self.eat("[")
             elem = self.parse_type()
+            if self.at("]"):
+                # unsized slice type `[T]` / `[_]` (only behind a reference)
+                self.eat("]")
+                return f"[{elem}]"
             self.expect(";")
-            n_tok = self.expect("INT")
+            if self.at("INT"):
+                n = str(self.expect("INT").value)
+            else:
+                # const name as array length, e.g. `[Planet; N_BODIES]`
+                n = self.expect("IDENT").text
             self.expect("]")
-            return f"[{elem};{n_tok.value}]"
+            return f"[{elem};{n}]"
         if self.at("&"):
             self.eat("&")
+            if self.at("LIFETIME"):
+                self.eat("LIFETIME")   # erased: no lifetime checking
             if self.at("MUT"):
                 self.eat("MUT")
                 inner = self.parse_type()
@@ -190,6 +215,7 @@ class Parser:
                 ret = self.parse_type()
             return f"fn({','.join(args)})->{ret}"
         name = self.expect("IDENT").text
+        name = PRIM_ALIASES.get(name, name)
         if self.at("::"):
             self.error("paths in type positions are not supported (write `Vec<i64>`, not `std::vec::Vec<i64>`)")
         if self.at("<"):
@@ -209,6 +235,23 @@ class Parser:
         self.eat("<")
         out = []
         while True:
+            if self.at("LIFETIME"):
+                # lifetime parameters (`<'a, T>`) are accepted and erased
+                self.eat("LIFETIME")
+                if self.at(":"):
+                    self.eat(":")
+                    while self.at("LIFETIME") or self.at("IDENT"):
+                        self.eat()
+                        if self.at("+"):
+                            self.eat("+")
+                            continue
+                        break
+                if self.at(","):
+                    self.eat(",")
+                    if self.at(">"):
+                        break
+                    continue
+                break
             name_tok = self.expect("IDENT")
             bounds = []
             if self.at(":"):
@@ -233,6 +276,32 @@ class Parser:
             break
         self.expect(">")
         return out
+
+    # ------------------------------------------------------------------- const / static
+    def parse_const(self, allows=None):
+        start = self.expect("CONST")
+        name = self.expect("IDENT").text
+        self.expect(":")
+        ty = self.parse_type()
+        self.expect("=")
+        expr = self.parse_expr()
+        self.expect(";")
+        return A.ConstDecl(name, ty, expr, span=_span(start), allows=list(allows or []))
+
+    def parse_static(self, allows=None):
+        start = self.expect("STATIC")
+        mutable = False
+        if self.at("MUT"):
+            self.eat("MUT")
+            mutable = True
+        name = self.expect("IDENT").text
+        self.expect(":")
+        ty = self.parse_type()
+        self.expect("=")
+        expr = self.parse_expr()
+        self.expect(";")
+        return A.StaticDecl(name, ty, expr, mutable=mutable, span=_span(start),
+                            allows=list(allows or []))
 
     # ------------------------------------------------------------------- fn
     def parse_fn(self, allows=None):
@@ -465,9 +534,6 @@ class Parser:
             if t.kind == "LET":
                 stmts.append(self.parse_let())
                 continue
-            if t.kind == "RETURN":
-                stmts.append(self.parse_return())
-                continue
             if t.kind == "BREAK":
                 self.eat("BREAK")
                 self.expect(";")
@@ -607,8 +673,14 @@ class Parser:
     def parse_expr(self, allow_struct=True):
         return self.parse_assign(allow_struct)
 
+    COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%"}
+
     def parse_assign(self, allow_struct):
         left = self.parse_range(allow_struct)
+        if self.peek().kind in self.COMPOUND_OPS:
+            op = self.COMPOUND_OPS[self.eat().kind]
+            right = self.parse_assign(allow_struct)
+            return A.Assign(left, right, span=left.span, op=op)
         if self.at("="):
             self.eat("=")
             right = self.parse_assign(allow_struct)
@@ -711,6 +783,17 @@ class Parser:
             return A.Unary("&", self.parse_unary(allow_struct), span=_span(t))
         if t.kind in ("|", "||"):
             return self.parse_closure()
+        if t.kind == "BREAK":
+            self.eat("BREAK")
+            return A.Break(span=_span(t))
+        if t.kind == "CONTINUE":
+            self.eat("CONTINUE")
+            return A.Continue(span=_span(t))
+        if t.kind == "RETURN":
+            self.eat("RETURN")
+            if self.peek().kind in (",", "}", ")", ";", "]"):
+                return A.Return(None, span=_span(t))
+            return A.Return(self.parse_expr(allow_struct), span=_span(t))
         return self.parse_postfix(allow_struct)
 
     def parse_closure(self):

@@ -24,9 +24,11 @@ class PatternMixin:
         if isinstance(pat, A.PatWild):
             return False, []
         if isinstance(pat, A.PatIdent):
+            pat.bound_ty = st
             self.scopes[-1][pat.name] = self.bind_var(pat.name, st, False, pat.span)
             return False, []
         if isinstance(pat, A.PatAt):
+            pat.bound_ty = st
             r, keys = self._check_pattern(pat.sub, st)
             self.scopes[-1][pat.name] = self.bind_var(pat.name, st, False, pat.span)
             return r, keys

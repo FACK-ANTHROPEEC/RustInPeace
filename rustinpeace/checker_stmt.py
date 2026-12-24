@@ -2,7 +2,7 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Borrow, Var, array_parts, base, compat, is_tuple, norm_unknown, subst_type,
+    Borrow, Var, array_parts, base, compat, is_tuple, norm_unknown, slice_elem, subst_type,
     tuple_elems, type_head, unknown,
 )
 
@@ -63,6 +63,8 @@ class StmtMixin:
         return self.stmt_diverges(block.stmts[-1])
 
     def expr_diverges(self, e):
+        if isinstance(e, (A.Return, A.Break, A.Continue)):
+            return True
         if isinstance(e, (A.IfExpr, A.IfLetExpr)):
             return (e.els is not None and self.block_diverges(e.then)
                     and self.block_diverges(e.els))
@@ -95,13 +97,33 @@ class StmtMixin:
                 continue        # breaks inside an inner loop belong to that loop
             if isinstance(s, A.UnsafeStmt) and self.has_break(s.body):
                 return True
-            if isinstance(s, A.ExprStmt):
-                e = s.expr
-                if isinstance(e, (A.IfExpr, A.IfLetExpr)):
-                    if self.has_break(e.then) or (e.els is not None and self.has_break(e.els)):
-                        return True
-                if isinstance(e, A.MatchExpr) and any(self.has_break(a.body) for a in e.arms):
-                    return True
+            if isinstance(s, A.Let) and self._expr_has_break(s.value):
+                return True
+            if isinstance(s, A.ExprStmt) and self._expr_has_break(s.expr):
+                return True
+        return block.tail is not None and self._expr_has_break(block.tail)
+
+    def _expr_has_break(self, e):
+        """Does this expression contain a `break`/`continue` for the enclosing loop?"""
+        if isinstance(e, (A.Break, A.Continue)):
+            return True
+        if isinstance(e, (A.While, A.Loop, A.For)):
+            return False        # targets the inner loop
+        if isinstance(e, A.Block):
+            return self.has_break(e)
+        if isinstance(e, A.BlockExpr):
+            return self.has_break(e.block)
+        if isinstance(e, (A.IfExpr, A.IfLetExpr)):
+            return self._expr_has_break(e.then) or (e.els is not None and self._expr_has_break(e.els))
+        if isinstance(e, A.MatchExpr):
+            return any(self._expr_has_break(a.body) for a in e.arms)
+        if isinstance(e, A.Let):
+            return self._expr_has_break(e.value)
+        for attr in ("expr", "left", "right", "value", "cond", "iter", "scrut"):
+            child = getattr(e, attr, None)
+            if child is not None and not isinstance(child, (int, float, str, bool)) \
+                    and self._expr_has_break(child):
+                return True
         return False
 
     def check_block(self, block):
@@ -168,13 +190,22 @@ class StmtMixin:
             raise CompileError(f"unsupported statement: {type(s).__name__}", span=getattr(s, "span", None))
 
     def check_let(self, s):
-        hint = s.ty
+        hint = self.norm_type(s.ty) if s.ty else None
         prev_target = self.borrow_target
         self.borrow_target = s.name if (s.pat is None and s.name and s.name != "_") else None
         try:
             t = self.check_expr(s.value, hint=hint)
         finally:
             self.borrow_target = prev_target
+        if hint is not None and "[_]" in hint:
+            a = base(t)
+            ap = array_parts(a)
+            if ap is not None:
+                hint = hint.replace("[_]", f"[{ap[0]}]")
+            elif slice_elem(a) is not None:
+                hint = hint.replace("[_]", f"[{slice_elem(a)}]")
+            elif a.startswith("Vec<") and a.endswith(">"):
+                hint = hint.replace("[_]", f"[{a[4:-1]}]")
         if hint is not None:
             if not compat(hint, t):
                 self.type_mismatch(hint, base(t), s.value.span)
@@ -333,6 +364,9 @@ class StmtMixin:
         ap = array_parts(bt)
         if ap is not None:
             return ap[0]
+        sl = slice_elem(bt)
+        if sl is not None:
+            return sl
         head, _args = type_head(bt)
         if head in getattr(self, "iter_items", {}):
             return self.iter_items[head]

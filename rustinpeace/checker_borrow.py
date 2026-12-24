@@ -131,6 +131,10 @@ class BorrowMixin:
         """Implicit `&mut` borrow for a mutating method call (temporary)."""
         if self.unsafe_depth:
             return
+        # mutation through a `&mut` reference (e.g. `bodies.iter_mut()` where
+        # `bodies: &mut [T]`) does not need the binding itself to be `mut`
+        if getattr(recv, "ty", "").startswith("&mut "):
+            return
         root = recv
         while isinstance(root, A.Field):
             root = root.recv

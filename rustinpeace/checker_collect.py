@@ -2,12 +2,15 @@
 
 Runs before function bodies are checked and builds every symbol table the
 other mixins read (`fns`, `methods`, `structs`, `enums`, `traits`, ...).
+Also evaluates `const` items and normalizes const-named array lengths in types.
 """
+import re
+
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
     BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, is_fn_type, is_tuple,
-    mentions_typevar, split_args, subst_type, tuple_elems, type_head, unknown,
+    mentions_typevar, slice_elem, split_args, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -17,6 +20,202 @@ class CollectMixin:
         ("std", "vec", "Vec"),
     }
 
+    # ------------------------------------------------------ const / static
+    CONST_LEN_RE = re.compile(r"\[([^\[\]]+);([A-Za-z_][A-Za-z0-9_]*)\]")
+
+    def norm_type(self, t):
+        """Resolve const names used as array lengths: `[Planet;N]` -> `[Planet;5]`."""
+        if not t or ";" not in t:
+            return t
+        prev = None
+        while prev != t:
+            prev = t
+
+            def repl(m):
+                entry = self.consts.get(m.group(2))
+                if entry is not None and isinstance(entry[1], int) and not isinstance(entry[1], bool):
+                    return f"[{m.group(1)};{entry[1]}]"
+                return m.group(0)
+
+            t = self.CONST_LEN_RE.sub(repl, t)
+        return t
+
+    def _eval_const(self, e):
+        """Evaluate a const expression. Raises KeyError(name) for an unknown name."""
+        if isinstance(e, A.IntLit):
+            return e.value
+        if isinstance(e, A.FloatLit):
+            return e.value
+        if isinstance(e, A.BoolLit):
+            return e.value
+        if isinstance(e, A.CharLit):
+            return e.value
+        if isinstance(e, A.Unary):
+            v = self._eval_const(e.expr)
+            if e.op == "-":
+                return -v
+            if e.op == "!":
+                return not v
+            raise CompileError(f"unsupported operator `{e.op}` in a const expression", span=e.span)
+        if isinstance(e, A.Cast):
+            v = self._eval_const(e.expr)
+            if e.ty == "f64":
+                return float(v)
+            if e.ty == "i64":
+                return int(v)
+            return v
+        if isinstance(e, A.Binary):
+            a = self._eval_const(e.left)
+            b = self._eval_const(e.right)
+            op = e.op
+            try:
+                if op == "+":
+                    return a + b
+                if op == "-":
+                    return a - b
+                if op == "*":
+                    return a * b
+                if op == "/":
+                    if isinstance(a, int) and isinstance(b, int):
+                        return int(a / b)
+                    return a / b
+                if op == "%":
+                    if isinstance(a, int) and isinstance(b, int):
+                        return a - int(a / b) * b
+                    return a % b
+            except ZeroDivisionError:
+                raise CompileError("this const expression divides by zero", span=e.span)
+            raise CompileError(f"unsupported operator `{op}` in a const expression", span=e.span)
+        if isinstance(e, A.Ident):
+            if e.name in self.consts:
+                return self.consts[e.name][1]
+            raise KeyError(e.name)
+        raise CompileError(
+            "this const expression is not supported in this compiler "
+            "(only literals, other consts, and arithmetic on them)",
+            span=getattr(e, "span", None))
+
+    def _const_type_ok(self, ty, value):
+        if ty == "f64":
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+        if ty == "i64":
+            return isinstance(value, int) and not isinstance(value, bool)
+        if ty == "bool":
+            return isinstance(value, bool)
+        if ty == "char":
+            return isinstance(value, str)
+        return True
+
+    def _collect_consts(self):
+        self.consts = {}
+        self.statics = {}
+        pending = [it for it in self.program.items if isinstance(it, A.ConstDecl)]
+        progress = True
+        while pending and progress:
+            progress = False
+            rest = []
+            for item in pending:
+                try:
+                    val = self._eval_const(item.expr)
+                except KeyError:
+                    rest.append(item)
+                    continue
+                except CompileError as e:
+                    self.errors.append(e)
+                    continue
+                ty = self.norm_type(item.ty)
+                if not self._const_type_ok(ty, val):
+                    self.errors.append(CompileError(
+                        "mismatched types", code="E0308", span=item.span,
+                        labels=[Label(item.span, f"expected `{ty}`, found a different constant type", True)]))
+                    continue
+                if ty == "f64":
+                    val = float(val)
+                try:
+                    if item.name in self.consts or item.name in self.statics:
+                        self.dup_error(item.name, item.span)
+                    g = self._check_global_name(item.name, item.span)
+                    if not g:
+                        continue
+                except CompileError as e:
+                    self.errors.append(e)
+                    continue
+                self.consts[item.name] = (ty, val)
+                item.ty = ty
+                item.evaluated = val
+                progress = True
+            pending = rest
+        for item in pending:
+            try:
+                self._eval_const(item.expr)
+            except KeyError as e:
+                self.errors.append(CompileError(
+                    f"cannot find value `{e.args[0]}` in this scope", code="E0425",
+                    span=item.span, labels=[Label(item.span, "not found in this scope", True)]))
+            except CompileError as e:
+                self.errors.append(e)
+        for item in self.program.items:
+            if not isinstance(item, A.StaticDecl):
+                continue
+            try:
+                if item.name in self.consts or item.name in self.statics:
+                    self.dup_error(item.name, item.span)
+                g = self._check_global_name(item.name, item.span)
+                if not g:
+                    continue
+                ty = self.norm_type(item.ty)
+                item.ty = ty
+                self.statics[item.name] = (ty, item.mutable, item.expr, item.span)
+            except CompileError as e:
+                self.errors.append(e)
+
+    def _check_global_name(self, name, span):
+        if name in self.fns or name in self.structs or name in self.enums:
+            self.errors.append(CompileError(
+                f"the name `{name}` is defined multiple times", code="E0428", span=span,
+                labels=[Label(span, f"`{name}` already exists in this scope", True)]))
+            return False
+        return True
+
+    def _normalize_types(self):
+        def norm_fn(fn):
+            fn.ret = self.norm_type(fn.ret)
+            for p in fn.params:
+                p.ty = self.norm_type(p.ty)
+
+        for item in self.program.items:
+            if isinstance(item, A.FnDecl):
+                norm_fn(item)
+            elif isinstance(item, A.StructDecl):
+                item.fields = [(f, self.norm_type(t)) for f, t in item.fields]
+            elif isinstance(item, A.EnumDecl):
+                item.variants = [
+                    (v, ([self.norm_type(t) for t in fts] if fts is not None else None))
+                    for v, fts in item.variants]
+            elif isinstance(item, (A.ImplBlock, A.TraitDecl)):
+                for m in item.methods:
+                    norm_fn(m)
+            elif isinstance(item, (A.ConstDecl, A.StaticDecl)):
+                item.ty = self.norm_type(item.ty)
+
+    def _check_statics(self):
+        for name, (ty, mutable, expr, span) in self.statics.items():
+            self.scopes = [{}]
+            self.borrows = []
+            self.fn_info = None
+            self.fn_vars = {}
+            self.borrow_target = None
+            self.closure_outer = []
+            self.cur_tbounds = {}
+            self.cur_ret = None
+            try:
+                t = self.check_expr(expr, hint=ty)
+                if not compat(ty, t):
+                    self.type_mismatch(ty, base(t), expr.span)
+            except CompileError as e:
+                self.errors.append(e)
+
+    # ------------------------------------------------------------- traits
     def _collect_traits_guarded(self):
         # traits are a pre-pass (bounds and impls may refer to them); guard each
         try:
@@ -427,6 +626,22 @@ class CollectMixin:
             return
         if pat.startswith("&"):
             self.unify(base(pat), base(act), tmap, tnames, span)
+            return
+        ps = slice_elem(pat)
+        if ps is not None:
+            aa = base(act)
+            as_ = slice_elem(aa)
+            if as_ is not None:
+                self.unify(ps, as_, tmap, tnames, span)
+                return
+            ap = array_parts(aa)
+            if ap is not None:
+                self.unify(ps, ap[0], tmap, tnames, span)
+                return
+            if aa.startswith("Vec<") and aa.endswith(">"):
+                self.unify(ps, aa[4:-1], tmap, tnames, span)
+                return
+            self.type_mismatch(base(pat), aa, span)
             return
         if is_tuple(pat) or is_tuple(act):
             pe, ae = tuple_elems(pat) if is_tuple(pat) else None, tuple_elems(act) if is_tuple(act) else None

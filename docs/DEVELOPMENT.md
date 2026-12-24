@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 140 tests, ~1.5 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 144 tests, ~2 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -53,8 +53,10 @@ examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_im
                      bench_string)
                      plus intentional failure cases: ownership_fail.rs (E0382), borrow_fail.rs
                      (E0502), multi_error.rs (three E0308s)
-tests/               unittest suite (examples, every error code branch, CLI behaviour;
+tests/               unittest suite (examples, every error code branch, CLI behaviour,
+                     unmodified corpus programs checked against rustc output;
                      test_checker_units.py: pure type/format helpers + mixin layout)
+corpus/              real-world Rust kept unmodified (Benchmarks Game programs) + provenance
 benchmarks/bench.py  real measurement harness (median of 5)
 docs/                this file
 ```
@@ -267,10 +269,25 @@ Worked recipe — the same order every time:
 Language / checker:
 
 - Slicing is by value: `v[a..b]` / `&v[..]` return a new `Vec<T>` and
-  `&s[a..b]` returns a `str` (no `&[T]` / `str` views, no lifetimes). String
-  slice indices count characters, not UTF-8 bytes. `vec[i]` reads/writes and
-  slices go through `_rp_index` / `_rp_set_index` / `_rp_slice` /
-  `_rp_slice_str` and panic with Rust-ish messages when out of bounds.
+  `&s[a..b]` returns a `str` (slices cannot be produced by slicing expressions;
+  there are no lifetime checks). String slice indices count characters, not UTF-8
+  bytes. Non-slicing references to slices do exist: `&[T]` / `&mut [T]` types
+  (arrays and `Vec<T>` coerce to them at bindings/arguments), with indexing,
+  `len`, `is_empty`, `iter`, `iter_mut`, `split_at_mut`. `vec[i]` reads/writes and
+  slices go through `_rp_index` / `_rp_set_index` / `_rp_slice` / `_rp_slice_str`
+  and panic with Rust-ish messages when out of bounds.
+- `&mut &mut T` is a real one-element box at runtime (`*r = v` writes `r[0]`),
+  and `&mut r` call arguments are written back from the box after the call.
+  A plain `&mut i64` / `&mut f64` is still an alias, so `*r = 1` on a scalar
+  reference is rejected by the checker ("only supported through a `&mut &mut T`").
+- Lifetimes (`<'a>`, `&'a mut T`, `'static`) are lexed, parsed and erased; there is
+  no lifetime checking. Integer width names (`usize`, `i32`, `u8`, …) are aliases
+  for `i64`, `f32` for `f64`. `const` items are literals/arithmetic over literals
+  and other consts; `static` items are initialised at module load. Array *types*
+  accept a const name as length (`[T; N_BODIES]`); `[value; n]` repeat counts
+  still must be integer literals.
+- Compound assignment (`+= -= *= /= %=`) is lowered like the corresponding binary
+  operator (`i64` goes through `_rp_iadd` etc., so overflow checks apply).
 - Borrow checking is NLL-lite, not full NLL: liveness is approximated per
   block by the last statement that mentions the holder's name (shadowing or a
   macro/closure reference over-approximates; a borrow hidden in a struct field
@@ -331,10 +348,9 @@ Language / checker:
   `Box<dyn Trait>` or UFCS (`Trait::method`) disambiguation — two traits with
   the same method name on one type is E0034. Inherent methods shadow trait
   methods. At runtime impl methods become `_rp_t...` class attributes.
-- No lifetimes, no `mod`, no slice views: arrays exist as `[T; N]` values but cannot be
-  sliced or coerced to `&[T]`, and `[value; n]` requires a literal count and a `Copy`
-  element type (no const generics/const items). Slicing `Vec`/`String` copies (see the
-  slicing bullet). `as` only covers the `i64`/`f64`/`bool`/`char` table (E0054/E0605).
+- No lifetime checking, no `mod`, no slice views produced by slicing: arrays exist as
+  `[T; N]` values and `&[T]`/`&mut [T]` alias an array/`Vec` directly (they cannot be
+  sliced into new views; `v[a..b]` copies). `as` only covers the `i64`/`f64`/`bool`/`char` table (E0054/E0605).
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
@@ -353,7 +369,11 @@ Language / checker:
   `#[deny]`/`#[warn]`/`#[forbid]` are not attributes this compiler recognizes (error). `Debug` output is
   the always-generated `__repr__`. Warnings are only the five built-in lints; `unused_mut`
   is tracked via `Var.mut_used`, `unused_variables` skips `_`-prefixed names and `self`.
-- Mini-std: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec`; `max`/`min`
+- Mini-std: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec` can be imported
+  (plus path-called builtins: `std::mem::replace`, `std::env::args_os` →
+  `Option<OsString>` with `.nth(i)`, `OsString::into_string()` → `Result<String, OsString>`,
+  `String::parse()` → `Result<i64, String>`, `Option::and_then`, `Result::ok`, iterator
+  `clone()`). `args_os()` index 0 is the generated script path, like argv[0]; `max`/`min`
   take two values of the same orderable type (`i64`/`f64`/`char`/`str`/`String`),
   `Vec::from` only accepts another `Vec` (deep copy). `assert!` / `assert_eq!` / `assert_ne!`
   take either no message or a string-literal message with format args. The built-in
@@ -473,6 +493,20 @@ with overflow checks and release wrapping, `as` casts, compiler warnings with wo
 | 25 ✅ | Arrays + macro fill-in | `[T; N]` types (nested), `ArrayLit` `[a, b]` / `[v; n]` (Copy + literal count), indexing/assignment, `len/is_empty/iter/into_iter/clone`, `for x in arr`, E0277 repeat bound, E0435 non-const count; `matches!(expr, pat)` (E0061 arity, pattern type checks); `assert_ne!`, `eprintln!`, `eprint!` | `examples/arrays.rs`; `test_array_errors_and_runtime_bounds`, `test_matches_macro`, `test_assert_ne_assert_msg_and_eprintln` |
 | 26 ✅ | `Copy` derive semantics | parser `Copy` ⇒ `Clone`; `_validate_derives` E0204; `_is_copy_deep` arrays; codegen `_rp_copy` marker, `CodeGen.needs_cp`/`gen_typed_value`, runtime `_rp_cp`; copies at let/assign/args/returns/struct fields/array+vec elements/pattern+for bindings/by-value method receivers | `examples/copy_semantics.rs` proves mutating a copy never changes the original (structs, enums, arrays, functions, loops) |
 | 27 ✅ | Tests, docs, bench | new examples + tests (140 total), README/DEVELOPMENT/cheatsheet refresh, benchmark re-run | `unittest` green; bench table updated from real numbers |
+
+### v0.6.0 — Real-world Rust (in progress)
+
+Direction: stop growing the subset from our own wish list; take unmodified programs
+from outside the repo and make them compile and match `rustc` byte-for-byte.
+
+- `corpus/benchmarks-game/nbody.rs` (Benchmarks Game n-body, Rust #1, unmodified):
+  compiles and matches `rustc 1.98.1` output for default / `5000` / invalid arg.
+  Added along the way: `const`/`static`, numeric width aliases, erased lifetimes,
+  `&[T]`/`&mut [T]` slice references, `&mut &mut T` box + write-back + `*r = v`,
+  `std::mem::replace`, `std::env::args_os()` chain, `split_at_mut`, `iter_mut`,
+  iterator `clone()`, `f64` methods, compound assignment, `break`/`return` as
+  expressions, lexer `+=` tokens.
+- Next corpus guests: `fannkuch-redux`, `spectral-norm`, `binary-trees` (needs `Box`).
 
 ## 7. Testing & benchmarks
 

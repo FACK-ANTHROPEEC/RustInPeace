@@ -29,7 +29,7 @@ end of the block that created it.
 from .checker_types import (  # re-exported for codegen and callers
     BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, Var, _py_ident, array_parts, base, compat,
     count_placeholders, fn_type_parts, is_array, is_copy, is_fn_type, is_tuple, mentions_typevar,
-    norm_unknown, parse_format, split_args, subst_type, trait_attr, tuple_elems,
+    norm_unknown, parse_format, slice_elem, split_args, subst_type, trait_attr, tuple_elems,
     type_head, unknown,
 )
 from .diagnostics import CompileError, Label, Warning
@@ -65,6 +65,8 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.iter_items = {}       # type name -> Item type for `impl Iterator for Type`
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.uses = {}             # local name -> full path tuple (mini-std imports)
+        self.consts = {}           # const name -> (type, evaluated value)
+        self.statics = {}          # static name -> (type, mutable, expr, span)
         self.cur_tbounds = {}      # type param name -> [bound] in the fn being checked
         self.cur_ret = None        # resolved return type of the fn being checked
         self.fn_info = None
@@ -78,7 +80,10 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
 
     def check(self):
         self._collect_traits_guarded()
+        self._collect_consts()
+        self._normalize_types()
         self.collect()
+        self._check_statics()
         for fn in list(self.fns.values()):
             self._check_one(fn)
         for fn in list(self.methods.values()):

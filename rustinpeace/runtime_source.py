@@ -11,6 +11,7 @@ RUNTIME = r'''
 import sys as _rp_sys
 import copy as _rp_copy
 import os as _rp_os
+import math as _rp_math
 
 
 class _RpSome:
@@ -140,6 +141,8 @@ def _rp_to_string(x):
 
 
 def _rp_clone(x):
+    if isinstance(x, _RpIterBase) or hasattr(x, "__next__"):
+        return _rp_iter_clone(x)
     return _rp_copy.deepcopy(x)
 
 
@@ -332,13 +335,88 @@ class _RpIterBase:
 
 
 class _RpListIter(_RpIterBase):
-    __slots__ = ("_it",)
+    __slots__ = ("_seq", "_i")
 
     def __init__(self, seq):
-        self._it = iter(seq)
+        self._seq = seq if isinstance(seq, (list, tuple)) else list(seq)
+        self._i = 0
 
     def __next__(self):
-        return next(self._it)
+        if self._i >= len(self._seq):
+            raise StopIteration
+        v = self._seq[self._i]
+        self._i += 1
+        return v
+
+
+def _rp_iter_clone(it):
+    if isinstance(it, _RpListIter):
+        new = _RpListIter.__new__(_RpListIter)
+        new._seq = it._seq
+        new._i = it._i
+        return new
+    raise TypeError("this iterator cannot be cloned in this compiler")
+
+
+class _RpArgsOs:
+    __slots__ = ("_args",)
+
+    def __init__(self, args):
+        self._args = list(args)
+
+
+def _rp_args_os():
+    # like Rust's args_os(): index 0 is the program name, 1.. are user arguments
+    return _RpArgsOs(_rp_sys.argv)
+
+
+def _rp_nth(it, i, loc=None):
+    if isinstance(it, _RpArgsOs):
+        if 0 <= i < len(it._args):
+            return _RpSome(it._args[i])
+        return None
+    raise TypeError("nth is only implemented for std::env::args_os() in this compiler")
+
+
+def _rp_into_string(x):
+    return _RpOk(x)
+
+
+def _rp_result_ok(r):
+    if isinstance(r, _RpOk):
+        return _RpSome(r.value)
+    return None
+
+
+def _rp_and_then(opt, f):
+    if opt is None:
+        return None
+    return f(opt.value)
+
+
+def _rp_fsqrt(x):
+    return _rp_math.sqrt(x) if x >= 0 else float("nan")
+
+
+def _rp_fabs(x):
+    return abs(x)
+
+
+def _rp_fpowi(x, n):
+    return x ** int(n)
+
+
+def _rp_mem_replace(ref_box, new):
+    old = ref_box[0]
+    ref_box[0] = new
+    return old
+
+
+def _rp_split_at_mut(v, i, loc=None):
+    n = len(v)
+    if i < 0 or i > n:
+        _rp_panic("mid > len", loc)
+    return (list(v[:i]), list(v[i:]))
 
 
 class _RpChars(_RpIterBase):

@@ -82,6 +82,22 @@ def array_parts(t):
     return None
 
 
+def slice_elem(t):
+    """`[i64]` -> 'i64'; None if `t` is not an unsized slice type."""
+    if not (t.startswith("[") and t.endswith("]")):
+        return None
+    inner = t[1:-1]
+    depth = 0
+    for ch in inner:
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return None
+    return inner.strip()
+
+
 def is_array(t):
     return array_parts(t) is not None
 
@@ -187,6 +203,21 @@ def compat(expected, actual):
         return True
     if e in ("str", "String") and a in ("str", "String"):
         return True
+    # unsized slices: `&[T]` / `&mut [T]` (references already stripped by base).
+    # Arrays, Vec<T> and other slices coerce to `[T]`; slices never coerce back.
+    se = slice_elem(e)
+    if se is not None:
+        sa = slice_elem(a)
+        if sa is not None:
+            return compat(se, sa)
+        ap = array_parts(a)
+        if ap is not None:
+            return compat(se, ap[0])
+        if a.startswith("Vec<") and a.endswith(">"):
+            return compat(se, a[4:-1])
+        if se in ("char", "str") and a in ("String", "str"):
+            return True
+        return False
     if is_tuple(e) and is_tuple(a):
         ee, aa = tuple_elems(e), tuple_elems(a)
         return len(ee) == len(aa) and all(compat(x, y) for x, y in zip(ee, aa))

@@ -55,6 +55,25 @@ We compile 100x faster because we're not doing very much. Pick your battles.
 Since v0.5.0 every `i64` `+ - *` goes through an overflow-checked runtime helper (just like
 Rust's dev profile), so fib and tight loops got measurably slower. We consider that a feature.
 
+## Real Rust, not our own examples
+
+`corpus/` holds real programs **nobody wrote for this compiler**, kept unmodified, and
+checked against `rustc` byte-for-byte. First guest: the Benchmarks Game's
+**n-body** (Rust #1, by the Rust Project Developers / TeXitoi).
+
+```
+$ python -m rustinpeace run corpus/benchmarks-game/nbody.rs
+-0.169075164
+-0.169087605
+$ ./nbody.rust_run            # same source, built by rustc 1.98.1
+-0.169075164
+-0.169087605
+```
+
+It needed `const`/`static` items, `&[T]`/`&mut [T]` slices, `&mut &mut T` indirection,
+`std::mem::replace`, `std::env::args_os()`, iterator `clone()`, `f64::sqrt`, compound
+assignment and `break` in expression position. See `corpus/README.md` for the wall list.
+
 ```
 $ python -m rustinpeace run examples/fib.rs
    Compiling fib v0.1.0
@@ -81,7 +100,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 140 tests, all passing (slowly)
+python -m unittest discover -s tests           # 144 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -185,7 +204,16 @@ block / `if` / `if let` / `match` in any value position (arguments, operators, `
 arrays / custom `Iterator` types ·
 `for (i, x) in v.iter().enumerate()` tuple destructuring (also `_` targets) ·
 `return` and tail expressions · `?` operator in functions returning `Result` or `Option` ·
-operators `+ - * / % == != < > <= >= && || !` ·
+operators `+ - * / % == != < > <= >= && || !` · compound assignment `+= -= *= /= %=`
+(routed through the same i64 overflow helpers) · `const` and `static` items (compile-time
+integer/float const expressions; consts usable as array lengths like `[Planet; N_BODIES]`) ·
+integer widths `usize` / `isize` / `i32` … aliased to `i64`, `f32` to `f64` ·
+lifetime parameters (`fn f<'a, T>(r: &'a mut [T])`) parsed and erased (no lifetime checking) ·
+`&[T]` / `&mut [T]` slice references (arrays and `Vec` coerce to them): indexing through the
+reference, `len`, `is_empty`, `iter`, `iter_mut`, `split_at_mut`, `for x in slice.iter_mut()` ·
+`&mut &mut T` is a real indirection (one-element box + write-back at call sites), so
+`*r = value` and `std::mem::replace(r, value)` work · `break` / `continue` / `return` are
+expressions too (e.g. `None => break` match arms) ·
 true `i64` literals with range checking (`-9223372036854775808..=9223372036854775807`; out-of-range is a
 compile error), overflow checks on `+ - * / % -x` that panic in dev and wrap in `run -O` (release) ·
 `as` casts: `f64`→`i64` (truncate/saturate), `bool`/`char`→`i64`, `i64`→`f64`, identity `bool`/`char`
@@ -197,8 +225,11 @@ nested patterns (`Some(Some(x))`) / or-patterns (`1 | 2`, `A(x) | B(x)`) / `@` b
 fixed-size arrays `[T; N]`: type syntax (nested too), `[a, b, c]`, `[value; n]` (requires `Copy` and a literal count),
 indexing/assignment, `len`, `is_empty`, `iter` / `into_iter`, `clone`, `for x in arr` ·
 tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
-`Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`) ·
-`Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`) ·
+`Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`, `and_then`, `clone`) ·
+`Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`, `ok`, `clone`) ·
+`f64` methods `sqrt`, `abs`, `floor`, `ceil`, `round`, `powi` ·
+`std::env::args_os()` (`.nth(i)` → `Option<OsString>`, `into_string()` → `Result<String, OsString>`) ·
+`std::mem::replace(&mut dst, value)` · iterator `clone()` (copies the current position) ·
 `Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `clone`, indexing) ·
 slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` and `&s[1..3]` on strings
 (slices are copies; single-index reads/writes and slices panic with Rust-ish messages when out of bounds) ·
@@ -243,10 +274,12 @@ multiple diagnostics per run (sorted by line, `aborting due to N previous errors
 inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
-Not supported (a non-exhaustive list, ironically): lifetimes, `mod`, slice *views*
-(slicing copies into a new `Vec`/`str`, and string indices count chars, not UTF-8
-bytes; arrays cannot be sliced or turned into `&[T]`), array repeat counts that are not integer literals
-(`[0; N]` with a `const` is out — only `[0; 5]`), `let-else`, refutable `let` patterns, struct update
+Not supported (a non-exhaustive list, ironically): lifetime *checking* (lifetimes are parsed
+and erased), `mod`, slice *views* (slicing copies into a new `Vec`/`str`; `&[T]`/`&mut [T]`
+references alias the original array/Vec but cannot be produced by slicing or from arrays with
+`&arr[a..b]`), array repeat counts that are not integer literals
+(`[0; N]` with a `const` is out — only `[0; 5]`; the *type* `[T; N]` does accept a `const`),
+`let-else`, refutable `let` patterns, struct update
 syntax, positional index arguments (`{0}`), casts outside the i64/f64/bool/char table, and any macro
 that isn't one of the eleven above.
 `?` only keeps compatible error types (no `From`). `matches!` takes patterns only (no guards, as in std).
@@ -285,8 +318,13 @@ Iterator chains are lazy pull-based Python iterators (`_RpListIter`, `_RpMap`, `
 `_RpTake`, `_RpSkip`, `_RpRev`, `_RpEnumerate`); `rev` materializes its input, and `split` still
 returns a `Vec<str>` directly. Closures capture variables by Python reference (a later
 reassignment is visible to an already-created closure; `move` closures are not modelled).
-`parse()` only targets `i64`, and `{:?}` prints a `char` like a short string. There is no
-full stdlib; the mini-std is three paths and vibes. `mod` still does not exist.
+`&mut &mut T` parameters are boxed and written back after the call; assignment through a
+plain `&mut i64` / `&mut f64` (a pointer to a scalar) is not supported because scalars are
+immutable Python values. `const` items are compile-time literals only (no `const fn`), and
+`static` items are initialised once at module load. Numeric width aliases mean `x: i32` and
+`x: i64` are the same type. `parse()` only targets `i64`, and `{:?}` prints a `char` like a
+short string. There is no full stdlib; the mini-std is a handful of paths and vibes.
+`mod` still does not exist.
 
 `#[derive(Copy)]` gives real value semantics at the boundaries that matter: bindings, arguments,
 returns, struct-literal fields, array/`vec!` elements and pattern/`for` bindings are copied with

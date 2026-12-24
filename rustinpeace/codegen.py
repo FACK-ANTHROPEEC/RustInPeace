@@ -59,6 +59,9 @@ class CodeGen:
         self.copy_types = {it.name for it in program.items
                            if isinstance(it, (A.StructDecl, A.EnumDecl))
                            and "Copy" in (getattr(it, "derives", []) or [])}
+        self.consts = {it.name: getattr(it, "evaluated", 0) for it in program.items
+                       if isinstance(it, A.ConstDecl)}
+        self.static_py = {}
 
     def needs_cp(self, t):
         """Does this static type contain a user type that derives `Copy`?"""
@@ -152,6 +155,13 @@ class CodeGen:
                     self.gen_trait_impl(item)
                 else:
                     self.gen_impl(item)
+        self.scopes = [{}]
+        for item in self.program.items:
+            if isinstance(item, A.StaticDecl):
+                self.static_py[item.name] = self.declare(item.name)
+        for item in self.program.items:
+            if isinstance(item, A.StaticDecl):
+                self.emit(f"{self.static_py[item.name]} = {self.gen_typed_value(item.expr, item.ty)}")
         for item in self.program.items:
             if isinstance(item, A.FnDecl):
                 self.gen_fn(item)
@@ -370,6 +380,8 @@ class CodeGen:
             if block.tail is not None:
                 if target is None:
                     self.gen_expr_stmt(block.tail)
+                elif isinstance(block.tail, (A.Break, A.Continue, A.Return)):
+                    self.gen_stmt(block.tail)
                 else:
                     val = self.gen_expr(block.tail)
                     if self.needs_cp(getattr(block.tail, "ty", "")):
@@ -382,6 +394,9 @@ class CodeGen:
 
     def gen_tail_return(self, expr):
         ret = self.ret_stack[-1]
+        if isinstance(expr, (A.Break, A.Continue, A.Return)):
+            self.gen_stmt(expr)
+            return
         if ret == "()":
             self.gen_expr_stmt(expr)
             return
@@ -470,16 +485,41 @@ class CodeGen:
         self.ind += 1
         self.emit("break")
         self.ind -= 1
-        for name, acc in binds:
+        for name, acc, bty in binds:
             pyn = self.declare(name)
-            self.emit(f"{pyn} = _rp_cp({acc})")
+            self.emit(f"{pyn} = {self._bind_rhs(acc, bty)}")
         self.gen_block(s.body, "void")
         self.ind -= 1
         self.pop_scope()
 
     def gen_expr_stmt(self, e):
+        if isinstance(e, A.Assign) and getattr(e, "op", None):
+            old = self.gen_expr(e.place)
+            rhs = self.gen_expr(e.value)
+            lt = base(getattr(e.place, "ty", ""))
+            if lt == "i64":
+                helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
+                          "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
+                val = f"{helper}({old}, {rhs}, {self.loc(e)})"
+            else:
+                val = f"({old} {e.op} {rhs})"
+            if isinstance(e.place, A.Index):
+                recv = self.gen_expr(e.place.recv)
+                idx = self.gen_expr(e.place.index)
+                self.emit(f"_rp_set_index({recv}, {idx}, {val}, {self.loc(e.place)})")
+            else:
+                self.emit(f"{self.gen_place(e.place)} = {val}")
+            return
         if isinstance(e, A.Assign):
             val = self.gen_typed_value(e.value)
+            if isinstance(e.place, A.Unary) and e.place.op == "*" and isinstance(e.place.expr, A.Ident):
+                inner = e.place.expr
+                if getattr(inner, "ty", "").startswith("&mut &mut "):
+                    self.emit(f"{self.lookup(inner.name)}[0] = {val}")
+                    return
+                raise CompileError(
+                    "assignment through `&mut` is only supported through a `&mut &mut T` in this compiler",
+                    span=e.span)
             if isinstance(e.place, A.Index):
                 recv = self.gen_expr(e.place.recv)
                 idx = self.gen_expr(e.place.index)
@@ -493,6 +533,8 @@ class CodeGen:
             self.gen_match(e, None)
         elif isinstance(e, A.BlockExpr):
             self.gen_block(e.block, "void")
+        elif isinstance(e, (A.Return, A.Break, A.Continue)):
+            self.gen_stmt(e)
         elif (isinstance(e, A.MethodCall) and getattr(e, "call_kind", None) != "method"
               and (e.name == "push_str" or getattr(e, "call_kind", None) == "str_push")):
             self.gen_push_str_stmt(e)
@@ -569,9 +611,9 @@ class CodeGen:
             self.emit(f"if {cond}:")
             self.ind += 1
             self.push_scope()
-            for name, acc in binds:
+            for name, acc, bty in binds:
                 pyn = self.declare(name)
-                self.emit(f"{pyn} = _rp_cp({acc})")
+                self.emit(f"{pyn} = {self._bind_rhs(acc, bty)}")
             self._gen_branch(e.then, target)
             self.pop_scope()
             self.ind -= 1
@@ -614,7 +656,7 @@ class CodeGen:
                 # can live in the same `if cond and guard:` as the pattern
                 self.push_scope()
                 try:
-                    for name, acc in binds:
+                    for name, acc, _bty in binds:
                         self.scopes[-1][name] = acc
                     g = self.gen_expr(arm.guard)
                 finally:
@@ -627,13 +669,15 @@ class CodeGen:
             self.push_scope()
             start = len(self.lines)
             try:
-                for name, acc in binds:
+                for name, acc, bty in binds:
                     pyn = self.declare(name)
-                    self.emit(f"{pyn} = _rp_cp({acc})")
+                    self.emit(f"{pyn} = {self._bind_rhs(acc, bty)}")
                 for st in arm.body.stmts:
                     self.gen_stmt(st)
                 if arm.body.tail is not None:
-                    if target is not None:
+                    if isinstance(arm.body.tail, (A.Break, A.Continue, A.Return)):
+                        self.gen_stmt(arm.body.tail)
+                    elif target is not None:
                         v = self.gen_expr(arm.body.tail)
                         self.emit(f"{target} = {v}")
                     else:
@@ -644,15 +688,20 @@ class CodeGen:
                 self.pop_scope()
             self.ind -= 1
 
+    def _bind_rhs(self, acc, bty):
+        if (bty or "").startswith("&"):
+            return acc
+        return f"_rp_cp({acc})" if self.needs_cp(bty) else acc
+
     def gen_pattern(self, pat, tmp):
-        """Return (python_condition, [(name, accessor_expression), ...])."""
+        """Return (python_condition, [(name, accessor_expression, type), ...])."""
         if isinstance(pat, A.PatWild):
             return "True", []
         if isinstance(pat, A.PatIdent):
-            return "True", [(pat.name, tmp)]
+            return "True", [(pat.name, tmp, getattr(pat, "bound_ty", ""))]
         if isinstance(pat, A.PatAt):
             cond, binds = self.gen_pattern(pat.sub, tmp)
-            return cond, [(pat.name, tmp)] + binds
+            return cond, [(pat.name, tmp, getattr(pat, "bound_ty", ""))] + binds
         if isinstance(pat, A.PatTuple):
             conds, binds = [], []
             for i, sub in enumerate(pat.items):
@@ -717,6 +766,10 @@ class CodeGen:
         if isinstance(e, A.Ident):
             if e.name == "None":
                 return "None"
+            if e.name in self.consts:
+                return repr(self.consts[e.name])
+            if getattr(e, "ty", "").startswith("&mut &mut "):
+                return f"{self.lookup(e.name)}[0]"
             return self.lookup(e.name)
         if isinstance(e, A.Path):
             parts = e.parts
@@ -734,6 +787,8 @@ class CodeGen:
                 return f"(-{inner})"
             if e.op == "!":
                 return f"(not {inner})"
+            if e.op == "&mut" and getattr(e, "ty", "").startswith("&mut &mut "):
+                return f"[{inner}]"
             if e.op in ("&", "&mut", "*"):
                 return inner
             raise CompileError(f"internal codegen error: unary `{e.op}`")
@@ -898,11 +953,50 @@ class CodeGen:
                 return f"_rp_imod({left}, {right}, {loc})"
         return f"({left} {op} {right})"
 
+    def _gen_args(self, arg_nodes):
+        """Generate call arguments. A `&mut x` argument where `x` is itself a
+        reference (`&mut &mut [T]`) is passed in a one-element box, and the
+        caller's variable is written back from the box after the call."""
+        exprs = []
+        writebacks = []
+        for a in arg_nodes:
+            if (isinstance(a, A.Unary) and a.op == "&mut"
+                    and getattr(a, "ty", "").startswith("&mut &mut ")
+                    and isinstance(a.expr, A.Ident)):
+                var = a.expr.name
+                box = self.fresh("box")
+                self.emit(f"{box} = [{self.lookup(var)}]")
+                exprs.append(box)
+                writebacks.append((var, box))
+            else:
+                exprs.append(self.gen_typed_value(a))
+        return ", ".join(exprs), writebacks
+
+    def _apply_writebacks(self, call, writebacks):
+        if not writebacks:
+            return call
+        res = self.fresh("res")
+        parts = [f"({res} := {call})"]
+        for var, box in writebacks:
+            parts.append(f"({self.lookup(var)} := {box}[0])")
+        parts.append(res)
+        return "(" + ", ".join(parts) + ")[-1]"
+
     def gen_call(self, e):
         kind = getattr(e, "call_kind", None)
-        args = ", ".join(self.gen_typed_value(a) for a in e.args)
         if kind == "fn":
-            return f"{self.fn_py[e.callee.name]}({args})"
+            args_s, wb = self._gen_args(e.args)
+            return self._apply_writebacks(f"{self.fn_py[e.callee.name]}({args_s})", wb)
+        if kind == "args_os":
+            return "_rp_args_os()"
+        if kind == "mem_replace":
+            a0 = e.args[0]
+            if isinstance(a0, A.Ident) and getattr(a0, "ty", "").startswith("&mut &mut "):
+                box = self.lookup(a0.name)
+            else:
+                box = self.gen_expr(a0)
+            return f"_rp_mem_replace({box}, {self.gen_typed_value(e.args[1])})"
+        args = ", ".join(self.gen_typed_value(a) for a in e.args)
         if kind == "some":
             return f"_RpSome({args})"
         if kind == "ok":
@@ -962,6 +1056,18 @@ class CodeGen:
             return f"_rp_chars({rcv()})"
         if name in ("iter", "into_iter"):
             return f"_rp_iter({rcv()})"
+        if name in ("iter", "into_iter", "iter_mut"):
+            return f"_rp_iter({rcv()})"
+        if name == "split_at_mut":
+            return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
+        if name == "and_then":
+            return f"_rp_and_then({rcv()}, {args})"
+        if name == "ok":
+            return f"_rp_result_ok({rcv()})"
+        if name == "into_string":
+            return f"_rp_into_string({rcv()})"
+        if name == "nth":
+            return f"_rp_nth({rcv()}, {args}, {self.loc(e)})"
         if name == "next":
             return f"_rp_next({rcv()}, {self.loc(e)})"
         if name == "unwrap":
@@ -981,6 +1087,18 @@ class CodeGen:
         if name == "push_str" or getattr(e, "call_kind", None) == "str_push":
             target = self.gen_place(e.recv)
             return f"({target} + {args})"
+        if name == "sqrt":
+            return f"_rp_fsqrt({rcv()})"
+        if name == "abs":
+            return f"_rp_fabs({rcv()})"
+        if name == "floor":
+            return f"_rp_math.floor({rcv()})"
+        if name == "ceil":
+            return f"_rp_math.ceil({rcv()})"
+        if name == "round":
+            return f"round({rcv()})"
+        if name == "powi":
+            return f"_rp_fpowi({rcv()}, {args})"
         if name == "trim":
             return f"{rcv()}.strip()"
         if name == "to_uppercase":

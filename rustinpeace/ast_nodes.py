@@ -214,6 +214,7 @@ class Assign:
     place: object
     value: object
     span: Span = field(default_factory=_default_span)
+    op: Optional[str] = None      # compound assignment: "+", "-", "*", "/", "%"
 
 
 # ------------------------------------------------------------------- patterns
@@ -419,6 +420,25 @@ class UseDecl:
     path: list                 # list[str], e.g. ['std', 'cmp', 'max']
     span: Span = field(default_factory=_default_span)
     alias: Optional[str] = None
+    allows: list = field(default_factory=list)
+
+
+@dataclass
+class ConstDecl:
+    name: str
+    ty: str
+    expr: object
+    span: Span = field(default_factory=_default_span)
+    allows: list = field(default_factory=list)
+
+
+@dataclass
+class StaticDecl:
+    name: str
+    ty: str
+    expr: object
+    mutable: bool = False
+    span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
 
 

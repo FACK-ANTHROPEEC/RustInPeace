@@ -215,6 +215,54 @@ class ExamplesRunTest(unittest.TestCase):
         ])
 
 
+class CorpusBenchmarksGameTest(unittest.TestCase):
+    """Unmodified real-world Rust: the benchmarks game's n-body (Rust #1).
+
+    Source: https://benchmarksgame-team.pages.debian.net/benchmarksgame/program/nbody-rust-1.html
+    Expected stdout is what rustc 1.98.1 produces for the same arguments.
+    """
+
+    def test_nbody_unmodified_default_cycles(self):
+        r = run_cli("run", "corpus/benchmarks-game/nbody.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["-0.169075164", "-0.169087605"])
+
+    def test_nbody_cycles_argument(self):
+        r = run_cli("run", "corpus/benchmarks-game/nbody.rs", "5000")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["-0.169075164", "-0.169020000"])
+
+    def test_nbody_non_numeric_arg_falls_back(self):
+        r = run_cli("run", "corpus/benchmarks-game/nbody.rs", "not-a-number")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["-0.169075164", "-0.169087605"])
+
+    def test_compound_assignment_overflow_checks(self):
+        import tempfile, os
+        src = (
+            "fn main() {\n"
+            "    let mut x: i64 = 9223372036854775807;\n"
+            "    x += 1;\n"
+            "    println!(\"{}\", x);\n"
+            "}\n"
+        )
+        fd, path = tempfile.mkstemp(suffix=".rs")
+        try:
+            os.write(fd, src.encode("utf-8"))
+            os.close(fd)
+            r = run_cli("run", path)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("attempt to add with overflow", r.stderr)
+            r2 = run_cli("run", "-O", path)
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            self.assertEqual(r2.stdout.strip(), "-9223372036854775808")
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
         r = run_cli("check", "examples/ownership_fail.rs")

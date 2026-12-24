@@ -4,7 +4,7 @@ from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
     Var, array_parts, base, compat, fn_type_parts, is_fn_type, mentions_typevar, parse_format,
-    split_args, subst_type, type_head, unknown,
+    slice_elem, split_args, subst_type, type_head, unknown,
 )
 
 
@@ -15,6 +15,11 @@ class ExprMixin:
         return t
 
     def _check_expr(self, e, hint=None):
+        if isinstance(e, (A.Break, A.Continue)):
+            return "!"
+        if isinstance(e, A.Return):
+            self.check_return(e)
+            return "!"
         if isinstance(e, A.IntLit):
             if not (-(1 << 63) <= e.value <= (1 << 63) - 1):
                 raise CompileError(
@@ -36,7 +41,7 @@ class ExprMixin:
         if isinstance(e, A.Path):
             return self._check_path(e, hint)
         if isinstance(e, A.Unary):
-            return self._check_unary(e)
+            return self._check_unary(e, hint)
         if isinstance(e, A.Cast):
             return self._check_cast(e)
         if isinstance(e, A.Binary):
@@ -86,6 +91,10 @@ class ExprMixin:
             return var.type
         if e.name == "None":
             return "Option<?>"
+        if e.name in self.consts:
+            return self.consts[e.name][0]
+        if e.name in self.statics:
+            return self.statics[e.name][0]
         if e.name == "self":
             raise CompileError("`self` is only available inside methods", code="E0424", span=e.span)
         raise CompileError(
@@ -119,7 +128,7 @@ class ExprMixin:
             f"cannot find value `{'::'.join(parts)}` in this scope",
             code="E0425", span=e.span)
 
-    def _check_unary(self, e):
+    def _check_unary(self, e, hint=None):
         op = e.op
         if op == "-":
             t = base(self.check_expr(e.expr))
@@ -148,7 +157,7 @@ class ExprMixin:
                 var.used = True
                 self.borrow_shared(inner.name, e.span, holder=self.borrow_target)
                 return "&" + var.type
-            return "&" + base(self.check_expr(inner))
+            return "&" + base(self.check_expr(inner, hint=base(hint) if hint else None))
         if op == "&mut":
             inner = e.expr
             if isinstance(inner, A.Ident):
@@ -159,7 +168,7 @@ class ExprMixin:
                 var.used = True
                 self.borrow_mut(inner.name, e.span, holder=self.borrow_target)
                 return "&mut " + var.type
-            return "&mut " + base(self.check_expr(inner))
+            return "&mut " + base(self.check_expr(inner, hint=base(hint) if hint else None))
         raise CompileError(f"unsupported unary operator `{op}`")
 
     def _check_cast(self, e):
@@ -280,8 +289,13 @@ class ExprMixin:
             if it != "i64":
                 self.type_mismatch("i64", it, e.index.span)
             return ap[0]
+        sl = slice_elem(rt)
+        if sl is not None:
+            if it != "i64":
+                self.type_mismatch("i64", it, e.index.span)
+            return sl
         raise CompileError(
-            f"type `{rt}` cannot be indexed (only `Vec<T>` and arrays support indexing in this compiler)",
+            f"type `{rt}` cannot be indexed (only `Vec<T>`, arrays and slices support indexing in this compiler)",
             span=e.span)
 
     def _check_closure(self, e, hint=None, params=None):
@@ -716,9 +730,13 @@ class ExprMixin:
             return f"[{base(vt)};{n}]"
         if not e.items:
             if hint is not None:
-                hap = array_parts(base(hint))
+                hb = base(hint)
+                hap = array_parts(hb)
                 if hap is not None:
                     return f"[{hap[0]};0]"
+                hsl = slice_elem(hb)
+                if hsl is not None:
+                    return f"[{hsl};0]"
             raise CompileError(
                 "type annotations needed", code="E0282", span=e.span,
                 labels=[Label(e.span, "cannot infer the element type of an empty array", True)],
@@ -793,13 +811,37 @@ class ExprMixin:
                     labels=[Label(sp, f"expected `{base(first)}`, found `{base(t)}`", True)])
         return first
 
+    def _check_compound_rhs(self, e, target_ty, value):
+        """Check the RHS of a compound assignment (`place op= value`)."""
+        vt = self.check_expr(value)
+        lt, rt = base(target_ty), base(vt)
+        if not ((e.op == "+" and lt in ("String", "str") and rt in ("String", "str"))
+                or (lt == rt and lt in ("i64", "f64"))):
+            self.type_mismatch(lt, rt, value.span)
+        self.move_if_needed(value)
+        return vt
+
     def _check_assign(self, e):
         place, value = e.place, e.value
+        if isinstance(place, A.Unary) and place.op == "*":
+            it = self.check_expr(place.expr)
+            if not it.startswith("&mut "):
+                raise CompileError(
+                    f"cannot assign through `{it}`: expression is not a mutable reference",
+                    code="E0594", span=place.span,
+                    labels=[Label(place.span, "cannot assign to this expression", True)])
+            place.ty = it[5:]
+            vt = self.check_expr(value, hint=place.ty)
+            if not compat(place.ty, vt):
+                self.type_mismatch(place.ty, base(vt), value.span)
+            self.move_if_needed(value)
+            return "()"
         if isinstance(place, A.Ident):
             var = self.lookup(place.name)
             if var is None:
                 raise CompileError(
                     f"cannot find value `{place.name}` in this scope", code="E0425", span=place.span)
+            place.ty = var.type
             if not var.mutable:
                 raise CompileError(
                     f"cannot assign twice to immutable variable `{place.name}`",
@@ -808,6 +850,14 @@ class ExprMixin:
                     help=f"consider changing this to be mutable: `let mut {place.name} = ...`")
             var.mut_used = True
             var.used = True
+            if e.op is not None:
+                prev_target = self.borrow_target
+                self.borrow_target = place.name
+                try:
+                    self._check_compound_rhs(e, var.type, value)
+                finally:
+                    self.borrow_target = prev_target
+                return "()"
             if not self.unsafe_depth:
                 for b in self.borrows:
                     if b.name == place.name:
@@ -841,12 +891,13 @@ class ExprMixin:
             if fty is None:
                 raise CompileError(
                     f"no field `{place.name}` on type `{rt}`", code="E0609", span=place.span)
+            place.ty = fty
             root = place.recv
             while isinstance(root, (A.Field, A.Index)):
                 root = root.recv
             if isinstance(root, A.Ident):
                 v = self.lookup(root.name)
-                if v is not None and not v.mutable:
+                if v is not None and not v.mutable and not v.type.startswith("&mut "):
                     raise CompileError(
                         f"cannot assign to `{root.name}.{place.name}`, as `{root.name}` is not declared as mutable",
                         code="E0594", span=place.span,
@@ -855,6 +906,9 @@ class ExprMixin:
                 if v is not None:
                     v.mut_used = True
                     v.used = True
+            if e.op is not None:
+                self._check_compound_rhs(e, fty, value)
+                return "()"
             vt = self.check_expr(value)
             if not compat(fty, vt):
                 self.type_mismatch(fty, base(vt), value.span)
@@ -874,18 +928,22 @@ class ExprMixin:
                 elem = ap[0]
             if it != "i64":
                 self.type_mismatch("i64", it, place.index.span)
+            place.ty = elem
             root = place.recv
             while isinstance(root, (A.Field, A.Index)):
                 root = root.recv
             if isinstance(root, A.Ident):
                 v = self.lookup(root.name)
-                if v is not None and not v.mutable:
+                if v is not None and not v.mutable and not v.type.startswith("&mut "):
                     raise CompileError(
                         f"cannot borrow `{root.name}` as mutable, as it is not declared as mutable",
                         code="E0596", span=place.span)
                 if v is not None:
                     v.mut_used = True
                     v.used = True
+            if e.op is not None:
+                self._check_compound_rhs(e, elem, value)
+                return "()"
             vt = self.check_expr(value)
             if not compat(elem, vt):
                 self.type_mismatch(elem, base(vt), value.span)

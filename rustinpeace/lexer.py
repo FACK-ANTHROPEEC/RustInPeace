@@ -35,10 +35,13 @@ KEYWORDS = {
     "use": "USE",
     "mod": "MOD",
     "trait": "TRAIT",
+    "const": "CONST",
+    "static": "STATIC",
 }
 
 # longest first
-MULTI = ["..=", "->", "=>", "::", "..", "==", "!=", "<=", ">=", "&&", "||"]
+MULTI = ["..=", "->", "=>", "::", "..", "==", "!=", "<=", ">=", "&&", "||",
+         "+=", "-=", "*=", "/=", "%="]
 SINGLE = set("(){}[],;:+-*/%=<>!&.|?@#")
 
 
@@ -139,6 +142,19 @@ def lex(src: str):
 
         # char literal
         if c == "'":
+            # A lifetime (`'a`, `'static`, `'_`) is an apostrophe + identifier
+            # that is not closed by a matching quote.  Lifetimes are parsed and
+            # then erased by the checker/codegen (this compiler has no lifetime
+            # checking).
+            if i + 1 < n and (src[i + 1].isalpha() or src[i + 1] == "_"):
+                j = i + 1
+                while j < n and (src[j].isalnum() or src[j] == "_"):
+                    j += 1
+                if not (j < n and src[j] == "'"):
+                    text = src[i:j]
+                    advance(j - i)
+                    add("LIFETIME", text, text[1:], sl, sc, line, col)
+                    continue
             advance()
             if i >= n:
                 raise CompileError("unterminated character literal",
