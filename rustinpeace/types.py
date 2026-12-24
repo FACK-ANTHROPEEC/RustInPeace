@@ -510,6 +510,79 @@ def strip_refs(t: Type) -> Type:
     return cur
 
 
+# ------------------------------------------------------------------ String-bridge helpers
+
+
+def is_ref(t: object) -> bool:
+    """Return True if `t` (structured `Type` or string) is a shared or mutable reference."""
+    if isinstance(t, RefType):
+        return True
+    return isinstance(t, str) and t.startswith("&")
+
+
+def is_mut_ref(t: object) -> bool:
+    """Return True if `t` (structured `Type` or string) is a mutable reference (`&mut T`)."""
+    if isinstance(t, RefType):
+        return t.mut
+    return isinstance(t, str) and t.startswith("&mut ")
+
+
+def strip_ref_once(t: str) -> str:
+    """Strip a single outer `&` or `&mut ` layer from a type string."""
+    if t.startswith("&mut "):
+        return t[5:]
+    if t.startswith("&"):
+        return t[1:]
+    return t
+
+
+def strip_all_refs(t: str) -> str:
+    """Strip all outer `&` / `&mut ` layers from a type string."""
+    if not t.startswith("&"):
+        return t
+    try:
+        return format_type(strip_refs(parse_type(t)))
+    except ValueError:
+        cur = t
+        while cur.startswith("&"):
+            cur = strip_ref_once(cur)
+        return cur
+
+
+def unwrap_generic_args(t: str, name: str) -> Optional[tuple[str, ...]]:
+    """If `t` is `name<A, B, ...>` (after stripping outer refs), return formatted args tuple."""
+    try:
+        node = strip_refs(parse_type(t))
+    except ValueError:
+        return None
+    if isinstance(node, NamedType) and node.name == name and node.args:
+        return tuple(format_type(a) for a in node.args)
+    return None
+
+
+def unwrap_generic(t: str, name: str) -> Optional[str]:
+    """If `t` is a single-arg generic `name<T>`, return formatted `T`; else `None`."""
+    args = unwrap_generic_args(t, name)
+    if args is not None and len(args) == 1:
+        return args[0]
+    return None
+
+
+def make_option(inner: str) -> str:
+    """Format `Option<inner>`."""
+    return f"Option<{inner}>"
+
+
+def make_result(ok: str, err: str) -> str:
+    """Format `Result<ok, err>`."""
+    return f"Result<{ok}, {err}>"
+
+
+def make_vec(elem: str) -> str:
+    """Format `Vec<elem>`."""
+    return f"Vec<{elem}>"
+
+
 def free_infer_vars(t: Type) -> set[int]:
     """Collect the IDs of all `InferVar` nodes occurring in `t`."""
     out: set[int] = set()

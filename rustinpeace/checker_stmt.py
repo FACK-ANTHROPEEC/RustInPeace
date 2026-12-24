@@ -295,8 +295,8 @@ class StmtMixin:
                 elem_src = ap[0]
             elif slice_elem(a) is not None:
                 elem_src = slice_elem(a)
-            elif a.startswith("Vec<") and a.endswith(">"):
-                elem_src = a[4:-1]
+            elif _ir.unwrap_generic(a, "Vec") is not None:
+                elem_src = _ir.unwrap_generic(a, "Vec")
             if elem_src is not None:
                 if is_infer_var(hint_se):
                     self.unify_ty(hint_se, elem_src)
@@ -310,10 +310,8 @@ class StmtMixin:
             t = self.resolve_ty(hint)
         else:
             t = self.resolve_ty(norm_unknown(t, hint))
-            defer_infer = any(
-                t.startswith(p) and t.endswith(">")
-                for p in ("Vec<", "HashMap<", "BTreeMap<", "HashSet<")
-            )
+            thead, targs = type_head(t)
+            defer_infer = targs is not None and thead in ("Vec", "HashMap", "BTreeMap", "HashSet")
             if unknown(t) and not defer_infer:
                 shown = s.name if s.pat is None else "(..)"
                 raise CompileError(
@@ -495,12 +493,14 @@ class StmtMixin:
         self.restore_moved(self._merge_snap(entry, after))
 
     def _iter_elem(self, bt, span):
-        if bt.startswith("Vec<") and bt.endswith(">"):
-            return bt[4:-1]
+        vec_elem = _ir.unwrap_generic(bt, "Vec")
+        if vec_elem is not None:
+            return vec_elem
         if bt in ("str", "String"):
             return "str"
-        if bt.startswith("Iter<") and bt.endswith(">"):
-            return bt[5:-1]
+        iter_elem = _ir.unwrap_generic(bt, "Iter")
+        if iter_elem is not None:
+            return iter_elem
         if bt == "Chars":
             return "char"
         ap = array_parts(bt)

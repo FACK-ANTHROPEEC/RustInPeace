@@ -7,8 +7,23 @@ expiry pass that approximates non-lexical lifetimes.
 import dataclasses
 
 from . import ast_nodes as A
+from .cfg import build_cfg, definite_return_check, find_unreachable_blocks, may_move_errors
 from .diagnostics import CompileError, Label
-from .checker_types import Borrow
+from .checker_types import Borrow, _format_compact
+from .types import RefType, parse_type
+
+
+def _ref_info(ty):
+    """Return `(is_mut, inner_ty)` if `ty` is a reference type, else `None`."""
+    if not ty:
+        return None
+    try:
+        parsed = parse_type(ty)
+    except (ValueError, KeyError):
+        return None
+    if isinstance(parsed, RefType):
+        return parsed.mut, _format_compact(parsed.inner)
+    return None
 
 
 class _UsesMap(dict):
@@ -130,12 +145,13 @@ class BorrowMixin:
         if not (isinstance(e, A.Unary) and e.op == "*"):
             return
         inner_ty = ref_ty if ref_ty is not None else (getattr(e.expr, "ty", "") or "")
-        if not inner_ty.startswith("&"):
+        rinfo = _ref_info(inner_ty)
+        if rinfo is None:
             return
-        val_ty = inner_ty[5:] if inner_ty.startswith("&mut ") else inner_ty[1:]
+        is_mut, val_ty = rinfo
         if not val_ty or self.type_is_copy(val_ty):
             return
-        ref_kind = "mutable" if inner_ty.startswith("&mut ") else "shared"
+        ref_kind = "mutable" if is_mut else "shared"
         target = e.expr.name if isinstance(e.expr, A.Ident) else "value"
         raise CompileError(
             f"cannot move out of `*{target}` which is behind a {ref_kind} reference",
@@ -219,9 +235,11 @@ class BorrowMixin:
         recv_ty = getattr(recv, "ty", "") or ""
         # mutation through a `&mut` reference (e.g. `bodies.iter_mut()` where
         # `bodies: &mut [T]`) does not need the binding itself to be `mut`
-        if recv_ty.startswith("&mut "):
-            return
-        if recv_ty.startswith("&"):
+        rinfo = _ref_info(recv_ty)
+        if rinfo is not None:
+            is_mut, _ = rinfo
+            if is_mut:
+                return
             name = recv.name if isinstance(recv, A.Ident) else "value"
             self._shared_ref_mut_error(name, recv.span, code="E0596")
         root = recv
@@ -229,7 +247,8 @@ class BorrowMixin:
             root = root.recv
         if isinstance(root, A.Unary) and root.op == "*":
             inner_ty = getattr(root.expr, "ty", "") or ""
-            if inner_ty.startswith("&") and not inner_ty.startswith("&mut "):
+            iinfo = _ref_info(inner_ty)
+            if iinfo is not None and not iinfo[0]:
                 name = root.expr.name if isinstance(root.expr, A.Ident) else "value"
                 self._shared_ref_mut_error(name, recv.span, code="E0596")
             return
@@ -238,9 +257,10 @@ class BorrowMixin:
             var = self.lookup(name)
             if var is None:
                 return
-            if var.type.startswith("&mut "):
-                return
-            if var.type.startswith("&"):
+            vinfo = _ref_info(var.type)
+            if vinfo is not None:
+                if vinfo[0]:
+                    return
                 self._shared_ref_mut_error(name, recv.span, code="E0596")
             if var.moved:
                 self.moved_use_error(name, var, recv.span, verb="borrow")
@@ -270,9 +290,10 @@ class BorrowMixin:
         var = self.lookup(name)
         if var is None:
             return
-        if var.type.startswith("&mut "):
-            return
-        if var.type.startswith("&"):
+        vinfo = _ref_info(var.type)
+        if vinfo is not None:
+            if vinfo[0]:
+                return
             self._shared_ref_mut_error(name, span, code="E0594" if verb == "assign" else "E0596")
         if not var.mutable:
             self._not_mutable_error(name, span, verb=verb)
@@ -432,3 +453,52 @@ class BorrowMixin:
             self.loop_second_pass = False
         after2 = iter_snap()
         return entry, after2
+
+    def _is_copy_name(self, name):
+        """Return True if `name` is known to be Copy (or not a tracked local var)."""
+        var = self.lookup(name)
+        if var is not None:
+            return self.type_is_copy(var.type)
+        for _vid, (vname, v, _span) in getattr(self, "fn_vars", {}).items():
+            if vname == name:
+                return self.type_is_copy(v.type)
+        return True
+
+    def analyze_fn_cfg(self, fn):
+        """Build the MIR-style CFG for `fn` and run flow-sensitive dataflow checks.
+
+        Returns a dict with keys `cfg`, `unreachable`, `always_returns`, and
+        `may_move_errors`, or `None` when `fn` has no `body` block.
+        """
+        if getattr(fn, "body", None) is None:
+            return None
+        cfg = build_cfg(fn)
+        self._last_cfg = cfg
+        unreachable = find_unreachable_blocks(cfg)
+        always_returns = definite_return_check(cfg)
+        move_issues = may_move_errors(cfg, self._is_copy_name)
+        return {
+            "cfg": cfg,
+            "unreachable": unreachable,
+            "always_returns": always_returns,
+            "may_move_errors": move_issues,
+        }
+
+    def check_cfg_unreachable(self, fn):
+        """Emit `unreachable_code` warnings for dead CFG blocks in `fn`."""
+        report = self.analyze_fn_cfg(fn)
+        if report is None:
+            return None
+        cfg = report["cfg"]
+        for bid in report["unreachable"]:
+            stmts = cfg.blocks[bid].stmts
+            if not stmts:
+                continue
+            sp = getattr(stmts[0], "span", getattr(fn, "span", None))
+            self.warn(
+                "unreachable_code",
+                "unreachable statement",
+                sp,
+                label="any code following this expression is unreachable",
+            )
+        return report

@@ -9,35 +9,39 @@ into an immutable `HirProgram`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Optional
 
 from . import ast_nodes as A
-from .cfg import build_cfg
+from .cfg import Cfg, build_cfg
 from .trait_resolve import TraitResolver
+
+if TYPE_CHECKING:
+    from .checker import Checker
+    from .checker_types import FnInfo
 
 
 @dataclass(frozen=True)
 class HirProgram:
     """Immutable typed handoff contract between `Checker` and `CodeGen`."""
 
-    program: Any
-    fns: dict[str, Any]
+    program: Optional[A.Program]
+    fns: dict[str, FnInfo]
     structs: dict[str, list[tuple[str, str]]]
     tuple_structs: dict[str, bool]
-    enums: dict[str, dict[str, list[str] | None]]
-    traits: dict[str, dict[str, Any]]
-    trait_impls: dict[str, dict[str, dict[str, Any]]]
+    enums: dict[str, dict[str, Optional[list[str]]]]
+    traits: dict[str, dict[str, FnInfo]]
+    trait_impls: dict[str, dict[str, dict[str, FnInfo]]]
     copy_types: frozenset[str]
-    consts: dict[str, Any]
+    consts: dict[str, tuple[str, object]]
     glob_variants: dict[str, tuple[str, str]]
     iter_items: dict[str, str]
     node_types: dict[int, str]
     call_kinds: dict[int, str]
-    cfgs: dict[str, Any] = field(default_factory=dict)
-    trait_resolver: Any = None
+    cfgs: dict[str, Cfg] = field(default_factory=dict)
+    trait_resolver: Optional[TraitResolver] = None
 
 
-def _walk_ast(node: Any, seen: set[int], node_types: dict[int, str], call_kinds: dict[int, str]) -> None:
+def _walk_ast(node: object, seen: set[int], node_types: dict[int, str], call_kinds: dict[int, str]) -> None:
     """Recursively snapshot `ty` and `call_kind` annotations from AST nodes."""
     if node is None or isinstance(node, (int, float, str, bool, bytes)):
         return
@@ -70,7 +74,7 @@ def _walk_ast(node: Any, seen: set[int], node_types: dict[int, str], call_kinds:
         _walk_ast(getattr(node, f.name), seen, node_types, call_kinds)
 
 
-def lower_to_hir(checker: Any) -> HirProgram:
+def lower_to_hir(checker: Checker) -> HirProgram:
     """Build an immutable `HirProgram` snapshot from a finished `Checker`."""
     enums = {name: dict(variants) for name, variants in getattr(checker, "enums", {}).items()}
     structs = {name: list(flds) for name, flds in getattr(checker, "structs", {}).items()}
@@ -105,7 +109,7 @@ def lower_to_hir(checker: Any) -> HirProgram:
         for t, by_ty in getattr(checker, "trait_impls", {}).items()
     }
 
-    cfgs: dict[str, Any] = {}
+    cfgs: dict[str, Cfg] = {}
     if program is not None:
         for item in getattr(program, "items", ()) or ():
             if isinstance(item, A.FnDecl):

@@ -13,6 +13,11 @@ from .checker import (
 )
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
+from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic
+
+
+def _is_mut_mut_ref(t):
+    return bool(t) and is_mut_ref(t) and is_mut_ref(strip_ref_once(t))
 
 _INT_SPEC = {
     "i8": (8, True), "i16": (16, True), "i32": (32, True),
@@ -45,14 +50,14 @@ def py_type(t):
     t = base(t)
     if t in _PY_TYPES:
         return _PY_TYPES[t]
-    if t.startswith("Vec<"):
+    if unwrap_generic(t, "Vec") is not None:
         return "list"
     return None
 
 
 def is_scalar_mut_ref(t):
     """`&mut i64` and friends: Python ints are immutable, so these are boxed `[value]`."""
-    return t.startswith("&mut ") and base(t) in _SCALAR_PRIMS
+    return is_mut_ref(t) and base(t) in _SCALAR_PRIMS
 
 
 class CodeGen:
@@ -112,7 +117,7 @@ class CodeGen:
     def needs_cp(self, t):
         """Does this static type contain a user type that derives `Copy`?"""
         t = (t or "").strip()
-        if not t or t.startswith("&"):
+        if not t or is_ref(t):
             return False
         if t in self.copy_types:
             return True
@@ -596,7 +601,7 @@ class CodeGen:
                 if isinstance(e.place.expr, A.Ident):
                     inner = e.place.expr
                     ity = getattr(inner, "ty", "")
-                    if ity.startswith("&mut &mut ") or is_scalar_mut_ref(ity):
+                    if _is_mut_mut_ref(ity) or is_scalar_mut_ref(ity):
                         self.emit(f"{self.lookup(inner.name)}[0] = {val}")
                         return
                     raise CompileError(
@@ -630,7 +635,7 @@ class CodeGen:
 
     def _is_struct_ty(self, ty):
         ty = base(ty)
-        if ty.startswith("&"):
+        if is_ref(ty):
             ty = base(ty)
         head = type_head(ty)[0]
         return head in self.struct_py
@@ -815,7 +820,7 @@ class CodeGen:
             self.ind -= 1
 
     def _bind_rhs(self, acc, bty):
-        if (bty or "").startswith("&"):
+        if is_ref(bty or ""):
             return acc
         return f"_rp_cp({acc})" if self.needs_cp(bty) else acc
 
@@ -912,7 +917,7 @@ class CodeGen:
                 return self.fn_py[e.name]
             if e.name in self.consts:
                 return repr(self.consts[e.name])
-            if getattr(e, "ty", "").startswith("&mut &mut "):
+            if _is_mut_mut_ref(getattr(e, "ty", "")):
                 return f"{self.lookup(e.name)}[0]"
             if is_scalar_mut_ref(getattr(e, "ty", "")):
                 return f"{self.lookup(e.name)}[0]"
@@ -941,7 +946,7 @@ class CodeGen:
                     ity = getattr(e.expr, "ty", "")
                     if is_scalar_mut_ref(ity):
                         return self.lookup(e.expr.name)  # reborrow shares the box
-                if getattr(e, "ty", "").startswith("&mut &mut "):
+                if _is_mut_mut_ref(getattr(e, "ty", "")):
                     return f"[{inner}]"
             if e.op in ("&", "&mut", "*"):
                 return inner
@@ -1152,7 +1157,7 @@ class CodeGen:
                     exprs.append(box)
                     writebacks.append((var, box))
                     continue
-                if getattr(a, "ty", "").startswith("&mut &mut "):
+                if _is_mut_mut_ref(getattr(a, "ty", "")):
                     box = self.fresh("box")
                     self.emit(f"{box} = [{self.lookup(var)}]")
                     exprs.append(box)
@@ -1166,7 +1171,7 @@ class CodeGen:
             node = node.expr
         if isinstance(node, A.Ident) and (
             is_scalar_mut_ref(getattr(node, "ty", ""))
-            or getattr(node, "ty", "").startswith("&mut &mut ")
+            or _is_mut_mut_ref(getattr(node, "ty", ""))
         ):
             return f"{self.lookup(node.name)}[0]"
         return self.gen_place(node)
@@ -1185,7 +1190,7 @@ class CodeGen:
         if (isinstance(node, A.Unary) and node.op == "&mut"
                 and isinstance(node.expr, A.Ident)):
             ity = getattr(node.expr, "ty", "")
-            if not ity.startswith("&mut ") and base(ity) == "String":
+            if not is_mut_ref(ity) and base(ity) == "String":
                 var = node.expr.name
                 box = self.fresh("box")
                 self.emit(f"{box} = [{self.lookup(var)}]")
@@ -1211,7 +1216,7 @@ class CodeGen:
             return "_rp_args_os()"
         if kind == "mem_replace":
             a0 = e.args[0]
-            if isinstance(a0, A.Ident) and getattr(a0, "ty", "").startswith("&mut &mut "):
+            if isinstance(a0, A.Ident) and _is_mut_mut_ref(getattr(a0, "ty", "")):
                 box = self.lookup(a0.name)
             else:
                 box = self.gen_expr(a0)

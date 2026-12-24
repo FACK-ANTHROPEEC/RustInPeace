@@ -1,7 +1,8 @@
 """Pattern checking shared by let / for / match / if-let / while-let."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
-from .checker_types import Var, base, compat, is_int, split_args, subst_type, tuple_elems, type_head
+from .checker_types import Var, base, compat, is_int, subst_type, tuple_elems, type_head
+from . import types as _ir
 
 
 class PatternMixin:
@@ -27,11 +28,11 @@ class PatternMixin:
         pattern matched against `&T` / `&mut T` auto-derefs and binds variables
         as `&T` / `&mut T`."""
         if not isinstance(pat, A.PatRef):
-            if st.startswith("&mut "):
+            if _ir.is_mut_ref(st):
                 if ref_mode == "":
                     ref_mode = "&mut "
                 st = base(st)
-            elif st.startswith("&"):
+            elif _ir.is_ref(st):
                 if ref_mode == "":
                     ref_mode = "&"
                 st = base(st)
@@ -120,31 +121,34 @@ class PatternMixin:
         if isinstance(pat, A.PatPath):
             parts = pat.parts
             if parts == ["None"]:
-                if not st.startswith("Option<"):
+                if _ir.unwrap_generic_args(st, "Option") is None:
                     self.type_mismatch("Option<_>", base(st), pat.span)
                 if pat.sub:
                     raise CompileError("`None` takes no fields", span=pat.span)
                 return True, ["None"]
             if parts == ["Some"]:
-                if not (st.startswith("Option<") and st.endswith(">")):
+                opt_inner = _ir.unwrap_generic(st, "Option")
+                if opt_inner is None:
                     self.type_mismatch("Option<_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Some` takes 1 field", code="E0023", span=pat.span)
-                self._check_pattern(pat.sub[0], st[7:-1], ref_mode)
+                self._check_pattern(pat.sub[0], opt_inner, ref_mode)
                 return True, ["Some"]
             if parts == ["Ok"]:
-                if not (st.startswith("Result<") and st.endswith(">")):
+                res_args = _ir.unwrap_generic_args(st, "Result")
+                if res_args is None or len(res_args) < 2:
                     self.type_mismatch("Result<_,_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Ok` takes 1 field", code="E0023", span=pat.span)
-                self._check_pattern(pat.sub[0], split_args(st[7:-1])[0], ref_mode)
+                self._check_pattern(pat.sub[0], res_args[0], ref_mode)
                 return True, ["Ok"]
             if parts == ["Err"]:
-                if not (st.startswith("Result<") and st.endswith(">")):
+                res_args = _ir.unwrap_generic_args(st, "Result")
+                if res_args is None or len(res_args) < 2:
                     self.type_mismatch("Result<_,_>", base(st), pat.span)
                 if len(pat.sub) != 1:
                     raise CompileError("`Err` takes 1 field", code="E0023", span=pat.span)
-                self._check_pattern(pat.sub[0], split_args(st[7:-1])[1], ref_mode)
+                self._check_pattern(pat.sub[0], res_args[1], ref_mode)
                 return True, ["Err"]
             if len(parts) == 2 and parts[0] in self.enums:
                 st_head, st_args = type_head(st)

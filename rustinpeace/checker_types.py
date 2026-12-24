@@ -61,14 +61,14 @@ def _format_compact(t: _ir.Type) -> str:
 
 def _strip_all_refs(t: str) -> str:
     """Strip all outer `&` / `&mut ` layers, delegating to `types.strip_refs`."""
-    if not t.startswith("&"):
+    if not _ir.is_ref(t):
         return t
     try:
         return _format_compact(_ir.strip_refs(_ir.parse_type(t)))
     except ValueError:
         cur = t
-        while cur.startswith("&"):
-            cur = base(cur)
+        while _ir.is_ref(cur):
+            cur = _ir.strip_ref_once(cur)
         return cur
 
 
@@ -123,11 +123,7 @@ def trait_attr(trait_name, method_name):
 
 def base(t):
     """Remove the outer reference, if any."""
-    if t.startswith("&mut "):
-        return t[5:]
-    if t.startswith("&"):
-        return t[1:]
-    return t
+    return _ir.strip_ref_once(t)
 
 
 def split_args(s):
@@ -197,7 +193,7 @@ def is_array(t):
 
 
 def is_copy(t):
-    if t.startswith("&"):
+    if _ir.is_ref(t):
         return True
     if t in COPY_PRIMS:
         return True
@@ -253,10 +249,10 @@ def subst_type(t, mapping):
         return t
     if t in mapping:
         return mapping[t]
-    if t.startswith("&mut "):
-        return "&mut " + subst_type(t[5:], mapping)
-    if t.startswith("&"):
-        return "&" + subst_type(t[1:], mapping)
+    if _ir.is_mut_ref(t):
+        return "&mut " + subst_type(_ir.strip_ref_once(t), mapping)
+    if _ir.is_ref(t):
+        return "&" + subst_type(_ir.strip_ref_once(t), mapping)
     if is_tuple(t):
         return "(" + ",".join(subst_type(x, mapping) for x in tuple_elems(t)) + ")"
     ap = array_parts(t)
@@ -374,8 +370,9 @@ def compat(expected, actual):
         ap = array_parts(a)
         if ap is not None:
             return compat(se, ap[0])
-        if a.startswith("Vec<") and a.endswith(">"):
-            return compat(se, a[4:-1])
+        ve = _ir.unwrap_generic(a, "Vec")
+        if ve is not None:
+            return compat(se, ve)
         if se in ("char", "str") and a in ("String", "str"):
             return True
         return False

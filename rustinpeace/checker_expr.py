@@ -7,6 +7,7 @@ from .checker_types import (
     is_numeric, is_tuple, mentions_typevar, parse_format, slice_elem, split_args, subst_type,
     tuple_elems, type_head, unknown,
 )
+from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic
 
 
 class ExprMixin:
@@ -200,14 +201,13 @@ class ExprMixin:
             return "bool"
         if op == "*":
             t = self.check_expr(e.expr)
-            if t.startswith("&mut "):
-                inner = t[5:]
-                return inner[4:-1] if (inner.startswith("Box<") and inner.endswith(">")) else inner
-            if t.startswith("&"):
-                inner = t[1:]
-                return inner[4:-1] if (inner.startswith("Box<") and inner.endswith(">")) else inner
-            if t.startswith("Box<") and t.endswith(">"):
-                return t[4:-1]
+            if is_ref(t):
+                inner = strip_ref_once(t)
+                box_inner = unwrap_generic(inner, "Box")
+                return box_inner if box_inner is not None else inner
+            box_inner = unwrap_generic(t, "Box")
+            if box_inner is not None:
+                return box_inner
             if (
                 isinstance(e.expr, A.Ident)
                 and e.expr.name == "self"
@@ -237,9 +237,9 @@ class ExprMixin:
                 var.used = True
                 self.borrow_mut(inner.name, e.span, holder=self.borrow_target)
                 inner.ty = var.type
-                if (var.type.startswith("&mut ") and hint is not None
-                        and hint.startswith("&mut ")
-                        and not hint.startswith("&mut &mut ")
+                if (is_mut_ref(var.type) and hint is not None
+                        and is_mut_ref(hint)
+                        and not is_mut_ref(strip_ref_once(hint))
                         and compat(var.type, hint)):
                     # `&mut r` where `r: &mut T` and `&mut T` is expected: reborrow
                     return var.type
@@ -371,7 +371,7 @@ class ExprMixin:
                 et = base(self.check_expr(rng.end))
                 if not is_int(et):
                     self.type_mismatch("usize", et, rng.end.span)
-            if rt.startswith("Vec<") and rt.endswith(">"):
+            if unwrap_generic(rt, "Vec") is not None:
                 e.slice_kind = "vec"
                 return rt
             if slice_elem(rt) is not None:
@@ -385,10 +385,11 @@ class ExprMixin:
                 code="E0277", span=e.span,
                 labels=[Label(e.span, f"`{rt}` cannot be sliced", True)])
         it = base(self.check_expr(e.index))
-        if rt.startswith("Vec<") and rt.endswith(">"):
+        vec_elem = unwrap_generic(rt, "Vec")
+        if vec_elem is not None:
             if not is_int(it):
                 self.type_mismatch("usize", it, e.index.span)
-            return rt[4:-1]
+            return vec_elem
         ap = array_parts(rt)
         if ap is not None:
             if not is_int(it):
@@ -473,215 +474,237 @@ class ExprMixin:
             return f"Iter<({kt},{vt})>"
         return None
 
+    @staticmethod
+    def _unwrap_iter_elem(ty):
+        if ty == "Chars":
+            return "char"
+        for prefix in (
+            "Iter<", "Once<", "iter::Once<", "std::iter::Once<",
+            "IntoIter<", "vec::IntoIter<", "std::vec::IntoIter<",
+        ):
+            if ty.startswith(prefix) and ty.endswith(">"):
+                return ty[len(prefix):-1]
+        return None
+
+    def _adapter_closure_arg(self, e, elem, what):
+        self._arity(1, e.args, e, f"method `{what}`")
+        cl = e.args[0]
+        if not isinstance(cl, A.Closure):
+            t = self.check_expr(cl, hint=f"fn({elem})->?")
+            if is_fn_type(t):
+                ptys, ret = fn_type_parts(t)
+                if len(ptys) != 1:
+                    raise CompileError(
+                        f"the method `{what}` expects a 1-argument function, found `{t}`",
+                        code="E0593", span=cl.span)
+                if not compat(ptys[0], elem):
+                    self.type_mismatch(ptys[0], base(elem), cl.span)
+                cl.ty = t
+                return cl, ret
+            bt = base(t)
+            raise CompileError(
+                f"the method `{what}` expects a closure here, found `{bt}`",
+                code="E0277", span=cl.span,
+                labels=[Label(cl.span, f"`{bt}` is not a closure", True)],
+                help="write a closure like `|x| x * 2`")
+        t = self._check_closure(cl, params=[elem])
+        cl.ty = t
+        return cl, fn_type_parts(t)[1]
+
+    def _adapter_map(self, e, elem, it_t, hint):
+        _cl, ret = self._adapter_closure_arg(e, elem, "map")
+        e.call_kind = "builtin"
+        return f"Iter<{ret}>"
+
+    def _adapter_filter(self, e, elem, it_t, hint):
+        cl, ret = self._adapter_closure_arg(e, elem, "filter")
+        if ret != "bool":
+            self.type_mismatch("bool", base(ret), cl.body.span)
+        e.call_kind = "builtin"
+        return it_t
+
+    def _adapter_filter_map(self, e, elem, it_t, hint):
+        cl, ret = self._adapter_closure_arg(e, elem, "filter_map")
+        if not (ret.startswith("Option<") and ret.endswith(">")):
+            self.type_mismatch("Option<_>", base(ret), cl.body.span)
+        e.call_kind = "builtin"
+        return f"Iter<{ret[7:-1]}>"
+
+    def _adapter_fold(self, e, elem, it_t, hint):
+        args = e.args
+        self._arity(2, args, e, "method `fold`")
+        acc_ty = base(self.check_expr(args[0]))
+        cl = args[1]
+        if not isinstance(cl, A.Closure):
+            t = base(self.check_expr(cl))
+            raise CompileError(
+                f"the method `fold` expects a closure here, found `{t}`",
+                code="E0277", span=cl.span,
+                labels=[Label(cl.span, f"`{t}` is not a closure", True)],
+                help="write a closure like `|acc, x| acc + x`")
+        t = self._check_closure(cl, params=[acc_ty, elem])
+        cl.ty = t
+        ret = fn_type_parts(t)[1]
+        if not compat(acc_ty, ret):
+            self.type_mismatch(acc_ty, base(ret), cl.body.span)
+        self.move_if_needed(args[0])
+        e.call_kind = "builtin"
+        return acc_ty
+
+    def _adapter_scan(self, e, elem, it_t, hint):
+        args = e.args
+        self._arity(2, args, e, "method `scan`")
+        init_t = base(self.check_expr(args[0]))
+        cl = args[1]
+        if not isinstance(cl, A.Closure):
+            t = base(self.check_expr(cl))
+            raise CompileError(
+                f"the method `scan` expects a closure here, found `{t}`",
+                code="E0277", span=cl.span,
+                labels=[Label(cl.span, f"`{t}` is not a closure", True)],
+                help="write a closure like `|state, x| Some(x)`")
+        t = self._check_closure(cl, params=[f"&mut {init_t}", elem])
+        cl.ty = t
+        ret = fn_type_parts(t)[1]
+        if not (ret.startswith("Option<") and ret.endswith(">")):
+            self.type_mismatch("Option<_>", base(ret), cl.body.span)
+        self.move_if_needed(args[0])
+        e.call_kind = "builtin"
+        return f"Iter<{ret[7:-1]}>"
+
+    def _adapter_other_iter(self, e, elem, what):
+        self._arity(1, e.args, e, f"method `{what}`")
+        ot = base(self.resolve_ty(self.check_expr(e.args[0])))
+        oel = self._unwrap_iter_elem(ot)
+        if oel is None:
+            raise CompileError(
+                f"the method `{what}` expects an iterator, found `{ot}`",
+                code="E0277", span=e.args[0].span)
+        return ot, oel
+
+    def _adapter_chain(self, e, elem, it_t, hint):
+        ot, oel = self._adapter_other_iter(e, elem, "chain")
+        if not (compat(elem, oel) or compat(oel, elem) or "?" in oel or "?" in elem):
+            self.type_mismatch(f"Iter<{elem}>", ot, e.args[0].span)
+        e.call_kind = "builtin"
+        return it_t
+
+    def _adapter_zip(self, e, elem, it_t, hint):
+        _ot, oel = self._adapter_other_iter(e, elem, "zip")
+        e.call_kind = "builtin"
+        return f"Iter<({elem},{oel})>"
+
+    def _adapter_eq(self, e, elem, it_t, hint):
+        ot, oel = self._adapter_other_iter(e, elem, "eq")
+        if not (compat(elem, oel) or compat(oel, elem) or "?" in oel or "?" in elem):
+            self.type_mismatch(f"Iter<{elem}>", ot, e.args[0].span)
+        e.call_kind = "builtin"
+        return "bool"
+
+    def _adapter_sum(self, e, elem, it_t, hint):
+        self._arity(0, e.args, e, "method `sum`")
+        if not is_numeric(elem):
+            raise CompileError(
+                f"the trait `Sum` is not implemented for `{elem}`",
+                code="E0277", span=e.span,
+                labels=[Label(e.span, f"`{elem}` values cannot be summed in this compiler", True)])
+        e.call_kind = "builtin"
+        return elem
+
+    def _adapter_collect(self, e, elem, it_t, hint):
+        self._arity(0, e.args, e, "method `collect`")
+        e.call_kind = "builtin"
+        target = self.norm_type(e.turbofish[0]) if e.turbofish else (base(hint) if hint is not None else None)
+        if target is not None:
+            target = self.resolve_ty(target)
+            thead, targs = type_head(target)
+            helper = self.resolve_from_iter(target, elem)
+            if thead == "HashSet":
+                e.from_iter_fn = helper or "_rp_collect_set"
+                if targs and len(targs) == 1 and not unknown(targs[0]):
+                    t_el = base(targs[0])
+                    if not (compat(t_el, elem) or compat(elem, t_el) or "?" in elem):
+                        self.type_mismatch(f"HashSet<{t_el}>", f"HashSet<{elem}>", e.span)
+                    return f"HashSet<{t_el}>"
+                return f"HashSet<{elem}>"
+            if helper is not None:
+                e.from_iter_fn = helper
+                if thead == "Vec":
+                    return f"Vec<{elem}>"
+                if thead in ("HashMap", "BTreeMap"):
+                    if not is_tuple(elem) or len(tuple_elems(elem)) != 2:
+                        self.type_mismatch("(K,V)", elem, e.span)
+                    k_ty, v_ty = tuple_elems(elem)
+                    return f"{thead}<{base(k_ty)},{base(v_ty)}>"
+                return target
+            if not unknown(target) and target != "()":
+                raise CompileError(
+                    f"a value of type `{target}` cannot be built from an iterator over elements of type `{elem}`",
+                    code="E0277", span=e.span,
+                    labels=[Label(e.span, f"value of type `{target}` cannot be built from `Iter<{elem}>`", True)],
+                    help="consider collecting into `Vec<_>`, `String`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `HashSet<_>`")
+        e.from_iter_fn = self.resolve_from_iter(f"Vec<{elem}>", elem)
+        return f"Vec<{elem}>"
+
+    def _adapter_pred(self, e, elem, it_t, hint):
+        cl, ret = self._adapter_closure_arg(e, elem, e.name)
+        if ret != "bool":
+            self.type_mismatch("bool", base(ret), cl.body.span)
+        e.call_kind = "builtin"
+        return "bool"
+
+    def _adapter_for_each(self, e, elem, it_t, hint):
+        self._adapter_closure_arg(e, elem, "for_each")
+        e.call_kind = "builtin"
+        return "()"
+
+    def _adapter_take_skip(self, e, elem, it_t, hint):
+        self._arity(1, e.args, e, f"method `{e.name}`")
+        n = base(self.check_expr(e.args[0]))
+        if not is_int(n):
+            self.type_mismatch("usize", n, e.args[0].span)
+        e.call_kind = "builtin"
+        return it_t
+
+    _ADAPTER_HANDLERS = {
+        "map": _adapter_map,
+        "filter": _adapter_filter,
+        "filter_map": _adapter_filter_map,
+        "fold": _adapter_fold,
+        "scan": _adapter_scan,
+        "chain": _adapter_chain,
+        "zip": _adapter_zip,
+        "eq": _adapter_eq,
+        "sum": _adapter_sum,
+        "collect": _adapter_collect,
+        "all": _adapter_pred,
+        "any": _adapter_pred,
+        "for_each": _adapter_for_each,
+        "take": _adapter_take_skip,
+        "skip": _adapter_take_skip,
+    }
+
+    _SIMPLE_ADAPTERS = {
+        "enumerate": lambda elem, it_t: f"Iter<(usize,{elem})>",
+        "last": lambda elem, it_t: f"Option<{elem}>",
+        "count": lambda elem, it_t: "i64",
+        "rev": lambda elem, it_t: it_t,
+    }
+
     def _check_adapter(self, e, elem, hint=None):
         """Eager iterator adapters on `Iter<T>` / `Chars`. Returns the result
         type, or None when `e.name` is not an adapter."""
-        name, args = e.name, e.args
+        name = e.name
         elem = self.resolve_ty(elem)
         it_t = f"Iter<{elem}>"
-
-        def closure_arg(what):
-            self._arity(1, args, e, f"method `{what}`")
-            cl = args[0]
-            if not isinstance(cl, A.Closure):
-                t = self.check_expr(cl, hint=f"fn({elem})->?")
-                if is_fn_type(t):
-                    ptys, ret = fn_type_parts(t)
-                    if len(ptys) != 1:
-                        raise CompileError(
-                            f"the method `{what}` expects a 1-argument function, found `{t}`",
-                            code="E0593", span=cl.span)
-                    if not compat(ptys[0], elem):
-                        self.type_mismatch(ptys[0], base(elem), cl.span)
-                    cl.ty = t
-                    return cl, ret
-                bt = base(t)
-                raise CompileError(
-                    f"the method `{what}` expects a closure here, found `{bt}`",
-                    code="E0277", span=cl.span,
-                    labels=[Label(cl.span, f"`{bt}` is not a closure", True)],
-                    help="write a closure like `|x| x * 2`")
-            t = self._check_closure(cl, params=[elem])
-            cl.ty = t
-            return cl, fn_type_parts(t)[1]
-
-        if name == "map":
-            cl, ret = closure_arg("map")
+        handler = self._ADAPTER_HANDLERS.get(name)
+        if handler is not None:
+            return handler(self, e, elem, it_t, hint)
+        simple = self._SIMPLE_ADAPTERS.get(name)
+        if simple is not None:
+            self._arity(0, e.args, e, f"method `{name}`")
             e.call_kind = "builtin"
-            return f"Iter<{ret}>"
-        if name == "filter":
-            cl, ret = closure_arg("filter")
-            if ret != "bool":
-                self.type_mismatch("bool", base(ret), cl.body.span)
-            e.call_kind = "builtin"
-            return it_t
-        if name == "fold":
-            self._arity(2, args, e, "method `fold`")
-            acc_ty = base(self.check_expr(args[0]))
-            cl = args[1]
-            if not isinstance(cl, A.Closure):
-                t = base(self.check_expr(cl))
-                raise CompileError(
-                    f"the method `fold` expects a closure here, found `{t}`",
-                    code="E0277", span=cl.span,
-                    labels=[Label(cl.span, f"`{t}` is not a closure", True)],
-                    help="write a closure like `|acc, x| acc + x`")
-            t = self._check_closure(cl, params=[acc_ty, elem])
-            cl.ty = t
-            ret = fn_type_parts(t)[1]
-            if not compat(acc_ty, ret):
-                self.type_mismatch(acc_ty, base(ret), cl.body.span)
-            self.move_if_needed(args[0])
-            e.call_kind = "builtin"
-            return acc_ty
-        def unwrap_iter_elem(ty):
-            if ty == "Chars":
-                return "char"
-            for prefix in (
-                "Iter<", "Once<", "iter::Once<", "std::iter::Once<",
-                "IntoIter<", "vec::IntoIter<", "std::vec::IntoIter<",
-            ):
-                if ty.startswith(prefix) and ty.endswith(">"):
-                    return ty[len(prefix):-1]
-            return None
-
-        if name == "chain":
-            self._arity(1, args, e, "method `chain`")
-            ot = base(self.resolve_ty(self.check_expr(args[0])))
-            oel = unwrap_iter_elem(ot)
-            if oel is None:
-                raise CompileError(
-                    f"the method `chain` expects an iterator, found `{ot}`",
-                    code="E0277", span=args[0].span)
-            if not (compat(elem, oel) or compat(oel, elem)
-                    or "?" in oel or "?" in elem):
-                self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)
-            e.call_kind = "builtin"
-            return it_t
-        if name == "zip":
-            self._arity(1, args, e, "method `zip`")
-            ot = base(self.resolve_ty(self.check_expr(args[0])))
-            oel = unwrap_iter_elem(ot)
-            if oel is None:
-                raise CompileError(
-                    f"the method `zip` expects an iterator, found `{ot}`",
-                    code="E0277", span=args[0].span)
-            e.call_kind = "builtin"
-            return f"Iter<({elem},{oel})>"
-        if name == "scan":
-            self._arity(2, args, e, "method `scan`")
-            init_t = base(self.check_expr(args[0]))
-            cl = args[1]
-            if not isinstance(cl, A.Closure):
-                t = base(self.check_expr(cl))
-                raise CompileError(
-                    f"the method `scan` expects a closure here, found `{t}`",
-                    code="E0277", span=cl.span,
-                    labels=[Label(cl.span, f"`{t}` is not a closure", True)],
-                    help="write a closure like `|state, x| Some(x)`")
-            t = self._check_closure(cl, params=[f"&mut {init_t}", elem])
-            cl.ty = t
-            ret = fn_type_parts(t)[1]
-            if not (ret.startswith("Option<") and ret.endswith(">")):
-                self.type_mismatch("Option<_>", base(ret), cl.body.span)
-            self.move_if_needed(args[0])
-            e.call_kind = "builtin"
-            return f"Iter<{ret[7:-1]}>"
-        if name == "filter_map":
-            cl, ret = closure_arg("filter_map")
-            if not (ret.startswith("Option<") and ret.endswith(">")):
-                self.type_mismatch("Option<_>", base(ret), cl.body.span)
-            e.call_kind = "builtin"
-            return f"Iter<{ret[7:-1]}>"
-        if name == "enumerate":
-            self._arity(0, args, e, "method `enumerate`")
-            e.call_kind = "builtin"
-            return f"Iter<(usize,{elem})>"
-        if name == "sum":
-            self._arity(0, args, e, "method `sum`")
-            if not is_numeric(elem):
-                raise CompileError(
-                    f"the trait `Sum` is not implemented for `{elem}`",
-                    code="E0277", span=e.span,
-                    labels=[Label(e.span, f"`{elem}` values cannot be summed in this compiler", True)])
-            e.call_kind = "builtin"
-            return elem
-        if name == "collect":
-            self._arity(0, args, e, "method `collect`")
-            e.call_kind = "builtin"
-            target = self.norm_type(e.turbofish[0]) if e.turbofish else (base(hint) if hint is not None else None)
-            if target is not None:
-                target = self.resolve_ty(target)
-                thead, targs = type_head(target)
-                helper = self.resolve_from_iter(target, elem)
-                if thead == "HashSet":
-                    e.from_iter_fn = helper or "_rp_collect_set"
-                    if targs and len(targs) == 1 and not unknown(targs[0]):
-                        t_el = base(targs[0])
-                        if not (compat(t_el, elem) or compat(elem, t_el) or "?" in elem):
-                            self.type_mismatch(f"HashSet<{t_el}>", f"HashSet<{elem}>", e.span)
-                        return f"HashSet<{t_el}>"
-                    return f"HashSet<{elem}>"
-                if helper is not None:
-                    e.from_iter_fn = helper
-                    if thead == "Vec":
-                        return f"Vec<{elem}>"
-                    if thead in ("HashMap", "BTreeMap"):
-                        if not is_tuple(elem) or len(tuple_elems(elem)) != 2:
-                            self.type_mismatch("(K,V)", elem, e.span)
-                        k_ty, v_ty = tuple_elems(elem)
-                        return f"{thead}<{base(k_ty)},{base(v_ty)}>"
-                    return target
-                if not unknown(target) and target != "()":
-                    raise CompileError(
-                        f"a value of type `{target}` cannot be built from an iterator over elements of type `{elem}`",
-                        code="E0277", span=e.span,
-                        labels=[Label(e.span, f"value of type `{target}` cannot be built from `Iter<{elem}>`", True)],
-                        help="consider collecting into `Vec<_>`, `String`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `HashSet<_>`")
-            e.from_iter_fn = self.resolve_from_iter(f"Vec<{elem}>", elem)
-            return f"Vec<{elem}>"
-        if name in ("all", "any"):
-            cl, ret = closure_arg(name)
-            if ret != "bool":
-                self.type_mismatch("bool", base(ret), cl.body.span)
-            e.call_kind = "builtin"
-            return "bool"
-        if name == "last":
-            self._arity(0, args, e, "method `last`")
-            e.call_kind = "builtin"
-            return f"Option<{elem}>"
-        if name == "eq":
-            self._arity(1, args, e, "method `eq`")
-            ot = base(self.resolve_ty(self.check_expr(args[0])))
-            oel = unwrap_iter_elem(ot)
-            if oel is None:
-                raise CompileError(
-                    f"the method `eq` expects an iterator, found `{ot}`",
-                    code="E0277", span=args[0].span)
-            if not (compat(elem, oel) or compat(oel, elem)
-                    or "?" in oel or "?" in elem):
-                self.type_mismatch(f"Iter<{elem}>", ot, args[0].span)
-            e.call_kind = "builtin"
-            return "bool"
-        if name == "for_each":
-            closure_arg("for_each")
-            e.call_kind = "builtin"
-            return "()"
-        if name == "count":
-            self._arity(0, args, e, "method `count`")
-            e.call_kind = "builtin"
-            return "i64"
-        if name in ("take", "skip"):
-            self._arity(1, args, e, f"method `{name}`")
-            n = base(self.check_expr(args[0]))
-            if not is_int(n):
-                self.type_mismatch("usize", n, args[0].span)
-            e.call_kind = "builtin"
-            return it_t
-        if name == "rev":
-            self._arity(0, args, e, "method `rev`")
-            e.call_kind = "builtin"
-            return it_t
+            return simple(elem, it_t)
         return None
 
     def _struct_subst(self, name, type_str):
@@ -700,7 +723,7 @@ class ExprMixin:
             tt = self.check_expr(e.target)
             bt = base(tt)
             writable = ("String", "File", "Stdout", "Stderr", "io::Stdout", "io::Stderr")
-            if bt == "String" and not tt.startswith("&mut "):
+            if bt == "String" and not is_mut_ref(tt):
                 self.type_mismatch("&mut String", tt, e.target.span)
             elif bt not in writable:
                 raise CompileError(
@@ -1165,12 +1188,12 @@ class ExprMixin:
         place, value = e.place, e.value
         if isinstance(place, A.Unary) and place.op == "*":
             it = self.check_expr(place.expr)
-            if not it.startswith("&mut "):
+            if not is_mut_ref(it):
                 raise CompileError(
                     f"cannot assign through `{it}`: expression is not a mutable reference",
                     code="E0594", span=place.span,
                     labels=[Label(place.span, "cannot assign to this expression", True)])
-            place.ty = it[5:]
+            place.ty = strip_ref_once(it)
             vt = self.check_expr(value, hint=place.ty)
             if not compat(place.ty, vt):
                 self.type_mismatch(place.ty, base(vt), value.span)
@@ -1237,7 +1260,7 @@ class ExprMixin:
                 root = root.recv
             if isinstance(root, A.Ident):
                 v = self.lookup(root.name)
-                if v is not None and not v.mutable and not v.type.startswith("&mut "):
+                if v is not None and not v.mutable and not is_mut_ref(v.type):
                     raise CompileError(
                         f"cannot assign to `{root.name}.{place.name}`, as `{root.name}` is not declared as mutable",
                         code="E0594", span=place.span,
@@ -1257,9 +1280,8 @@ class ExprMixin:
         if isinstance(place, A.Index):
             rt = base(self.check_expr(place.recv))
             it = base(self.check_expr(place.index))
-            if rt.startswith("Vec<") and rt.endswith(">"):
-                elem = rt[4:-1]
-            else:
+            elem = unwrap_generic(rt, "Vec")
+            if elem is None:
                 ap = array_parts(rt)
                 if ap is None:
                     raise CompileError(
@@ -1274,7 +1296,7 @@ class ExprMixin:
                 root = root.recv
             if isinstance(root, A.Ident):
                 v = self.lookup(root.name)
-                if v is not None and not v.mutable and not v.type.startswith("&mut "):
+                if v is not None and not v.mutable and not is_mut_ref(v.type):
                     raise CompileError(
                         f"cannot borrow `{root.name}` as mutable, as it is not declared as mutable",
                         code="E0596", span=place.span)

@@ -12,7 +12,6 @@ from typing import Any, Collection, Mapping, Optional, Union
 
 from .checker_types import (
     is_copy,
-    is_float,
     is_int,
     is_numeric,
     satisfies_builtin_trait,
@@ -20,16 +19,7 @@ from .checker_types import (
     subst_type,
     type_head,
 )
-
-
-def _strip_refs(ty: str) -> str:
-    cur = ty
-    while cur.startswith("&"):
-        if cur.startswith("&mut "):
-            cur = cur[5:]
-        else:
-            cur = cur[1:]
-    return cur
+from .types import NamedType, format_type, parse_type, strip_all_refs, strip_refs
 
 
 @dataclass(frozen=True)
@@ -62,18 +52,38 @@ def _match_target(pattern: str, concrete: str, tparam_names: frozenset[str]) -> 
 
     Returns a type-parameter substitution dict on match, or `None` on mismatch.
     """
-    pat = _strip_refs(pattern)
-    con = _strip_refs(concrete)
+    pat = strip_all_refs(pattern)
+    con = strip_all_refs(concrete)
     if pat in tparam_names:
         return {pat: con}
     if pat == con:
         return {}
+    try:
+        pn = strip_refs(parse_type(pat))
+        cn = strip_refs(parse_type(con))
+        if isinstance(pn, NamedType) and isinstance(cn, NamedType) and pn.name == cn.name:
+            if not pn.args and not cn.args:
+                return {}
+            if len(pn.args) == len(cn.args):
+                out: dict[str, str] = {}
+                for pa, ca in zip(pn.args, cn.args):
+                    sub = _match_target(format_type(pa), format_type(ca), tparam_names)
+                    if sub is None:
+                        return None
+                    for k, v in sub.items():
+                        if k in out and out[k] != v:
+                            return None
+                        out[k] = v
+                return out
+        return None
+    except ValueError:
+        pass
     ph, pargs = type_head(pat)
     ch, cargs = type_head(con)
     if ph == ch and pargs is None and cargs is None:
         return {}
     if ph == ch and pargs is not None and cargs is not None and len(pargs) == len(cargs):
-        out: dict[str, str] = {}
+        out = {}
         for pa, ca in zip(pargs, cargs):
             sub = _match_target(pa, ca, tparam_names)
             if sub is None:
@@ -204,7 +214,7 @@ class TraitResolver:
         )
 
     def _match_record(self, rec: ImplRecord, receiver_ty: str, fn_info: Any) -> Optional[dict[str, str]]:
-        con = _strip_refs(receiver_ty)
+        con = strip_all_refs(receiver_ty)
         tparam_names = frozenset(
             tp.name if hasattr(tp, "name") else str(tp) for tp in rec.tparams
         ) | _extract_tparam_names(fn_info)
@@ -236,7 +246,7 @@ class TraitResolver:
         - Returns a `list[ResolvedMethod]` when multiple in-scope traits match (`E0034`).
         - Returns `None` if no matching method exists.
         """
-        con = _strip_refs(receiver_ty)
+        con = strip_all_refs(receiver_ty)
         for rec in self.inherent:
             fn_info = rec.methods.get(method_name)
             if fn_info is None:
@@ -271,7 +281,7 @@ class TraitResolver:
 
     def resolve_assoc(self, trait_name: str, target_ty: str, assoc_name: str) -> Optional[str]:
         """Resolve associated type `<target_ty as trait_name>::assoc_name`."""
-        con = _strip_refs(target_ty)
+        con = strip_all_refs(target_ty)
         for rec in self.trait_impls:
             if rec.trait_name != trait_name or assoc_name not in rec.assoc:
                 continue
@@ -287,7 +297,7 @@ class TraitResolver:
         return None
 
     def _satisfies_single_bound(self, ty: str, bound: str) -> bool:
-        con = _strip_refs(ty)
+        con = strip_all_refs(ty)
         head, _ = type_head(con)
 
         # Explicit trait impl wins first.

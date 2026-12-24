@@ -6,6 +6,7 @@ Also evaluates `const` items and normalizes const-named array lengths in types.
 """
 from . import ast_nodes as A
 from . import checker_types as _ct
+from . import types as _ir
 from .diagnostics import CompileError, Label
 from .checker_types import (
     BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_float,
@@ -616,7 +617,7 @@ class CollectMixin:
     def _is_copy_deep(self, t, seen):
         if t in self.cur_tbounds:
             return "Copy" in self.cur_tbounds[t]
-        if t.startswith("&"):
+        if _ir.is_ref(t):
             return True
         if t in COPY_PRIMS or is_fn_type(t):
             return True
@@ -783,7 +784,7 @@ class CollectMixin:
                 return
             tmap[pat] = act
             return
-        if pat.startswith("&"):
+        if _ir.is_ref(pat):
             self.unify(base(pat), base(act), tmap, tnames, span)
             return
         ps = slice_elem(pat)
@@ -797,8 +798,9 @@ class CollectMixin:
             if ap is not None:
                 self.unify(ps, ap[0], tmap, tnames, span)
                 return
-            if aa.startswith("Vec<") and aa.endswith(">"):
-                self.unify(ps, aa[4:-1], tmap, tnames, span)
+            vec_elem = _ir.unwrap_generic(aa, "Vec")
+            if vec_elem is not None:
+                self.unify(ps, vec_elem, tmap, tnames, span)
                 return
             self.type_mismatch(base(pat), aa, span)
             return
@@ -835,7 +837,7 @@ class CollectMixin:
             hint_p = pat if not mentions_typevar(pat, tnames) else None
             t = self.check_expr(a, hint=hint_p)
             self.unify(pat, t, tmap, tnames, a.span)
-            if not p.ty.startswith("&"):
+            if not _ir.is_ref(p.ty):
                 self.move_if_needed(a)
         ret_raw = subst_type(fn.ret, selfmap)
         if hint is not None and any(n not in tmap for n in tnames):
