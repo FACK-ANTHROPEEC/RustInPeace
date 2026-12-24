@@ -767,6 +767,14 @@ class CallMixin:
                     self.type_mismatch("usize", t, args[0].span)
                 e.call_kind = "builtin"
                 return "String"
+            if name == "as_bytes":
+                self._arity(0, args, e, "method `as_bytes`")
+                e.call_kind = "builtin"
+                return "&[u8]"
+            if name == "bytes":
+                self._arity(0, args, e, "method `bytes`")
+                e.call_kind = "builtin"
+                return "Iter<i64>"
             self.no_method(name, rt, e.span)
 
         if rt == "char":

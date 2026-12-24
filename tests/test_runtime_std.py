@@ -468,6 +468,32 @@ class TestRuntimeWave2Primitives(unittest.TestCase):
         self.assertEqual(ctx_err.exception.code, 101)
         self.assertIn('write failed: "disk full"', err_buf2.getvalue())
 
+    def test_mut_string_box_writeback_end_to_end(self):
+        import subprocess
+        from rustinpeace.cli import _compile
+
+        with tempfile.TemporaryDirectory() as td:
+            data_path = os.path.join(td, "in.txt")
+            with open(data_path, "w", encoding="utf-8", newline="") as f:
+                f.write("hello world")
+            escaped = data_path.replace("\\", "\\\\")
+            src = f'''
+use std::fs::File;
+use std::io::Read;
+fn main() {{
+    let mut f = File::open("{escaped}").unwrap();
+    let mut buf = String::new();
+    let n = f.read_to_string(&mut buf).unwrap();
+    println!("{{}}:{{}}", n, buf);
+}}
+'''
+            py = _compile(src, "<mut_str>")
+            out_py = os.path.join(td, "prog.py")
+            with open(out_py, "w", encoding="utf-8") as f:
+                f.write(py)
+            proc = subprocess.run([sys.executable, out_py], capture_output=True, text=True, check=True)
+            self.assertEqual(proc.stdout, "11:hello world\n")
+
 
 if __name__ == "__main__":
     unittest.main()

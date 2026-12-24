@@ -733,16 +733,21 @@ class Parser:
             self.expect(">")
         if self.at("FOR"):
             self.eat("FOR")
-            if tparams:
-                self.error("generic trait impls are not supported in this compiler", start)
             if first_args:
                 self.error("traits do not take type parameters in this compiler", first_tok)
             target_tok = self.expect("IDENT")
             target = target_tok.text
+            target_args = []
             if self.at("<"):
-                self.error(
-                    "trait impls for generic types are not supported in this compiler "
-                    "(implement the trait for a plain struct/enum)")
+                self.eat("<")
+                target_args.append(self.parse_type())
+                while self.at(","):
+                    self.eat(",")
+                    if self.at(">"):
+                        break
+                    target_args.append(self.parse_type())
+                self.expect(">")
+            tparams = self.parse_where(tparams)
             self.expect("{")
             methods = []
             assoc = {}
@@ -759,8 +764,8 @@ class Parser:
                 self.skip_pub()
                 methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"]))
             self.expect("}")
-            return A.ImplBlock(target, methods, span=_span(start), tparams=[],
-                               args=[], trait_name=first, allows=list(allows or []),
+            return A.ImplBlock(target, methods, span=_span(start), tparams=tparams,
+                               args=target_args, trait_name=first, allows=list(allows or []),
                                assoc=assoc)
         self.expect("{")
         methods = []

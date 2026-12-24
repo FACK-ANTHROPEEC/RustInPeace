@@ -1023,6 +1023,10 @@ class CodeGen:
             if src == "i64":
                 return f"float({inner})"
             return inner
+        if dst == "char":
+            if src in ("i64", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "usize"):
+                return f"_RpChar(chr(int({inner})))"
+            return inner
         return inner
 
     def gen_binary(self, e):
@@ -1077,6 +1081,18 @@ class CodeGen:
                     continue
             exprs.append(self.gen_typed_value(a))
         return ", ".join(exprs), writebacks
+
+    def _box_mut_string_arg(self, node):
+        """Box a `&mut String` local as `[val]` and return `(expr, writebacks)`."""
+        if (isinstance(node, A.Unary) and node.op == "&mut"
+                and isinstance(node.expr, A.Ident)):
+            ity = getattr(node.expr, "ty", "")
+            if not ity.startswith("&mut ") and base(ity) == "String":
+                var = node.expr.name
+                box = self.fresh("box")
+                self.emit(f"{box} = [{self.lookup(var)}]")
+                return box, [(var, box)]
+        return self.gen_expr(node), []
 
     def _apply_writebacks(self, call, writebacks):
         if not writebacks:
@@ -1210,9 +1226,11 @@ class CodeGen:
         if name == "read_to_end":
             return f"_rp_file_read_to_end({rcv()}, {args}, {self.loc(e)})"
         if name == "read_to_string":
-            return f"_rp_file_read_to_string({rcv()}, {args})"
+            arg_s, wb = self._box_mut_string_arg(e.args[0])
+            return self._apply_writebacks(f"_rp_file_read_to_string({rcv()}, {arg_s})", wb)
         if name == "read_line":
-            return f"_rp_read_line({rcv()}, {args})"
+            arg_s, wb = self._box_mut_string_arg(e.args[0])
+            return self._apply_writebacks(f"_rp_read_line({rcv()}, {arg_s})", wb)
         if name == "sort_unstable":
             return f"{rcv()}.sort()"
         if name == "sort_unstable_by_key":
@@ -1359,13 +1377,13 @@ class CodeGen:
         return "".join(out_fmt), arg_list
 
     def gen_write_macro(self, e):
-        target = self.gen_expr(e.target)
+        target, wb = self._box_mut_string_arg(e.target)
         fn = "_rp_writeln" if e.newline else "_rp_write"
         if e.fmt is None:
-            return f"{fn}({target}, '')"
+            return self._apply_writebacks(f"{fn}({target}, '')", wb)
         new_fmt, arg_list = self._format_parts(e.fmt, e.args)
         text = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
-        return f"{fn}({target}, {text})"
+        return self._apply_writebacks(f"{fn}({target}, {text})", wb)
 
     def gen_macro(self, e):
         n = e.name

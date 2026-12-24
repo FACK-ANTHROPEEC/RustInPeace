@@ -971,17 +971,17 @@ class ErrorsTest(unittest.TestCase):
             'fn main() { let w = Wrapper { inner: Rock {} }; }', "E0277")
 
     def test_trait_unsupported_forms(self):
+        from rustinpeace.cli import _compile
         self.inline_error(
             'trait A { fn go(&self) -> i64; }\n'
             'struct Boxed<T> { v: T }\n'
-            'impl A for Boxed {}\nfn main() {}', "trait impls for generic types")
+            'impl A for Boxed {}\nfn main() {}', "E0046")
         self.inline_error("trait A { fn go() -> i64; }\nfn main() {}", "without `self`")
         self.inline_error(
             "trait A { fn go(&self) -> i64 { 1 } }\nfn main() {}", "default trait method")
-        self.inline_error(
-            'trait A { fn go(&self) -> i64; }\nstruct D {}\n'
-            'impl<T> A for D { fn go(&self) -> i64 { 1 } }\nfn main() {}',
-            "generic trait impls")
+        _compile(
+            'trait A { fn go(&self) -> i64; }\nstruct D<T> { v: T }\n'
+            'impl<T> A for D<T> { fn go(&self) -> i64 { 1 } }\nfn main() {}')
 
     def test_derive_errors(self):
         self.inline_error('#[derive(Serialize)]\nstruct P { x: i64 }\nfn main() {}', "E0425")

@@ -1190,16 +1190,26 @@ def _rp_env_args():
 def _rp_file_read_to_string(path, buf):
     if isinstance(buf, _RpMapRef):
         if not isinstance(buf[0], str):
-            return _RpErr("read_to_string buffer must be a mutable String box")
+            return _RpErr(_rp_io_error("read_to_string buffer must be a mutable String box"))
     elif not (isinstance(buf, list) and len(buf) == 1 and isinstance(buf[0], str)):
-        return _RpErr("read_to_string buffer must be a mutable String box")
+        return _RpErr(_rp_io_error("read_to_string buffer must be a mutable String box"))
     try:
-        with open(str(path), "r", encoding="utf-8") as f:
-            data = f.read()
+        if isinstance(path, _RpFile):
+            raw = path.f.read()
+            if isinstance(raw, (bytes, bytearray)):
+                data = raw.decode("utf-8")
+                nbytes = len(raw)
+            else:
+                data = raw
+                nbytes = len(data.encode("utf-8"))
+        else:
+            with open(str(path), "r", encoding="utf-8") as f:
+                data = f.read()
+            nbytes = len(data.encode("utf-8"))
     except (OSError, UnicodeDecodeError) as exc:
         return _RpErr(_rp_io_error(exc))
     buf[0] = buf[0] + data
-    return _RpOk(len(data.encode("utf-8")))
+    return _RpOk(nbytes)
 
 
 def _rp_count(it):

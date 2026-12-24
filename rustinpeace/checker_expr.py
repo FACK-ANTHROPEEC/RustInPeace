@@ -231,13 +231,13 @@ class ExprMixin:
         elif dst == "i64":
             ok = src in ("i64", "f64", "bool", "char")
         elif dst == "char":
-            ok = src == "char"
+            ok = src in ("char", "u8", "i64")
         if not ok:
             raise CompileError(
                 f"cannot cast `{src}` as `{dst}`", code="E0605", span=e.span,
                 labels=[Label(e.span, f"non-primitive cast: `{src}` as `{dst}`", True)],
                 note="this compiler supports `as` casts between `i64`, `f64`, `bool` and `char` "
-                     "(numeric/bool/char to `i64`, `i64`/`f64` to `f64`, identity for `char`/`bool`)")
+                     "(numeric/bool/char to `i64`, `i64`/`f64` to `f64`, `u8`/`i64`/`char` to `char`, identity for `bool`)")
         return dst
 
     def _check_binary(self, e):

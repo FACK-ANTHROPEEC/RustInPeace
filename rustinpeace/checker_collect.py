@@ -461,20 +461,29 @@ class CollectMixin:
                 f"cannot find trait `{trait}` in this scope", code="E0405", span=item.span,
                 labels=[Label(item.span, "not found in this scope", True)],
                 note="declare it first with `trait " + trait + " { ... }`")
-        if item.tparams:
-            raise CompileError(
-                "generic trait impls are not supported in this compiler",
-                span=item.tparams[0].span,
-                labels=[Label(item.span, "generic `impl<T> Trait for Type` is out of scope here", True)])
         target = item.target
         if target not in self.structs and target not in self.enums:
             raise CompileError(
                 f"cannot find type `{target}` in this scope", code="E0412", span=item.span)
-        if (self.struct_tparams.get(target) or self.enum_tparams.get(target) or []):
-            raise CompileError(
-                f"trait impls for generic types are not supported in this compiler (`{target}` takes type parameters)",
-                span=item.span,
-                labels=[Label(item.span, "only plain structs/enums can implement traits here", True)])
+        decl_tps = (self.struct_tparams.get(target)
+                    or self.enum_tparams.get(target) or [])
+        impl_tps = list(item.tparams or [])
+        if impl_tps:
+            self._validate_tparams(impl_tps)
+        if decl_tps or impl_tps:
+            decl_bounds = {tp.name: list(tp.bounds) for tp in decl_tps}
+            impl_tps = [
+                A.TypeParam(tp.name, tp.bounds or decl_bounds.get(tp.name, []), tp.span)
+                for tp in impl_tps
+            ]
+            if item.args:
+                self_type = f"{target}<{','.join(base(a) for a in item.args)}>"
+            elif decl_tps:
+                self_type = f"{target}<{','.join(tp.name for tp in decl_tps)}>"
+            else:
+                self_type = target
+        else:
+            self_type = target
         by_type = self.trait_impls.setdefault(trait, {})
         if target in by_type:
             raise CompileError(
@@ -482,7 +491,7 @@ class CollectMixin:
                 code="E0119", span=item.span,
                 labels=[Label(item.span, "conflicting implementation in this scope", True)])
         sig = self.traits[trait]
-        subst = {"Self": target}
+        subst = {"Self": self_type}
         expected_assoc = list(self.trait_assoc.get(trait, []))
         raw_assoc = getattr(item, "assoc", {}) or {}
         for aname in raw_assoc:
@@ -557,8 +566,8 @@ class CollectMixin:
                     labels=[Label(m.span, f"expected `{exp_ret}`, found `{m.ret}`", True)],
                     note=f"return type of `{m.name}` in `impl {trait} for {target}`")
             methods[m.name] = FnInfo(m.name, rest, m.ret, self_kind=tm.self_kind,
-                                     target=target, body=m.body, tparams=[],
-                                     self_type=target, trait_name=trait, span=m.span,
+                                     target=target, body=m.body, tparams=impl_tps,
+                                     self_type=self_type, trait_name=trait, span=m.span,
                                      allows=list(getattr(m, "allows", []) or []))
         missing = [name for name in sig if name not in methods]
         if missing:
