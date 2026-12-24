@@ -132,6 +132,23 @@ class ExamplesRunTest(unittest.TestCase):
         ])
 
 
+    def test_generics(self):
+        self.assertRun("generics.rs", [
+            "p = Pair { first: 1, second: 2 }",
+            "q = Pair { first: 10, second: 20 }, swapped = Pair { first: 20, second: 10 }, first = 10",
+            'names = Pair { first: "Ada", second: "Grace" }, swapped = Pair { first: "Grace", second: "Ada" }',
+            'id(5) = 5, id("hi") = hi',
+            "dup(7) = (7, 7)",
+            "largest = 9, largest word = pear",
+            "first_of = Some(3)",
+            "bag len = 3, doubled = [20, 40, 60]",
+            "list_len = 2",
+            "nil = Nil",
+            "describe = left 7 / right",
+            "total of firsts = 4",
+        ])
+
+
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
         r = run_cli("check", "examples/ownership_fail.rs")
@@ -455,6 +472,78 @@ class ErrorsTest(unittest.TestCase):
                 r = self.run_source("fn main() { " + body + " }")
                 self.assertEqual(r.returncode, 101, msg=r.stdout + r.stderr)
                 self.assertIn(msg, r.stderr)
+
+    def test_generic_argument_types_must_match(self):
+        self.inline_error(
+            'fn pick<T>(a: T, b: T) {}\nfn main() { pick(1, "x"); }', "E0308")
+
+    def test_generic_struct_fields_must_match(self):
+        self.inline_error(
+            'struct Pair<T> { first: T, second: T }\n'
+            'fn main() { let p = Pair { first: 1, second: "x" }; }', "E0308")
+
+    def test_generic_copy_bound_violation(self):
+        self.inline_error(
+            'fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\n'
+            'fn main() { let s = String::from("a"); let p = dup(s); }', "E0277")
+        from rustinpeace.cli import _compile
+        from rustinpeace.diagnostics import CompileError
+        src = ('fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\n'
+               'fn main() { let s = String::from("a"); let p = dup(s); }')
+        with self.assertRaises(CompileError) as ctx:
+            _compile(src)
+        self.assertIn("String: Copy", ctx.exception.title)
+
+    def test_generic_method_copy_bound_violation(self):
+        r = self.run_source(
+            'struct Pair<T> { first: T }\n'
+            'impl<T: Copy> Pair<T> { fn first(&self) -> T { self.first } }\n'
+            'fn main() { let p: Pair<String> = Pair { first: String::from("a") }; '
+            'let x = p.first(); }')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("String: Copy", r.stderr)
+        self.assertIn("E0277", r.stderr)
+
+    def test_generic_struct_bound_violation(self):
+        self.inline_error(
+            'struct Boxed<T: Copy> { value: T }\n'
+            'fn main() { let b = Boxed { value: String::from("x") }; }', "E0277")
+
+    def test_generic_unit_variant_needs_annotation(self):
+        self.inline_error(
+            'enum List<T> { Cons(T, List<T>), Nil }\n'
+            'fn main() { let x = List::Nil; }', "E0282")
+
+    def test_generic_fn_needs_annotation(self):
+        self.inline_error(
+            'fn make<T>() -> Vec<T> { Vec::new() }\n'
+            'fn main() { let v = make(); }', "E0282")
+
+    def test_unknown_bound(self):
+        self.inline_error("fn f<T: Foo>(x: T) {}\nfn main() {}", "E0405")
+
+    def test_operator_on_unconstrained_type_parameter(self):
+        self.inline_error(
+            "fn add<T>(a: T, b: T) -> T { a + b }\nfn main() {}", "E0369")
+        self.inline_error(
+            "fn gt<T>(a: T, b: T) -> bool { a > b }\nfn main() {}", "E0369")
+
+    def test_bad_generic_impl_form(self):
+        self.inline_error(
+            'struct Pair<T> { first: T }\n'
+            'impl Pair { fn first(&self) -> i64 { 1 } }\nfn main() {}',
+            "must be written")
+
+    def test_generic_methods_not_supported(self):
+        self.inline_error(
+            'struct P { x: i64 }\nimpl P { fn f<T>(&self) -> i64 { 1 } }\nfn main() {}',
+            "generic methods are not supported")
+
+    def test_generic_field_access_substitutes_type(self):
+        self.inline_error(
+            'struct Pair<T> { first: T }\n'
+            'fn main() { let p: Pair<i64> = Pair { first: 1 }; let s: String = p.first; }',
+            "E0308")
 
     def test_closure_type_inferred_from_function_param(self):
         from rustinpeace.cli import _compile

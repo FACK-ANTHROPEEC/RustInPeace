@@ -19,7 +19,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 74 tests, ~35 s (mostly CPython startup)
+python -m unittest discover -s tests -v      # 87 tests, ~40 s (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32): rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -40,7 +40,7 @@ rustinpeace/
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
-                     iterators, slicing, bench_fib)
+                     iterators, slicing, generics, bench_fib)
                      plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
@@ -116,6 +116,20 @@ Rules that keep it simple:
   `take`, `skip`, `rev`) live in `_check_adapter` / `gen_method` and are
   **eager** Python lists; `Iter<T>` / `Chars` / adapters are all lists at
   runtime. `for (i, x) in ...` uses `For.pat` + `codegen.py_target`.
+- Generics: type parameters are part of the type string (`Pair<i64>`,
+  `List<i64>`, `Either<i64,String>`); `type_head` / `subst_type` split a head
+  from its args and replace type variables (and `Self`). `FnDecl`,
+  `StructDecl`, `EnumDecl` and `ImplBlock` carry `tparams` (`List[TypeParam]`
+  with `bounds`); `ImplBlock.args` holds the parameters of `impl<T> Pair<T>`.
+  `BUILTIN_BOUNDS = Copy, Clone, PartialOrd, Ord, Eq`; `satisfies_bound` checks
+  type variables against `cur_tbounds` and concrete types against the hardcoded
+  table, `check_tp_bounds` runs it at construction / generic call / struct
+  literal / method call sites, `unify` fills in type variables from argument
+  types (plus expected-return hint), and missing inference is E0282. `compat`
+  compares `Head<args>` argument-wise. Generic code is erased: codegen emits
+  Python classes without type parameters; `method_attr[(target, name)]` maps a
+  method to a Python attribute (adding `__method` when it collides with a field
+  or a reserved attribute name).
 
 ## 4. How to add a language feature
 
@@ -193,8 +207,18 @@ Language / checker:
   closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures cannot be
   stored in struct fields or returned from functions, and nothing tracks
   borrows captured by a closure.
-- No generics (beyond built-in `Vec`/`Option`/`Result`), no traits, no lifetimes,
-  no `use`/`mod`, no fixed-size arrays or slice views (see the slicing bullet), no `as`, no `assert!`.
+- Generics are simplified: no traits (only the five builtin bounds; bounds are
+  never dispatched), no turbofish (`id::<i64>(x)`), no generic methods
+  (`impl<T> Pair<T>` only; impls must be written `impl<T> Pair<T>` and inherit
+  bounds from the type declaration), no `where` clauses / associated types /
+  const generics, and type parameters are erased at runtime. A type parameter
+  is opaque: no moves out of `T` without `T: Copy`, no `+ - * / %` on `T`
+  (E0369), comparisons need `T: PartialOrd`. Bounds are checked where concrete
+  types are plugged in, not inside the generic body. Inference only uses
+  arguments, annotations and expected return types; unconstrained parameters
+  are E0282.
+- No traits, no lifetimes, no `use`/`mod`, no fixed-size arrays or slice views
+  (see the slicing bullet), no `as`, no `assert!`.
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
@@ -224,7 +248,14 @@ All six items are done: examples `if_let.rs`, `question_mark.rs`, `match_enhance
 | 5 ✅ | Tuples, unit, destructuring `let` | `(i64, String)` type, `let (a, b) = pair;`, tuple returns, `()` value | `fn divmod(a, b) -> (i64, i64)` example runs |
 | 6 ✅ | Flow-analysis gaps | missing-return analysis, moves inside loops flow back, `match` scrutinee / `String +` move semantics | previously-missed programs now fail with E0308 / E0382 |
 
-### v0.3.0 — Rust-y features (P1) — items 9, 10, 11 and 12 done
+### v0.3.0 — Rust-y features (P1) — items 7, 9, 10, 11 and 12 done
+
+Item 7: generics — generic fns (`fn id<T>`, `fn largest<T: Copy + PartialOrd>`),
+generic structs (`struct Pair<T>`) and enums (`enum List<T>`, `enum Either<L, R>`),
+generic impls (`impl<T> Pair<T>` with bounds inherited from the type declaration),
+`Self`, inference from arguments/annotations/return hints, and the five builtin
+bounds `Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq` checked at use sites.
+`examples/generics.rs`.
 
 Item 9: `examples/nll.rs`; tests cover last-use acceptance, unused-borrow acceptance,
 `borrow_fail.rs` still rejected, and `let s = r;` carrying the borrow.
@@ -246,7 +277,7 @@ inline format captures. `examples/strings.rs`; format parsing lives in
 
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
-| 7 | Generics | generic fns, `struct Pair<T>`, payload-carrying enums with type params, simple bounds (`T: Copy`) via type variables in the checker | `examples/generics.rs` runs; mismatches report E0308 |
+| 7 ✅ | Generics | generic fns, `struct Pair<T>`, payload-carrying enums with type params, simple bounds (`T: Copy`) via type variables in the checker | `examples/generics.rs` runs; mismatches report E0308 |
 | 8 | Traits | `trait` decl, `impl Trait for Type`, `T: Trait` bounds, static dispatch | a trait-flavoured rewrite of `enum_match` runs |
 | 9 ✅ | NLL-lite borrow checking | a borrow ends at its last use: record use positions, compare live ranges at conflict points | `let r = &v; println!("{}", r); v.push(1);` now compiles; `borrow_fail.rs` still rejected |
 | 10 ✅ | Closures + iterator adapters | `|x| x * 2`, `.map().filter().sum().collect()`, `.enumerate()`, `(i, x)` destructuring | `examples/iterators.rs` runs |

@@ -336,6 +336,13 @@ class UnsafeStmt:
 # -------------------------------------------------------------------- items
 
 @dataclass
+class TypeParam:
+    name: str
+    bounds: list = field(default_factory=list)   # e.g. ['Copy']
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class Param:
     name: str
     ty: str
@@ -350,6 +357,7 @@ class FnDecl:
     ret: str
     body: Block
     span: Span = field(default_factory=_default_span)
+    tparams: list = field(default_factory=list)     # list[TypeParam]
 
 
 @dataclass
@@ -357,6 +365,7 @@ class StructDecl:
     name: str
     fields: list               # list[(name, type)]
     span: Span = field(default_factory=_default_span)
+    tparams: list = field(default_factory=list)
 
 
 @dataclass
@@ -364,6 +373,7 @@ class EnumDecl:
     name: str
     variants: list             # list[(name, list[type] | None)]
     span: Span = field(default_factory=_default_span)
+    tparams: list = field(default_factory=list)
 
 
 @dataclass
@@ -371,6 +381,8 @@ class ImplBlock:
     target: str
     methods: list              # list[FnDecl]
     span: Span = field(default_factory=_default_span)
+    tparams: list = field(default_factory=list)
+    args: list = field(default_factory=list)        # target type args, e.g. ['T']
 
 
 @dataclass

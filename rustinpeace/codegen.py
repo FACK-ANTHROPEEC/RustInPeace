@@ -51,6 +51,7 @@ class CodeGen:
         self.enum_py = {}
         self.variant_cls = {}
         self.assoc_py = {}
+        self.method_attr = {}       # (target, method) -> python attribute name
         self.has_main = False
 
     # ------------------------------------------------------------- helpers
@@ -200,16 +201,27 @@ class CodeGen:
 
     def gen_impl(self, item):
         cls = self.struct_py.get(item.target) or self.enum_py.get(item.target) or sanitize(item.target)
+        field_names = {sanitize(f) for f, _ in self.program_fields(item.target)}
         for m in item.methods:
             has_self = bool(m.params) and m.params[0].name == "self"
             pyfn = f"{cls}_{sanitize(m.name)}"
             if has_self:
                 self.gen_fn(m, name_override=pyfn)
-                self.emit(f"{cls}.{sanitize(m.name)} = {pyfn}")
+                attr = sanitize(m.name)
+                if attr in field_names or attr in ("__init__", "__slots__", "__repr__"):
+                    attr = attr + "__method"
+                self.method_attr[(item.target, m.name)] = attr
+                self.emit(f"{cls}.{attr} = {pyfn}")
             else:
                 self.assoc_py[(item.target, m.name)] = pyfn
                 self.gen_fn(m, name_override=pyfn)
             self.emit("")
+
+    def program_fields(self, target):
+        for item in self.program.items:
+            if isinstance(item, A.StructDecl) and item.name == target:
+                return item.fields
+        return []
 
     # ----------------------------------------------------------- functions
     def gen_fn(self, fn, name_override=None):
@@ -780,7 +792,9 @@ class CodeGen:
         args = ", ".join(self.gen_expr(a) for a in e.args)
         if getattr(e, "call_kind", None) == "method":
             recv = self.gen_expr(e.recv)
-            return f"{recv}.{sanitize(e.name)}({args})"
+            attr = self.method_attr.get(
+                (getattr(e, "method_target", None), e.name), sanitize(e.name))
+            return f"{recv}.{attr}({args})"
         name = e.name
         rcv = lambda: self.gen_expr(e.recv)
         if name == "push":

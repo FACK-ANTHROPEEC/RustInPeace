@@ -166,6 +166,8 @@ Two common ways to hit this here:
    string, `s.chars()`, or an iterator adapter chain (`.map` / `.filter` / ...).
 3. An iterator adapter expects a closure: `.map` / `.filter` take `|x| ...`
    (not a plain value), and `.sum()` only works on `i64` / `f64` elements.
+4. A generic bound is not satisfied: `fn dup<T: Copy>` called with a `String`, or
+   a `Pair<String>` used where the impl requires `T: Copy`.
 
 rustc checks real trait impls here; we check a hard-coded list and call it a day.
 """,
@@ -176,6 +178,20 @@ An adapter such as `.map` / `.filter` calls your closure once per element, so it
 must take exactly one argument. Pattern parameters count as one argument too:
 `.enumerate().map(|(i, x)| ...)` is fine. Give the closure the arity the
 adapter expects.
+""",
+    "E0405": """\
+error[E0405]: cannot find trait `Foo` in this scope
+
+A type parameter bound names something this toy does not know. It only ships
+the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`; real traits
+(`trait` / `impl Trait for Type`) are not implemented here.
+""",
+    "E0369": """\
+error[E0369]: binary operation cannot be applied to a type parameter
+
+Inside `fn f<T>(...)`, `T` is opaque: you cannot `+` it (operator bounds don't
+exist here), and you can only compare it with `<` / `>` if the declaration says
+`T: PartialOrd` or `T: Ord`. Declare the bound or use a concrete type.
 """,
     "E0408": """\
 error[E0408]: variable bindings differ between alternatives of an or-pattern
@@ -194,6 +210,6 @@ def explain(code: str) -> str:
     return (
         f"error: no explanation for `{code}`\n"
         "note: this toy knows E0382, E0502, E0499, E0505, E0506, E0596, E0004,\n"
-        "      E0277, E0408 and E0593. rustc knows all of them, and also every other one.\n"
+        "      E0277, E0405, E0408, E0593 and E0369. rustc knows all of them, and also every other one.\n"
         "      Try `rustc --explain`."
     )

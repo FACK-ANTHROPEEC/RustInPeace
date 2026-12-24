@@ -67,7 +67,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 74 tests, all passing (slowly)
+python -m unittest discover -s tests           # 87 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -130,9 +130,10 @@ Error codes implemented (each with rustc-flavoured diagnostics):
 `E0560` no such field in struct literal · `E0594` cannot assign to immutable field ·
 `E0596` cannot borrow as mutable (not declared mut) · `E0599` no method ·
 `E0609` no field · `E0614` cannot dereference · `E0618` not callable ·
-`E0593` closure arity mismatch · `E0408` or-pattern bindings differ.
+`E0593` closure arity mismatch · `E0405` unknown trait in a bound · `E0369` operator on a type parameter ·
+`E0408` or-pattern bindings differ.
 
-`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004, E0277, E0408, E0593).
+`python -m rustinpeace explain E0382` (also: E0502, E0499, E0505, E0506, E0596, E0004, E0277, E0408, E0593, E0405, E0369).
 
 ### What "borrow checking" means here (honesty section)
 
@@ -182,21 +183,39 @@ closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|`, block bodies,
 `fn(i64) -> i64` types (closures stored in variables, called, passed to functions) ·
 eager iterator adapters on `Iter<T>` / `Chars`: `map`, `filter`, `enumerate`, `sum`, `collect`, `count`,
 `take`, `skip`, `rev` (chained freely; `.collect()` gives a `Vec<T>`) ·
+generics: `fn id<T>(x: T) -> T`, bounds `T: Copy` / `Clone` / `PartialOrd` / `Ord` / `Eq`,
+generic structs `struct Pair<T>` and enums `enum List<T>` / `Either<L, R>`, generic impls
+`impl<T> Pair<T>` (methods + associated fns, `Self` works), type inference from arguments,
+annotations and expected return types ·
 `i64`, `f64`, `bool`, `char`, `str`, `clone()` on everything ·
 `println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
 inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
-Not supported (a non-exhaustive list, ironically): generics beyond `Vec`/`Option`/`Result`,
-traits, lifetimes, `use`, `mod`, fixed-size arrays, slice *views* (slicing copies
-into a new `Vec`/`str`, and string indices count chars, not UTF-8 bytes), `let-else`, refutable `let`
-patterns, struct update syntax, `as`, `assert!`, `std::*`, positional index arguments
-(`{0}`), and any macro that isn't one of the five above. `?` only keeps compatible error
-types (no `From`). Iterator adapters are eager Python lists (not lazy), and
-closures capture variables by Python reference (a later reassignment is visible to
-an already-created closure; `move` closures are not modelled). `split` returns a
-`Vec<str>` directly, `parse()` only targets `i64`, and `{:?}` prints a `char` like a
-short string. There is no stdlib. There are no imports. There is only vibes.
+Not supported (a non-exhaustive list, ironically): traits (`trait` / `impl Trait for`,
+so bounds are only the five builtin traits `Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq`),
+lifetimes, `use`, `mod`, fixed-size arrays, slice *views* (slicing copies into a new
+`Vec`/`str`, and string indices count chars, not UTF-8 bytes), `let-else`, refutable
+`let` patterns, struct update syntax, `as`, `assert!`, `std::*`, positional index
+arguments (`{0}`), and any macro that isn't one of the five above.
+`?` only keeps compatible error types (no `From`).
+
+Generics are simplified: no turbofish (`id::<i64>(x)` — annotate the binding or the
+parameter instead), no generic methods (`impl<T> Pair<T>` may only hold methods on
+`Pair<T>` itself, and the impl must be written `impl<T> Pair<T>`), no `where` clauses,
+associated types or const generics, and types are erased to Python at runtime. A
+type parameter `T` is opaque: without `T: Copy` it can't be moved out of, without
+`T: PartialOrd` it can't be compared, and arithmetic on `T` is rejected (E0369) —
+this is deliberate. Bounds are checked where concrete types are plugged in
+(construction, generic call, struct literal, method call). Inference only comes from
+arguments, annotations and expected return types; if a type parameter is never
+constrained the compiler asks for an annotation (E0282).
+
+Iterator adapters are eager Python lists (not lazy), and closures capture variables
+by Python reference (a later reassignment is visible to an already-created closure;
+`move` closures are not modelled). `split` returns a `Vec<str>` directly, `parse()`
+only targets `i64`, and `{:?}` prints a `char` like a short string. There is no
+stdlib. There are no imports. There is only vibes.
 
 ## How it works
 

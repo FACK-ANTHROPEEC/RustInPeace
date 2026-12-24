@@ -132,10 +132,43 @@ class Parser:
             return f"{name}<{','.join(args)}>"
         return name
 
+    def parse_tparams(self):
+        """`<T, U: Copy + Clone>` -> list[TypeParam]; empty if no `<`."""
+        if not self.at("<"):
+            return []
+        self.eat("<")
+        out = []
+        while True:
+            name_tok = self.expect("IDENT")
+            bounds = []
+            if self.at(":"):
+                self.eat(":")
+                while True:
+                    b_tok = self.expect("IDENT")
+                    bname = b_tok.text
+                    while self.at("::"):
+                        self.eat("::")
+                        bname = self.expect("IDENT").text
+                    bounds.append(bname)
+                    if self.at("+"):
+                        self.eat("+")
+                        continue
+                    break
+            out.append(A.TypeParam(name_tok.text, bounds, span=_span(name_tok)))
+            if self.at(","):
+                self.eat(",")
+                if self.at(">"):
+                    break
+                continue
+            break
+        self.expect(">")
+        return out
+
     # ------------------------------------------------------------------- fn
     def parse_fn(self):
         start = self.expect("FN")
         name = self.expect("IDENT").text
+        tparams = self.parse_tparams()
         self.expect("(")
         params = []
         if not self.at(")"):
@@ -153,7 +186,7 @@ class Parser:
             self.eat("->")
             ret = self.parse_type()
         body = self.parse_block()
-        return A.FnDecl(name, params, ret, body, span=_span(start))
+        return A.FnDecl(name, params, ret, body, span=_span(start), tparams=tparams)
 
     def parse_param(self):
         start = self.peek()
@@ -187,6 +220,7 @@ class Parser:
     def parse_struct(self):
         start = self.expect("STRUCT")
         name = self.expect("IDENT").text
+        tparams = self.parse_tparams()
         self.expect("{")
         fields = []
         while not self.at("}"):
@@ -199,12 +233,13 @@ class Parser:
                 continue
             break
         self.expect("}")
-        return A.StructDecl(name, fields, span=_span(start))
+        return A.StructDecl(name, fields, span=_span(start), tparams=tparams)
 
     # ---------------------------------------------------------------- enum
     def parse_enum(self):
         start = self.expect("ENUM")
         name = self.expect("IDENT").text
+        tparams = self.parse_tparams()
         self.expect("{")
         variants = []
         while not self.at("}"):
@@ -226,12 +261,23 @@ class Parser:
                 continue
             break
         self.expect("}")
-        return A.EnumDecl(name, variants, span=_span(start))
+        return A.EnumDecl(name, variants, span=_span(start), tparams=tparams)
 
     # ---------------------------------------------------------------- impl
     def parse_impl(self):
         start = self.expect("IMPL")
+        tparams = self.parse_tparams()
         target = self.expect("IDENT").text
+        args = []
+        if self.at("<"):
+            self.eat("<")
+            args.append(self.parse_type())
+            while self.at(","):
+                self.eat(",")
+                if self.at(">"):
+                    break
+                args.append(self.parse_type())
+            self.expect(">")
         if self.at("FOR"):
             self.error("trait impls (`impl Trait for Type`) are not supported; inherent impls only")
         self.expect("{")
@@ -240,7 +286,7 @@ class Parser:
             self.skip_pub()
             methods.append(self.parse_fn())
         self.expect("}")
-        return A.ImplBlock(target, methods, span=_span(start))
+        return A.ImplBlock(target, methods, span=_span(start), tparams=tparams, args=args)
 
     # --------------------------------------------------------------- blocks
     def parse_block(self):
