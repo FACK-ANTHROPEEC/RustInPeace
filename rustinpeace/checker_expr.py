@@ -156,6 +156,7 @@ class ExprMixin:
                                        code="E0425", span=inner.span)
                 var.used = True
                 self.borrow_shared(inner.name, e.span, holder=self.borrow_target)
+                inner.ty = var.type
                 return "&" + var.type
             return "&" + base(self.check_expr(inner, hint=base(hint) if hint else None))
         if op == "&mut":
@@ -167,6 +168,13 @@ class ExprMixin:
                                        code="E0425", span=inner.span)
                 var.used = True
                 self.borrow_mut(inner.name, e.span, holder=self.borrow_target)
+                inner.ty = var.type
+                if (var.type.startswith("&mut ") and hint is not None
+                        and hint.startswith("&mut ")
+                        and not hint.startswith("&mut &mut ")
+                        and compat(var.type, hint)):
+                    # `&mut r` where `r: &mut T` and `&mut T` is expected: reborrow
+                    return var.type
                 return "&mut " + var.type
             return "&mut " + base(self.check_expr(inner, hint=base(hint) if hint else None))
         raise CompileError(f"unsupported unary operator `{op}`")
@@ -378,6 +386,12 @@ class ExprMixin:
                 self.type_mismatch("bool", base(ret), cl.body.span)
             e.call_kind = "builtin"
             return it_t
+        if name == "filter_map":
+            cl, ret = closure_arg("filter_map")
+            if not (ret.startswith("Option<") and ret.endswith(">")):
+                self.type_mismatch("Option<_>", base(ret), cl.body.span)
+            e.call_kind = "builtin"
+            return f"Iter<{ret[7:-1]}>"
         if name == "enumerate":
             self._arity(0, args, e, "method `enumerate`")
             e.call_kind = "builtin"
@@ -708,12 +722,16 @@ class ExprMixin:
             nt = base(self.check_expr(e.items[1]))
             if nt != "i64":
                 self.type_mismatch("i64", nt, e.items[1].span)
-            if not isinstance(e.items[1], A.IntLit):
+            cnt = e.items[1]
+            if isinstance(cnt, A.IntLit):
+                n = cnt.value
+            elif isinstance(cnt, A.Ident) and cnt.name in self.consts:
+                n = self.consts[cnt.name][1]
+            else:
                 raise CompileError(
                     "array repeat count must be a constant integer literal in this compiler",
-                    code="E0435", span=e.items[1].span,
-                    labels=[Label(e.items[1].span, "not a constant", True)])
-            n = e.items[1].value
+                    code="E0435", span=cnt.span,
+                    labels=[Label(cnt.span, "not a constant", True)])
             if n < 0:
                 raise CompileError(
                     "array repeat count must be non-negative", span=e.items[1].span,

@@ -197,6 +197,11 @@ BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq")
 def compat(expected, actual):
     """Loose compatibility: references are auto-dereffed, str/String mix."""
     e, a = base(expected), base(actual)
+    # `&mut &mut T` reborrows as `&mut T`; strip any remaining reference layers.
+    while e.startswith("&"):
+        e = base(e)
+    while a.startswith("&"):
+        a = base(a)
     if e == "?" or a == "?" or a == "!":
         return True
     if e == a:

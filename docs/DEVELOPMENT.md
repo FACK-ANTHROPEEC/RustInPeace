@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 144 tests, ~2 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 147 tests, ~2 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -56,7 +56,7 @@ examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_im
 tests/               unittest suite (examples, every error code branch, CLI behaviour,
                      unmodified corpus programs checked against rustc output;
                      test_checker_units.py: pure type/format helpers + mixin layout)
-corpus/              real-world Rust kept unmodified (Benchmarks Game programs) + provenance
+corpus/              real-world Rust kept unmodified (Benchmarks Game + Rosetta Code) + provenance
 benchmarks/bench.py  real measurement harness (median of 5)
 docs/                this file
 ```
@@ -331,7 +331,8 @@ Language / checker:
   existing closure; `move` closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures
   cannot be stored in struct fields or returned from functions, and nothing tracks borrows
   captured by a closure.
-- Generics are simplified: no turbofish (`id::<i64>(x)`), no generic methods
+- Generics are simplified: no function turbofish (`id::<i64>(x)`; method turbofish
+  `collect::<Vec<String>>()` is checked against the inferred return type), no generic methods
   (`impl<T> Pair<T>` only; impls must be written `impl<T> Pair<T>` and inherit
   bounds from the type declaration), no `where` clauses / associated types /
   const generics, and type parameters are erased at runtime. A type parameter
@@ -351,6 +352,9 @@ Language / checker:
 - No lifetime checking, no `mod`, no slice views produced by slicing: arrays exist as
   `[T; N]` values and `&[T]`/`&mut [T]` alias an array/`Vec` directly (they cannot be
   sliced into new views; `v[a..b]` copies). `as` only covers the `i64`/`f64`/`bool`/`char` table (E0054/E0605).
+  Mutable scalar references (`&mut i64` etc.) are boxed and write back after calls; they do
+  not alias through struct fields or returned references (`&mut` escaping a function is still
+  only supported for slices/large values passed by shared Python object).
 - Strings and chars: `split` returns `Vec<str>` directly (Rust returns an
   iterator), `parse()` only produces `Result<i64, String>` (no turbofish /
   generic target type), and `{:?}` on a `char` uses the string debug format
@@ -506,7 +510,15 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   `std::mem::replace`, `std::env::args_os()` chain, `split_at_mut`, `iter_mut`,
   iterator `clone()`, `f64` methods, compound assignment, `break`/`return` as
   expressions, lexer `+=` tokens.
-- Next corpus guests: `fannkuch-redux`, `spectral-norm`, `binary-trees` (needs `Box`).
+- Rosetta Code guests (`corpus/rosettacode/`, from `acmeism/RosettaCodeData`):
+  `sieve-of-eratosthenes.rs`, `100-doors.rs`, `n-queens-problem.rs` all compile unmodified
+  and match `rustc 1.98.1`. Added along the way: pattern references (`&pat`, `|&x|`,
+  `for (i, &is_open)`), `filter_map`, method turbofish (`collect::<Vec<String>>()` checked
+  against the inferred type), `Vec<String>::join`, const names as array repeat counts,
+  scalar `&mut i64` / `&mut f64` / `&mut bool` boxed values + write-back, reborrow `&mut r`
+  coercion in calls, `*count += 1`, nested array index assignment.
+- Next corpus guests: more self-contained Rosetta Code tasks. The remaining Benchmarks Game
+  entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 
 ## 7. Testing & benchmarks
 

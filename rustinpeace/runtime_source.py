@@ -454,6 +454,20 @@ class _RpFilter(_RpIterBase):
                 return x
 
 
+class _RpFilterMap(_RpIterBase):
+    __slots__ = ("_it", "_f")
+
+    def __init__(self, it, f):
+        self._it = iter(it)
+        self._f = f
+
+    def __next__(self):
+        while True:
+            r = self._f(next(self._it))
+            if r is not None:
+                return r.value
+
+
 class _RpEnumerate(_RpIterBase):
     __slots__ = ("_it", "_i")
 
@@ -531,6 +545,10 @@ def _rp_filter(it, f):
     return _RpFilter(it, f)
 
 
+def _rp_filter_map(it, f):
+    return _RpFilterMap(it, f)
+
+
 def _rp_enumerate(it):
     return _RpEnumerate(it)
 
@@ -549,6 +567,10 @@ def _rp_sum(it, loc=None):
 
 def _rp_collect(it):
     return list(it)
+
+
+def _rp_join(seq, sep):
+    return sep.join(_rp_to_string(x) for x in seq)
 
 
 def _rp_count(it):

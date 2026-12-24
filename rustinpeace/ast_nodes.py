@@ -97,6 +97,7 @@ class MethodCall:
     name: str
     args: list
     span: Span = field(default_factory=_default_span)
+    turbofish: Optional[list] = None   # `collect::<Vec<String>>()` type args
 
 
 @dataclass
@@ -241,6 +242,13 @@ class PatLit:
 class PatPath:
     parts: list
     sub: list
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
+class PatRef:
+    sub: object
+    mutable: bool = False
     span: Span = field(default_factory=_default_span)
 
 

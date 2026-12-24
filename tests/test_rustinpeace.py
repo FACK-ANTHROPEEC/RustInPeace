@@ -263,6 +263,42 @@ class CorpusBenchmarksGameTest(unittest.TestCase):
                 pass
 
 
+class CorpusRosettaCodeTest(unittest.TestCase):
+    """Unmodified Rosetta Code programs (source: acmeism/RosettaCodeData).
+
+    Expected stdout is what rustc 1.98.1 produces for the same files.
+    """
+
+    def test_sieve_of_eratosthenes(self):
+        r = run_cli("run", "corpus/rosettacode/sieve-of-eratosthenes.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "[2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, "
+            "53, 59, 61, 67, 71, 73, 79, 83, 89, 97]"
+        ])
+
+    def test_100_doors(self):
+        import math
+        r = run_cli("run", "corpus/rosettacode/100-doors.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        expected = [
+            f"Door {i} is {'open' if math.isqrt(i) ** 2 == i else 'closed'}."
+            for i in range(1, 101)
+        ]
+        self.assertEqual(r.stdout.splitlines(), expected)
+
+    def test_n_queens(self):
+        import hashlib
+        r = run_cli("run", "corpus/rosettacode/n-queens-problem.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines), 829)
+        self.assertEqual(lines[-1], "Found 92 solutions")
+        norm = ("\n".join(lines) + "\n").encode("utf-8")
+        self.assertEqual(hashlib.sha256(norm).hexdigest(),
+                         "32eeea31d029d687208dfeaa8096ccf39a20d422ec3f2e3016fba61d43dc3729")
+
+
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
         r = run_cli("check", "examples/ownership_fail.rs")

@@ -4,8 +4,6 @@ Runs before function bodies are checked and builds every symbol table the
 other mixins read (`fns`, `methods`, `structs`, `enums`, `traits`, ...).
 Also evaluates `const` items and normalizes const-named array lengths in types.
 """
-import re
-
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
@@ -21,24 +19,49 @@ class CollectMixin:
     }
 
     # ------------------------------------------------------ const / static
-    CONST_LEN_RE = re.compile(r"\[([^\[\]]+);([A-Za-z_][A-Za-z0-9_]*)\]")
-
     def norm_type(self, t):
-        """Resolve const names used as array lengths: `[Planet;N]` -> `[Planet;5]`."""
-        if not t or ";" not in t:
+        """Resolve const names used as array lengths: `[Planet;N]` -> `[Planet;5]`.
+
+        Handles nested arrays (`[[bool; N]; M]`) and slice types `[T]`."""
+        if not t or "[" not in t:
             return t
-        prev = None
-        while prev != t:
-            prev = t
-
-            def repl(m):
-                entry = self.consts.get(m.group(2))
+        out = []
+        i = 0
+        while i < len(t):
+            ch = t[i]
+            if ch != "[":
+                out.append(ch)
+                i += 1
+                continue
+            depth = 1
+            j = i + 1
+            while j < len(t) and depth:
+                if t[j] == "[":
+                    depth += 1
+                elif t[j] == "]":
+                    depth -= 1
+                j += 1
+            inner = t[i + 1:j - 1]
+            depth2, semi = 0, -1
+            for k, c in enumerate(inner):
+                if c in "<([":
+                    depth2 += 1
+                elif c in ">)]":
+                    depth2 -= 1
+                elif c == ";" and depth2 == 0:
+                    semi = k
+                    break
+            if semi >= 0:
+                elem = self.norm_type(inner[:semi])
+                n = inner[semi + 1:].strip()
+                entry = self.consts.get(n)
                 if entry is not None and isinstance(entry[1], int) and not isinstance(entry[1], bool):
-                    return f"[{m.group(1)};{entry[1]}]"
-                return m.group(0)
-
-            t = self.CONST_LEN_RE.sub(repl, t)
-        return t
+                    n = str(entry[1])
+                out.append(f"[{elem};{n}]")
+            else:
+                out.append(f"[{self.norm_type(inner)}]")
+            i = j
+        return "".join(out)
 
     def _eval_const(self, e):
         """Evaluate a const expression. Raises KeyError(name) for an unknown name."""

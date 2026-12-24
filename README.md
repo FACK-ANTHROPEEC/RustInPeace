@@ -58,8 +58,9 @@ Rust's dev profile), so fib and tight loops got measurably slower. We consider t
 ## Real Rust, not our own examples
 
 `corpus/` holds real programs **nobody wrote for this compiler**, kept unmodified, and
-checked against `rustc` byte-for-byte. First guest: the Benchmarks Game's
-**n-body** (Rust #1, by the Rust Project Developers / TeXitoi).
+checked against `rustc` byte-for-byte: the Benchmarks Game's **n-body** (Rust #1, by the
+Rust Project Developers / TeXitoi) and Rosetta Code's **sieve of Eratosthenes**,
+**100 doors**, and **N-queens problem**.
 
 ```
 $ python -m rustinpeace run corpus/benchmarks-game/nbody.rs
@@ -72,7 +73,10 @@ $ ./nbody.rust_run            # same source, built by rustc 1.98.1
 
 It needed `const`/`static` items, `&[T]`/`&mut [T]` slices, `&mut &mut T` indirection,
 `std::mem::replace`, `std::env::args_os()`, iterator `clone()`, `f64::sqrt`, compound
-assignment and `break` in expression position. See `corpus/README.md` for the wall list.
+assignment and `break` in expression position. The Rosetta Code guests added pattern
+references (`|&x|`, `&(a, b)`), `filter_map`, method turbofish (`collect::<Vec<String>>()`),
+`join`, const array repeat counts, scalar `&mut` boxes with reborrow, and `*count += 1`.
+See `corpus/README.md` for the full wall list.
 
 ```
 $ python -m rustinpeace run examples/fib.rs
@@ -100,7 +104,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 144 tests, all passing (slowly)
+python -m unittest discover -s tests           # 147 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -206,13 +210,16 @@ arrays / custom `Iterator` types ·
 `return` and tail expressions · `?` operator in functions returning `Result` or `Option` ·
 operators `+ - * / % == != < > <= >= && || !` · compound assignment `+= -= *= /= %=`
 (routed through the same i64 overflow helpers) · `const` and `static` items (compile-time
-integer/float const expressions; consts usable as array lengths like `[Planet; N_BODIES]`) ·
+integer/float const expressions; consts usable as array lengths like `[Planet; N_BODIES]`
+and as array repeat counts like `[[false; N]; N]`) ·
 integer widths `usize` / `isize` / `i32` … aliased to `i64`, `f32` to `f64` ·
 lifetime parameters (`fn f<'a, T>(r: &'a mut [T])`) parsed and erased (no lifetime checking) ·
 `&[T]` / `&mut [T]` slice references (arrays and `Vec` coerce to them): indexing through the
 reference, `len`, `is_empty`, `iter`, `iter_mut`, `split_at_mut`, `for x in slice.iter_mut()` ·
 `&mut &mut T` is a real indirection (one-element box + write-back at call sites), so
-`*r = value` and `std::mem::replace(r, value)` work · `break` / `continue` / `return` are
+`*r = value` and `std::mem::replace(r, value)` work; scalar `&mut i64` / `&mut f64` / `&mut bool`
+parameters are boxed too, `*count += 1` mutates the caller's value, and `&mut r` reborrows
+instead of adding a reference layer · `break` / `continue` / `return` are
 expressions too (e.g. `None => break` match arms) ·
 true `i64` literals with range checking (`-9223372036854775808..=9223372036854775807`; out-of-range is a
 compile error), overflow checks on `+ - * / % -x` that panic in dev and wrap in `run -O` (release) ·
@@ -222,25 +229,25 @@ compile error), overflow checks on `+ - * / % -x` that panic in dev and wrap in 
 `match` with literal / identifier / `_` / `Some(v)` / `None` / `Ok(v)` / `Err(e)` / `Enum::Variant(x, y)` /
 nested patterns (`Some(Some(x))`) / or-patterns (`1 | 2`, `A(x) | B(x)`) / `@` bindings / guards
 (`pat if cond =>`), plus exhaustiveness checking (guarded arms don't count) ·
-fixed-size arrays `[T; N]`: type syntax (nested too), `[a, b, c]`, `[value; n]` (requires `Copy` and a literal count),
-indexing/assignment, `len`, `is_empty`, `iter` / `into_iter`, `clone`, `for x in arr` ·
+fixed-size arrays `[T; N]`: type syntax (nested too), `[a, b, c]`, `[value; n]` (requires `Copy`; count is a literal or `const`),
+indexing/assignment (including nested `board[row][i] = true`), `len`, `is_empty`, `iter` / `into_iter`, `clone`, `for x in arr` ·
 tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
 `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`, `and_then`, `clone`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`, `ok`, `clone`) ·
 `f64` methods `sqrt`, `abs`, `floor`, `ceil`, `round`, `powi` ·
 `std::env::args_os()` (`.nth(i)` → `Option<OsString>`, `into_string()` → `Result<String, OsString>`) ·
 `std::mem::replace(&mut dst, value)` · iterator `clone()` (copies the current position) ·
-`Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `clone`, indexing) ·
+`Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `join`, `clone`, indexing) ·
 slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` and `&s[1..3]` on strings
 (slices are copies; single-index reads/writes and slices panic with Rust-ish messages when out of bounds) ·
 `String` (`String::from`, `push_str`, `push(char)`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`,
 `trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `parse`) ·
 `char` literals (`'a'`, `'\n'`, `'\''` …), `chars()` yields `char`, pattern literals like `'0' | '1'` ·
-closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|`, block bodies, zero-arg `|| ...`,
+closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|` / `|&x|` / `&(a, b)` patterns, block bodies, zero-arg `|| ...`,
 `fn(i64) -> i64` types (closures stored in variables, called, passed to functions) ·
 **lazy** iterator adapters on `Iter<T>` / `Chars` / arrays / types implementing `Iterator`: `map`, `filter`,
-`enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
-`collect()` → `Vec<T>`, `sum()` → number, `count()` → `i64`) ·
+`filter_map`, `enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
+`collect()` → `Vec<T>`, `sum()` → number, `count()` → `i64`; method turbofish like `collect::<Vec<String>>()` checks the type argument) ·
 built-in `Iterator` trait (`fn next(&mut self) -> Option<Self::Item>` written as `-> Option<T>`):
 `impl Iterator for Counter { fn next(&mut self) -> Option<i64> { ... } }`, then `.next()`, adapters, `collect()`
 and `for x in counter` all work; `while let Some(v) = it.next()` too ·
@@ -277,8 +284,7 @@ inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) �
 Not supported (a non-exhaustive list, ironically): lifetime *checking* (lifetimes are parsed
 and erased), `mod`, slice *views* (slicing copies into a new `Vec`/`str`; `&[T]`/`&mut [T]`
 references alias the original array/Vec but cannot be produced by slicing or from arrays with
-`&arr[a..b]`), array repeat counts that are not integer literals
-(`[0; N]` with a `const` is out — only `[0; 5]`; the *type* `[T; N]` does accept a `const`),
+`&arr[a..b]`), array repeat counts that are not integer literals or `const` names,
 `let-else`, refutable `let` patterns, struct update
 syntax, positional index arguments (`{0}`), casts outside the i64/f64/bool/char table, and any macro
 that isn't one of the eleven above.
@@ -293,8 +299,8 @@ built-in lints above (unknown lint names are accepted and ignored); other attrib
 Multi-error checking recovers at statement and item boundaries, so an error in one expression can produce
 follow-up errors in later statements, and lex/parse errors still abort at the first one.
 
-Generics are simplified: no turbofish (`id::<i64>(x)` — annotate the binding or the
-parameter instead), no generic methods (`impl<T> Pair<T>` may only hold methods on
+Generics are simplified: no function turbofish (`id::<i64>(x)` — annotate the binding or the
+parameter instead; *method* turbofish such as `collect::<Vec<String>>()` works), no generic methods (`impl<T> Pair<T>` may only hold methods on
 `Pair<T>` itself, and the impl must be written `impl<T> Pair<T>`), no `where` clauses,
 associated types or const generics, and types are erased to Python at runtime. A
 type parameter `T` is opaque: without `T: Copy` it can't be moved out of, without

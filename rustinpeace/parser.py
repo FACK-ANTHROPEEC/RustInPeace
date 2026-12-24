@@ -818,7 +818,7 @@ class Parser:
 
     def parse_closure_param(self):
         t = self.peek()
-        if t.kind == "(":
+        if t.kind in ("(", "&"):
             pat = self.parse_pat_single()
             ty = None
             if self.at(":"):
@@ -852,9 +852,20 @@ class Parser:
             elif t.kind == ".":
                 self.eat(".")
                 name_tok = self.expect("IDENT")
+                targs = None
+                if self.at("::") and self.peek(1).kind == "<":
+                    self.eat("::")
+                    self.eat("<")
+                    targs = [self.parse_type()]
+                    while self.at(","):
+                        self.eat(",")
+                        if self.at(">"):
+                            break
+                        targs.append(self.parse_type())
+                    self.expect(">")
                 if self.at("("):
                     args = self.parse_args()
-                    e = A.MethodCall(e, name_tok.text, args, span=e.span)
+                    e = A.MethodCall(e, name_tok.text, args, span=e.span, turbofish=targs)
                 else:
                     e = A.Field(e, name_tok.text, span=e.span)
             elif t.kind == "[":
@@ -1062,6 +1073,13 @@ class Parser:
                 return A.PatTuple(items, span=_span(t, close))
             close = self.expect(")")
             return first       # `(pat)`: grouping only; a 1-tuple needs `(pat,)`
+        if t.kind == "&":
+            self.eat("&")
+            mut = False
+            if self.at("MUT"):
+                self.eat("MUT")
+                mut = True
+            return A.PatRef(self.parse_pat_single(), mutable=mut, span=_span(t))
         if t.kind == "IDENT":
             if t.text == "_":
                 self.eat()

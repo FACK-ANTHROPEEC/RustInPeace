@@ -7,6 +7,8 @@ from .checker_types import Var, base, compat, split_args, subst_type, tuple_elem
 class PatternMixin:
     def _pat_moves(self, pat):
         """Does this pattern bind a value by move (so matching moves the scrutinee)?"""
+        if isinstance(pat, A.PatRef):
+            return False        # matching through a reference does not move
         if isinstance(pat, A.PatIdent):
             return True
         if isinstance(pat, A.PatAt):
@@ -21,6 +23,8 @@ class PatternMixin:
 
     def _check_pattern(self, pat, st):
         """Returns (refutable, coverage_keys). Binds variables into self.scopes[-1]."""
+        if isinstance(pat, A.PatRef):
+            return self._check_pattern(pat.sub, base(st))
         if isinstance(pat, A.PatWild):
             return False, []
         if isinstance(pat, A.PatIdent):

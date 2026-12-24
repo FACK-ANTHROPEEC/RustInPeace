@@ -40,6 +40,11 @@ def py_type(t):
     return None
 
 
+def is_scalar_mut_ref(t):
+    """`&mut i64` and friends: Python ints are immutable, so these are boxed `[value]`."""
+    return t.startswith("&mut ") and base(t) in ("i64", "f64", "bool", "char")
+
+
 class CodeGen:
     def __init__(self, program, filename="<source>"):
         self.program = program
@@ -507,6 +512,8 @@ class CodeGen:
                 recv = self.gen_expr(e.place.recv)
                 idx = self.gen_expr(e.place.index)
                 self.emit(f"_rp_set_index({recv}, {idx}, {val}, {self.loc(e.place)})")
+            elif isinstance(e.place, A.Unary) and e.place.op == "*" and isinstance(e.place.expr, A.Ident):
+                self.emit(f"{self.lookup(e.place.expr.name)}[0] = {val}")
             else:
                 self.emit(f"{self.gen_place(e.place)} = {val}")
             return
@@ -514,7 +521,8 @@ class CodeGen:
             val = self.gen_typed_value(e.value)
             if isinstance(e.place, A.Unary) and e.place.op == "*" and isinstance(e.place.expr, A.Ident):
                 inner = e.place.expr
-                if getattr(inner, "ty", "").startswith("&mut &mut "):
+                ity = getattr(inner, "ty", "")
+                if ity.startswith("&mut &mut ") or is_scalar_mut_ref(ity):
                     self.emit(f"{self.lookup(inner.name)}[0] = {val}")
                     return
                 raise CompileError(
@@ -586,6 +594,8 @@ class CodeGen:
 
     def py_target(self, pat, declare=False):
         """Python target/unpacking expression for a simple pattern."""
+        if isinstance(pat, A.PatRef):
+            return self.py_target(pat.sub, declare)
         if isinstance(pat, A.PatWild):
             return self.fresh("discard")
         if isinstance(pat, (A.PatIdent, A.PatAt)):
@@ -695,6 +705,8 @@ class CodeGen:
 
     def gen_pattern(self, pat, tmp):
         """Return (python_condition, [(name, accessor_expression, type), ...])."""
+        if isinstance(pat, A.PatRef):
+            return self.gen_pattern(pat.sub, tmp)
         if isinstance(pat, A.PatWild):
             return "True", []
         if isinstance(pat, A.PatIdent):
@@ -770,6 +782,8 @@ class CodeGen:
                 return repr(self.consts[e.name])
             if getattr(e, "ty", "").startswith("&mut &mut "):
                 return f"{self.lookup(e.name)}[0]"
+            if is_scalar_mut_ref(getattr(e, "ty", "")):
+                return f"{self.lookup(e.name)}[0]"
             return self.lookup(e.name)
         if isinstance(e, A.Path):
             parts = e.parts
@@ -787,8 +801,13 @@ class CodeGen:
                 return f"(-{inner})"
             if e.op == "!":
                 return f"(not {inner})"
-            if e.op == "&mut" and getattr(e, "ty", "").startswith("&mut &mut "):
-                return f"[{inner}]"
+            if e.op == "&mut":
+                if isinstance(e.expr, A.Ident):
+                    ity = getattr(e.expr, "ty", "")
+                    if is_scalar_mut_ref(ity):
+                        return self.lookup(e.expr.name)  # reborrow shares the box
+                if getattr(e, "ty", "").startswith("&mut &mut "):
+                    return f"[{inner}]"
             if e.op in ("&", "&mut", "*"):
                 return inner
             raise CompileError(f"internal codegen error: unary `{e.op}`")
@@ -960,16 +979,27 @@ class CodeGen:
         exprs = []
         writebacks = []
         for a in arg_nodes:
-            if (isinstance(a, A.Unary) and a.op == "&mut"
-                    and getattr(a, "ty", "").startswith("&mut &mut ")
-                    and isinstance(a.expr, A.Ident)):
+            if (isinstance(a, A.Unary) and a.op == "&mut" and isinstance(a.expr, A.Ident)):
                 var = a.expr.name
-                box = self.fresh("box")
-                self.emit(f"{box} = [{self.lookup(var)}]")
-                exprs.append(box)
-                writebacks.append((var, box))
-            else:
-                exprs.append(self.gen_typed_value(a))
+                vty = getattr(a.expr, "ty", "")
+                if is_scalar_mut_ref(vty):
+                    # reborrow of an existing scalar box: share it directly
+                    exprs.append(self.lookup(var))
+                    continue
+                if base(vty) in ("i64", "f64", "bool", "char"):
+                    # `&mut x` on a plain scalar local: box it and write back
+                    box = self.fresh("box")
+                    self.emit(f"{box} = [{self.lookup(var)}]")
+                    exprs.append(box)
+                    writebacks.append((var, box))
+                    continue
+                if getattr(a, "ty", "").startswith("&mut &mut "):
+                    box = self.fresh("box")
+                    self.emit(f"{box} = [{self.lookup(var)}]")
+                    exprs.append(box)
+                    writebacks.append((var, box))
+                    continue
+            exprs.append(self.gen_typed_value(a))
         return ", ".join(exprs), writebacks
 
     def _apply_writebacks(self, call, writebacks):
@@ -1060,6 +1090,8 @@ class CodeGen:
             return f"_rp_iter({rcv()})"
         if name == "split_at_mut":
             return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
+        if name == "join":
+            return f"_rp_join({rcv()}, {args})"
         if name == "and_then":
             return f"_rp_and_then({rcv()}, {args})"
         if name == "ok":
@@ -1118,7 +1150,8 @@ class CodeGen:
         if name == "parse":
             return f"_rp_parse_i64({rcv()})"
         adapters = {
-            "map": "_rp_map", "filter": "_rp_filter", "enumerate": "_rp_enumerate",
+            "map": "_rp_map", "filter": "_rp_filter", "filter_map": "_rp_filter_map",
+            "enumerate": "_rp_enumerate",
             "sum": "_rp_sum", "collect": "_rp_collect", "count": "_rp_count",
             "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
         }

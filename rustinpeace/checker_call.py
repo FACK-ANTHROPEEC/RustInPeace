@@ -227,6 +227,16 @@ class CallMixin:
                 hits.append((t, self.traits[t][name]))
         return hits
 
+    def _apply_turbofish(self, e, actual):
+        """Method turbofish `x.collect::<Vec<String>>()`: validate the declared
+        type argument against the method's inferred return type."""
+        if not e.turbofish:
+            return actual
+        declared = self.norm_type(e.turbofish[0])
+        if not compat(declared, base(actual)):
+            self.type_mismatch(declared, base(actual), e.span)
+        return declared
+
     def _check_method(self, e):
         marker = len(self.borrows)
         try:
@@ -268,7 +278,7 @@ class CallMixin:
                 return f"Option<{elem}>"
             adapted = self._check_adapter(e, elem)
             if adapted is not None:
-                return adapted
+                return self._apply_turbofish(e, adapted)
         trait_hit = self._trait_method_candidates(head, name)
         if len(trait_hit) > 1:
             names = ", ".join(f"`{t}`" for t, _ in trait_hit)
@@ -343,6 +353,13 @@ class CallMixin:
                 self._arity(0, args, e, "method `iter`")
                 e.call_kind = "builtin"
                 return f"Iter<{elem}>"
+            if name == "join" and elem in ("String", "str"):
+                self._arity(1, args, e, "method `join`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
+                return "String"
             self.no_method(name, rt, e.span)
 
         ap = array_parts(rt)
@@ -417,7 +434,7 @@ class CallMixin:
                 return rt
             adapted = self._check_adapter(e, elem)
             if adapted is not None:
-                return adapted
+                return self._apply_turbofish(e, adapted)
 
         if rt in ("String", "str"):
             if name == "len":

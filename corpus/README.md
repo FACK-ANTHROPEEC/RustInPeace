@@ -3,6 +3,8 @@
 Programs in this folder are **not written for rustinpeace** and are kept
 **unmodified**. They are the honest test: if the compiler can run code it did
 not author, it is a compiler; if it only runs its own examples, it is a demo.
+Every file is run through the normal CLI and its stdout is compared with
+`rustc 1.98.1` output.
 
 ## The Computer Language Benchmarks Game
 
@@ -38,4 +40,49 @@ What the compiler had to grow to run it unmodified: `const` / `static` items
 `split_at_mut`, `iter_mut`, iterator `clone()`, `f64::sqrt`, compound assignment
 `-= +=`, and `break` / `return` as expression-position diverging values.
 
-Next targets: `fannkuch-redux`, `spectral-norm`, `binary-trees` (needs `Box`).
+## Rosetta Code
+
+Source: <https://github.com/acmeism/RosettaCodeData> (`Task/<task>/Rust/*.rs`).
+
+| File | Rosetta task | Status |
+|---|---|---|
+| `rosettacode/sieve-of-eratosthenes.rs` | Sieve of Eratosthenes (task `Sieve-of-Eratosthenes`, Rust #2) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/100-doors.rs` | 100 doors (task `100-doors`, Rust #1) | compiles unmodified; 100 lines match `rustc 1.98.1` |
+| `rosettacode/n-queens-problem.rs` | N-queens problem (task `N-queens-problem`, Rust #1) | compiles unmodified; 829 lines (all 92 solutions) match `rustc 1.98.1` |
+
+Reference outputs (rustc 1.98.1):
+
+```
+$ sieve-of-eratosthenes
+[2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+
+$ 100-doors            # first / last lines
+Door 1 is open.
+...
+Door 100 is open.
+
+$ n-queens-problem     # 829 lines; last line
+Found 92 solutions
+```
+
+`tests/test_rustinpeace.py::CorpusRosettaCodeTest` runs all three and asserts the
+output (`100-doors` line-by-line, `n-queens` by line count + final line + sha256
+of the normalized stdout, `sieve` exact).
+
+What the compiler had to grow for these three:
+
+- `sieve-of-eratosthenes.rs`: iterator `filter_map`, pattern references in closure
+  parameters (`|(pr, &is_pr)|`), `Vec<usize>` collecting through `enumerate`.
+- `100-doors.rs`: pattern references in `for` (`for (i, &is_open) in ...enumerate()`).
+- `n-queens-problem.rs`: method turbofish `collect::<Vec<String>>()`, `Vec<String>::join`,
+  pattern references in closures (`|&x|`), nested array repeat counts from a `const`
+  (`[[false; N]; N]`), mutable scalar references (`&mut i64`) as boxed values with
+  write-back at call sites, `*count += 1`, reborrow `&mut r` without adding a reference
+  layer, nested array index assignment (`board[row][i] = true`), `&mut &mut` reborrow
+  compatibility in calls.
+
+## Next targets
+
+The other Benchmarks Game Rust entries (`fannkuch-redux`, `spectral-norm`,
+`binary-trees`) depend on threads, `rayon`, `typed_arena`, or `Box`, so they are not
+single-file guests yet. Continue with self-contained Rosetta Code tasks instead.
