@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 151 tests, ~3 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 156 tests, ~3 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -525,6 +525,12 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   against the inferred type), `Vec<String>::join`, const names as array repeat counts,
   scalar `&mut i64` / `&mut f64` / `&mut bool` boxed values + write-back, reborrow `&mut r`
   coercion in calls, `*count += 1`, nested array index assignment.
+- Second Rosetta batch: `string-case.rs`, `towers-of-hanoi.rs`, `sum-of-squares.rs`,
+  `count-occurrences-of-a-substring.rs`, `read-entire-file.rs` all compile unmodified and
+  match `rustc 1.98.1`. Added: `Iterator::fold`, `str::matches` (lazy `Iter<str>`), trailing-dot
+  float literals (`0.`), Rust `f64` `Display` (`0` instead of `0.0`; exponent-expanded otherwise),
+  `std::fs::File` / `std::io::Read` mini-std imports, `File::open`, `read_to_end(&mut Vec<u8>)`,
+  `String::from_utf8`.
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 

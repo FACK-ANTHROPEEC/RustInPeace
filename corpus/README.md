@@ -49,6 +49,11 @@ Source: <https://github.com/acmeism/RosettaCodeData> (`Task/<task>/Rust/*.rs`).
 | `rosettacode/sieve-of-eratosthenes.rs` | Sieve of Eratosthenes (task `Sieve-of-Eratosthenes`, Rust #2) | compiles unmodified; stdout matches `rustc 1.98.1` |
 | `rosettacode/100-doors.rs` | 100 doors (task `100-doors`, Rust #1) | compiles unmodified; 100 lines match `rustc 1.98.1` |
 | `rosettacode/n-queens-problem.rs` | N-queens problem (task `N-queens-problem`, Rust #1) | compiles unmodified; 829 lines (all 92 solutions) match `rustc 1.98.1` |
+| `rosettacode/string-case.rs` | String case (task `String-case`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/towers-of-hanoi.rs` | Towers of Hanoi (task `Towers-of-Hanoi`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/sum-of-squares.rs` | Sum of squares (task `Sum-of-squares`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/count-occurrences-of-a-substring.rs` | Count occurrences of a substring (task `Count-occurrences-of-a-substring`) | compiles unmodified; stdout matches `rustc 1.98.1` |
+| `rosettacode/read-entire-file.rs` | Read entire file (task `Read-entire-file`) | compiles unmodified; reads `somefile.txt` and stdout matches `rustc 1.98.1` |
 
 Reference outputs (rustc 1.98.1):
 
@@ -65,9 +70,8 @@ $ n-queens-problem     # 829 lines; last line
 Found 92 solutions
 ```
 
-`tests/test_rustinpeace.py::CorpusRosettaCodeTest` runs all three and asserts the
-output (`100-doors` line-by-line, `n-queens` by line count + final line + sha256
-of the normalized stdout, `sieve` exact).
+`tests/test_rustinpeace.py::CorpusRosettaCodeTest` runs all of these and asserts the
+exact rustc output (line-by-line, or by line count + sha256 for the long ones).
 
 What the compiler had to grow for these three:
 
@@ -80,6 +84,11 @@ What the compiler had to grow for these three:
   write-back at call sites, `*count += 1`, reborrow `&mut r` without adding a reference
   layer, nested array index assignment (`board[row][i] = true`), `&mut &mut` reborrow
   compatibility in calls.
+- `sum-of-squares.rs`: `Iterator::fold` (pull-based, with closure pattern `|&num|`),
+  trailing-dot float literal `0.`, Rust `Display` formatting for `f64` (`0`, not `0.0`).
+- `count-occurrences-of-a-substring.rs`: `str::matches` returning a lazy `Iter<str>`.
+- `read-entire-file.rs`: `std::fs::File`, `std::io::Read`, `File::open` →
+  `Result<File, _>`, `File::read_to_end(&mut Vec<u8>)`, `String::from_utf8`.
 
 ## Next targets
 

@@ -298,6 +298,48 @@ class CorpusRosettaCodeTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(norm).hexdigest(),
                          "32eeea31d029d687208dfeaa8096ccf39a20d422ec3f2e3016fba61d43dc3729")
 
+    def test_string_case(self):
+        r = run_cli("run", "corpus/rosettacode/string-case.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["JALAPEÑO", "jalapeño"])
+
+    def test_towers_of_hanoi(self):
+        r = run_cli("run", "corpus/rosettacode/towers-of-hanoi.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        moves = []
+        def hanoi(n, a, b, c):
+            if n > 0:
+                hanoi(n - 1, a, c, b)
+                moves.append(f"Move disk from pole {a} to pole {b}")
+                hanoi(n - 1, c, b, a)
+        hanoi(4, 1, 2, 3)
+        self.assertEqual(r.stdout.splitlines(), moves)
+
+    def test_sum_of_squares(self):
+        r = run_cli("run", "corpus/rosettacode/sum-of-squares.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["151.33999999999997", "0"])
+
+    def test_count_occurrences_of_a_substring(self):
+        r = run_cli("run", "corpus/rosettacode/count-occurrences-of-a-substring.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["3", "2"])
+
+    def test_read_entire_file(self):
+        import os
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "somefile.txt").write_bytes(b"hello\n")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(ROOT)
+            r = subprocess.run(
+                [sys.executable, "-m", "rustinpeace", "run",
+                 str(ROOT / "corpus/rosettacode/read-entire-file.rs")],
+                cwd=td, capture_output=True, text=True, encoding="utf-8", env=env)
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertEqual(r.stdout, "Read 6 bytes\nhello\n\n")
+
 
 class CargoMultiFileTest(unittest.TestCase):
     """Cargo directories and `mod foo;` multi-file crates."""

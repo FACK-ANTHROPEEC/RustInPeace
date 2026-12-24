@@ -139,7 +139,8 @@ class CheckerSplitTests(unittest.TestCase):
         for name in ("check", "lookup", "type_mismatch", "no_method", "_check_one"):
             self.assertIn(name, Checker.__dict__)
         self.assertEqual(CollectMixin.MINI_STD, {
-            ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "vec", "Vec")})
+            ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "vec", "Vec"),
+            ("std", "fs", "File"), ("std", "io", "Read")})
         self.assertTrue(hasattr(Checker, "MINI_STD"))
 
 

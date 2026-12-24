@@ -92,6 +92,23 @@ def _rp_fmt(fmt, args):
     return "".join(out)
 
 
+def _rp_f64_str(x):
+    """Rust's Display for f64: shortest decimal, no exponent, no trailing `.0`."""
+    if x != x:
+        return "NaN"
+    if x == float("inf"):
+        return "inf"
+    if x == float("-inf"):
+        return "-inf"
+    s = repr(x)
+    if "e" in s or "E" in s:
+        from decimal import Decimal
+        s = format(Decimal(s), "f")
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
+
+
 def _rp_fmt_one(val, spec):
     if spec.startswith(":"):
         spec = spec[1:]
@@ -100,11 +117,15 @@ def _rp_fmt_one(val, spec):
             return "true"
         if val is False:
             return "false"
+        if isinstance(val, float):
+            return _rp_f64_str(val)
         return str(val)
     if spec == "?":
         return _rp_debug(val)
     if spec.startswith("."):
         return format(val, spec + ("" if spec[-1] in "feg" else "f"))
+    if isinstance(val, float):
+        return _rp_f64_str(val)
     return str(val)
 
 
@@ -549,6 +570,29 @@ def _rp_filter_map(it, f):
     return _RpFilterMap(it, f)
 
 
+def _rp_fold(it, init, f):
+    acc = init
+    for x in it:
+        acc = f(acc, x)
+    return acc
+
+
+def _rp_matches(s, pat):
+    if not pat:
+        return iter(())
+    def gen():
+        i = 0
+        n = len(s)
+        m = len(pat)
+        while i <= n - m:
+            j = s.find(pat, i)
+            if j < 0:
+                return
+            yield s[j:j + m]
+            i = j + m
+    return gen()
+
+
 def _rp_enumerate(it):
     return _RpEnumerate(it)
 
@@ -571,6 +615,40 @@ def _rp_collect(it):
 
 def _rp_join(seq, sep):
     return sep.join(_rp_to_string(x) for x in seq)
+
+
+class _RpFile:
+    __slots__ = ("f",)
+
+    def __init__(self, f):
+        self.f = f
+
+
+def _rp_file_open(path, loc=None):
+    try:
+        return _RpOk(_RpFile(open(str(path), "rb")))
+    except OSError as exc:
+        return _RpErr("No such file or directory (os error %s)" % (exc.errno,))
+
+
+def _rp_file_read_to_end(f, buf, loc=None):
+    try:
+        data = f.f.read()
+    except OSError as exc:
+        return _RpErr(str(exc))
+    buf.extend(data)
+    return _RpOk(len(data))
+
+
+def _rp_from_utf8(data, loc=None):
+    try:
+        return _RpOk(bytes(data).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _RpErr("invalid utf-8 sequence")
+
+
+def _rp_io_flush():
+    return _RpOk(None)
 
 
 def _rp_count(it):

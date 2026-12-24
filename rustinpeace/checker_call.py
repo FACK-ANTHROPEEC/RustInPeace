@@ -70,6 +70,21 @@ class CallMixin:
             return fn.ret
         if isinstance(callee, A.Path):
             parts = callee.parts
+            full = tuple(parts)
+            if parts and parts[0] in self.uses:
+                self.used_imports.add(parts[0])
+                full = tuple(self.uses[parts[0]]) + tuple(parts[1:])
+            if full == ("std", "fs", "File", "open"):
+                self._arity(1, args, e, "function `File::open`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "file_open"
+                return "Result<File,String>"
+            if full == ("std", "io", "Write", "flush"):
+                self._arity(0, args, e, "method `flush`")
+                e.call_kind = "io_flush"
+                return "Result<(),String>"
             if tuple(parts) in (("std", "cmp", "max"), ("std", "cmp", "min")):
                 return self._check_mini_std_call(tuple(parts), args, e)
             if parts == ["std", "env", "args_os"]:
@@ -109,6 +124,14 @@ class CallMixin:
                     self.type_mismatch("&str", t, args[0].span)
                 e.call_kind = "string_from"
                 return "String"
+            if parts == ["String", "from_utf8"]:
+                self._arity(1, args, e, "function `String::from_utf8`")
+                t = base(self.check_expr(args[0]))
+                if not (t.startswith("Vec<") and t.endswith(">")):
+                    self.type_mismatch("Vec<u8>", t, args[0].span)
+                self.move_if_needed(args[0])
+                e.call_kind = "from_utf8"
+                return "Result<String,String>"
             if parts == ["Vec", "new"]:
                 self._arity(0, args, e, "function `Vec::new`")
                 e.call_kind = "vec_new"
@@ -494,6 +517,13 @@ class CallMixin:
                     self.type_mismatch("&str", t, args[0].span)
                 e.call_kind = "builtin"
                 return "Vec<str>"
+            if name == "matches":
+                self._arity(1, args, e, "method `matches`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String", "char"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
+                return "Iter<str>"
             if name == "replace":
                 self._arity(2, args, e, "method `replace`")
                 t0 = base(self.check_expr(args[0]))
@@ -519,6 +549,20 @@ class CallMixin:
                 self._arity(0, args, e, "method `clone`")
                 e.call_kind = "builtin"
                 return "char"
+            self.no_method(name, rt, e.span)
+
+        if rt == "File":
+            if name == "read_to_end":
+                self._arity(1, args, e, "method `read_to_end`")
+                self.require_mut_borrow(recv)
+                t = base(self.check_expr(args[0]))
+                if not (t.startswith("Vec<") and t.endswith(">")):
+                    self.type_mismatch("&mut Vec<u8>", t, args[0].span)
+                for local, upath in self.uses.items():
+                    if upath == ("std", "io", "Read"):
+                        self.used_imports.add(local)
+                e.call_kind = "builtin"
+                return "Result<i64,String>"
             self.no_method(name, rt, e.span)
 
         if rt == "f64":

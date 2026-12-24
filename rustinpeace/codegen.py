@@ -1035,6 +1035,12 @@ class CodeGen:
             return f"_RpErr({args})"
         if kind == "string_from":
             return f"_rp_to_string({args})"
+        if kind == "file_open":
+            return f"_rp_file_open({args}, {self.loc(e)})"
+        if kind == "from_utf8":
+            return f"_rp_from_utf8({args}, {self.loc(e)})"
+        if kind == "io_flush":
+            return "_rp_io_flush()"
         if kind == "vec_new":
             return "[]"
         if kind == "enum_variant":
@@ -1090,6 +1096,8 @@ class CodeGen:
             return f"_rp_iter({rcv()})"
         if name == "split_at_mut":
             return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
+        if name == "read_to_end":
+            return f"_rp_file_read_to_end({rcv()}, {args}, {self.loc(e)})"
         if name == "join":
             return f"_rp_join({rcv()}, {args})"
         if name == "and_then":
@@ -1145,13 +1153,15 @@ class CodeGen:
             return f"{rcv()}.endswith({args})"
         if name == "split":
             return f"_rp_split({rcv()}, {args}, {self.loc(e)})"
+        if name == "matches":
+            return f"_rp_matches({rcv()}, {args})"
         if name == "replace":
             return f"{rcv()}.replace({args})"
         if name == "parse":
             return f"_rp_parse_i64({rcv()})"
         adapters = {
             "map": "_rp_map", "filter": "_rp_filter", "filter_map": "_rp_filter_map",
-            "enumerate": "_rp_enumerate",
+            "fold": "_rp_fold", "enumerate": "_rp_enumerate",
             "sum": "_rp_sum", "collect": "_rp_collect", "count": "_rp_count",
             "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
         }

@@ -60,7 +60,8 @@ Rust's dev profile), so fib and tight loops got measurably slower. We consider t
 `corpus/` holds real programs **nobody wrote for this compiler**, kept unmodified, and
 checked against `rustc` byte-for-byte: the Benchmarks Game's **n-body** (Rust #1, by the
 Rust Project Developers / TeXitoi) and Rosetta Code's **sieve of Eratosthenes**,
-**100 doors**, and **N-queens problem**.
+**100 doors**, **N-queens problem**, **sum of squares**, **string case**, **towers of Hanoi**,
+**count occurrences of a substring**, and **read entire file**.
 
 ```
 $ python -m rustinpeace run corpus/benchmarks-game/nbody.rs
@@ -105,7 +106,7 @@ python -m rustinpeace run examples/fib.rs
 python -m rustinpeace run path/to/crate/        # Cargo dir: src/main.rs + mod files
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 151 tests, all passing (slowly)
+python -m unittest discover -s tests           # 156 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -235,19 +236,20 @@ indexing/assignment (including nested `board[row][i] = true`), `len`, `is_empty`
 tuples `(i64, String)` and unit `()` (types, values, returns, tuple patterns) ·
 `Option<T>` (`Some`, `None`, `unwrap`, `unwrap_or`, `is_some`, `is_none`, `and_then`, `clone`) ·
 `Result<T, E>` (`Ok`, `Err`, `unwrap`, `unwrap_or`, `is_ok`, `is_err`, `ok`, `clone`) ·
-`f64` methods `sqrt`, `abs`, `floor`, `ceil`, `round`, `powi` ·
+`f64` methods `sqrt`, `abs`, `floor`, `ceil`, `round`, `powi` · `Display` of `f64` matches Rust (`0`, not `0.0`) · trailing-dot float literals (`0.`) ·
 `std::env::args_os()` (`.nth(i)` → `Option<OsString>`, `into_string()` → `Result<String, OsString>`) ·
-`std::mem::replace(&mut dst, value)` · iterator `clone()` (copies the current position) ·
+`std::mem::replace(&mut dst, value)` · `std::fs::File` (`File::open`, `read_to_end(&mut Vec<u8>)`) ·
+`String::from_utf8` · `std::io::Read` / `std::io::Write::flush` imports · iterator `clone()` (copies the current position) ·
 `Vec<T>` (`Vec::new`, `vec![]`, `vec![x; n]`, `push`, `pop`, `len`, `is_empty`, `clear`, `iter`, `join`, `clone`, indexing) ·
 slicing `v[1..3]` / `&v[1..3]` / `&v[..]` / `&v[1..]` / `&v[..2]` / `&v[1..=3]` and `&s[1..3]` on strings
 (slices are copies; single-index reads/writes and slices panic with Rust-ish messages when out of bounds) ·
 `String` (`String::from`, `push_str`, `push(char)`, `len`, `is_empty`, `chars`, `to_string`, `clone`, `+`,
-`trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split`, `replace`, `parse`) ·
+`trim`, `to_uppercase`, `to_lowercase`, `contains`, `starts_with`, `ends_with`, `split`, `matches`, `replace`, `parse`) ·
 `char` literals (`'a'`, `'\n'`, `'\''` …), `chars()` yields `char`, pattern literals like `'0' | '1'` ·
 closures `|x| x * 2`, typed `|x: i64|`, pattern params `|(i, x)|` / `|&x|` / `&(a, b)` patterns, block bodies, zero-arg `|| ...`,
 `fn(i64) -> i64` types (closures stored in variables, called, passed to functions) ·
 **lazy** iterator adapters on `Iter<T>` / `Chars` / arrays / types implementing `Iterator`: `map`, `filter`,
-`filter_map`, `enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
+`filter_map`, `fold`, `enumerate`, `take`, `skip`, `rev`, `sum`, `collect`, `count` (pull-based Python iterators chained lazily;
 `collect()` → `Vec<T>`, `sum()` → number, `count()` → `i64`; method turbofish like `collect::<Vec<String>>()` checks the type argument) ·
 built-in `Iterator` trait (`fn next(&mut self) -> Option<Self::Item>` written as `-> Option<T>`):
 `impl Iterator for Counter { fn next(&mut self) -> Option<i64> { ... } }`, then `.next()`, adapters, `collect()`

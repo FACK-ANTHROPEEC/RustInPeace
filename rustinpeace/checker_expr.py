@@ -386,6 +386,25 @@ class ExprMixin:
                 self.type_mismatch("bool", base(ret), cl.body.span)
             e.call_kind = "builtin"
             return it_t
+        if name == "fold":
+            self._arity(2, args, e, "method `fold`")
+            acc_ty = base(self.check_expr(args[0]))
+            cl = args[1]
+            if not isinstance(cl, A.Closure):
+                t = base(self.check_expr(cl))
+                raise CompileError(
+                    f"the method `fold` expects a closure here, found `{t}`",
+                    code="E0277", span=cl.span,
+                    labels=[Label(cl.span, f"`{t}` is not a closure", True)],
+                    help="write a closure like `|acc, x| acc + x`")
+            t = self._check_closure(cl, params=[acc_ty, elem])
+            cl.ty = t
+            ret = fn_type_parts(t)[1]
+            if not compat(acc_ty, ret):
+                self.type_mismatch(acc_ty, base(ret), cl.body.span)
+            self.move_if_needed(args[0])
+            e.call_kind = "builtin"
+            return acc_ty
         if name == "filter_map":
             cl, ret = closure_arg("filter_map")
             if not (ret.startswith("Option<") and ret.endswith(">")):

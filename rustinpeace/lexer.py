@@ -197,7 +197,10 @@ def lex(src: str, filename: str = ""):
             while j < n and (src[j].isdigit() or src[j] == "_"):
                 j += 1
             is_float = False
-            if j < n and src[j] == "." and j + 1 < n and src[j + 1].isdigit():
+            if (j < n and src[j] == "."
+                    and not (j + 1 < n and (src[j + 1] in "._"
+                                            or src[j + 1].isalpha()))):
+                # `0.` / `1.` are floats in Rust; `1..2` stays an int + range
                 is_float = True
                 j += 1
                 while j < n and (src[j].isdigit() or src[j] == "_"):
