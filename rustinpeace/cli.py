@@ -24,6 +24,7 @@ from .diagnostics import (
     render_all,
 )
 from .lexer import lex
+from .macro_expand import preprocess_macros
 from .modules import flatten_program, load_program
 from .parser import Parser
 
@@ -165,6 +166,7 @@ def _check_program(program, filename="<source>"):
 
 
 def _compile_checked(source, filename="<source>"):
+    source = preprocess_macros(source, filename)
     tokens = lex(source, filename)
     program = Parser(tokens).parse_program()
     return _check_program(program, filename)
@@ -245,7 +247,15 @@ def _do(mode, arg, extra, opt=False, emit=None, error_format="human"):
     sources = {}
     try:
         t0 = time.perf_counter()
-        program, sources, _root = load_program(rs, display=str(rs))
+        raw_src = rs.read_text(encoding="utf-8")
+        if ("macro_rules!" in raw_src or "macro_rules !" in raw_src) and (
+            "\nmod " not in raw_src and not raw_src.startswith("mod ")
+        ):
+            expanded = preprocess_macros(raw_src, str(rs))
+            sources[str(rs)] = expanded
+            program = Parser(lex(expanded, str(rs))).parse_program()
+        else:
+            program, sources, _root = load_program(rs, display=str(rs))
         program = flatten_program(program)
         py, warnings = _check_program(program, str(rs))
         elapsed = time.perf_counter() - t0

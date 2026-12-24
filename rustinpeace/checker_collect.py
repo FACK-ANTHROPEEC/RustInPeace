@@ -5,6 +5,7 @@ other mixins read (`fns`, `methods`, `structs`, `enums`, `traits`, ...).
 Also evaluates `const` items and normalizes const-named array lengths in types.
 """
 from . import ast_nodes as A
+from . import checker_types as _ct
 from .diagnostics import CompileError, Label
 from .checker_types import (
     BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_fn_type, is_tuple,
@@ -678,8 +679,19 @@ class CollectMixin:
             return ty in ("i64", "char", "str", "String")
         if bound == "PartialEq":
             return ty in ("i64", "f64", "char", "str", "String", "bool")
-        if bound == "Display":
-            return ty in ("i64", "f64", "char", "str", "String", "bool")
+        if bound in ("Display", "Hash"):
+            fn = getattr(_ct, "satisfies_builtin_trait", None)
+            if fn is not None:
+                return fn(bound, ty)
+            prims = ("i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+                     "i128", "u128", "usize", "isize", "char", "str", "String", "bool")
+            if bound == "Display":
+                prims = prims + ("f64", "f32")
+            if ty in prims:
+                return True
+            if is_tuple(ty):
+                return all(self.satisfies_bound(el, bound) for el in tuple_elems(ty))
+            return False
         if bound.startswith("Fn("):
             bf = fn_type_parts("fn" + bound[2:])
             af = fn_type_parts(ty) if ty.startswith("fn(") else None

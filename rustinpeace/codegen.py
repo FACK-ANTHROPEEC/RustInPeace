@@ -516,6 +516,23 @@ class CodeGen:
 
     def gen_expr_stmt(self, e):
         if isinstance(e, A.Assign) and getattr(e, "op", None):
+            if isinstance(e.place, A.Unary) and e.place.op == "*":
+                if isinstance(e.place.expr, A.Ident):
+                    ref = self.lookup(e.place.expr.name)
+                else:
+                    ref = self.fresh("ref")
+                    self.emit(f"{ref} = {self.gen_expr(e.place.expr)}")
+                old = f"{ref}[0]"
+                rhs = self.gen_expr(e.value)
+                lt = base(getattr(e.place, "ty", ""))
+                if lt == "i64":
+                    helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
+                              "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
+                    val = f"{helper}({old}, {rhs}, {self.loc(e)})"
+                else:
+                    val = f"({old} {e.op} {rhs})"
+                self.emit(f"{ref}[0] = {val}")
+                return
             old = self.gen_expr(e.place)
             rhs = self.gen_expr(e.value)
             lt = base(getattr(e.place, "ty", ""))
@@ -529,22 +546,24 @@ class CodeGen:
                 recv = self.gen_expr(e.place.recv)
                 idx = self.gen_expr(e.place.index)
                 self.emit(f"_rp_set_index({recv}, {idx}, {val}, {self.loc(e.place)})")
-            elif isinstance(e.place, A.Unary) and e.place.op == "*" and isinstance(e.place.expr, A.Ident):
-                self.emit(f"{self.lookup(e.place.expr.name)}[0] = {val}")
             else:
                 self.emit(f"{self.gen_place(e.place)} = {val}")
             return
         if isinstance(e, A.Assign):
             val = self.gen_typed_value(e.value)
-            if isinstance(e.place, A.Unary) and e.place.op == "*" and isinstance(e.place.expr, A.Ident):
-                inner = e.place.expr
-                ity = getattr(inner, "ty", "")
-                if ity.startswith("&mut &mut ") or is_scalar_mut_ref(ity):
-                    self.emit(f"{self.lookup(inner.name)}[0] = {val}")
-                    return
-                raise CompileError(
-                    "assignment through `&mut` is only supported through a `&mut &mut T` in this compiler",
-                    span=e.span)
+            if isinstance(e.place, A.Unary) and e.place.op == "*":
+                if isinstance(e.place.expr, A.Ident):
+                    inner = e.place.expr
+                    ity = getattr(inner, "ty", "")
+                    if ity.startswith("&mut &mut ") or is_scalar_mut_ref(ity):
+                        self.emit(f"{self.lookup(inner.name)}[0] = {val}")
+                        return
+                    raise CompileError(
+                        "assignment through `&mut` is only supported through a `&mut &mut T` in this compiler",
+                        span=e.span)
+                ref = self.gen_expr(e.place.expr)
+                self.emit(f"{ref}[0] = {val}")
+                return
             if isinstance(e.place, A.Index):
                 recv = self.gen_expr(e.place.recv)
                 idx = self.gen_expr(e.place.index)
@@ -608,11 +627,15 @@ class CodeGen:
                 rng = f"range({a}, {b})"
         else:
             rng = self.gen_expr(it)
-            it_head = type_head(base(getattr(it, "ty", "")))[0]
+            raw_it = it.expr if isinstance(it, A.Unary) and it.op in ("&", "&mut") else it
+            it_ty = getattr(it, "ty", None) or getattr(raw_it, "ty", "")
+            it_head = type_head(base(it_ty))[0]
             if it_head == "BTreeMap":
                 rng = f"_rp_map_iter({rng}, sorted_keys=True)"
             elif it_head == "HashMap":
                 rng = f"_rp_map_iter({rng}, sorted_keys=False)"
+            elif it_head == "HashSet":
+                rng = f"_rp_iter({rng})"
         if s.pat is not None:
             target = self.py_target(s.pat, declare=True)
         else:
@@ -1180,6 +1203,8 @@ class CodeGen:
             return f"_rp_iter({rcv()})"
         if name == "raw_os_error":
             return f"{rcv()}.raw_os_error()"
+        if name == "flush":
+            return f"_rp_flush({rcv()})"
         if name == "split_at_mut":
             return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
         if name == "read_to_end":

@@ -428,6 +428,46 @@ class TestRuntimeWave2Primitives(unittest.TestCase):
         self.assertIsInstance(res.value, IoErr)
         self.assertIsNotNone(res.value.raw_os_error())
 
+    def test_flush_and_expect(self):
+        flush = self.rt["_rp_flush"]
+        expect = self.rt["_rp_expect"]
+
+        class _GoodStream:
+            def __init__(self):
+                self.flushed = False
+            def flush(self):
+                self.flushed = True
+
+        class _BadStream:
+            def flush(self):
+                raise OSError(32, "Broken pipe")
+
+        gs = _GoodStream()
+        self.assertIsInstance(flush(gs), self.Ok)
+        self.assertTrue(gs.flushed)
+
+        r_bad = flush(_BadStream())
+        self.assertIsInstance(r_bad, self.Err)
+        self.assertIsInstance(r_bad.value, self.rt["_RpIoError"])
+        self.assertEqual(r_bad.value.raw_os_error(), 32)
+
+        self.assertEqual(expect(self.Some(7), "boom"), 7)
+        self.assertEqual(expect(self.Ok("ok"), "boom"), "ok")
+
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf):
+            with self.assertRaises(SystemExit) as ctx_none:
+                expect(None, "missing item")
+        self.assertEqual(ctx_none.exception.code, 101)
+        self.assertIn("missing item", err_buf.getvalue())
+
+        err_buf2 = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf2):
+            with self.assertRaises(SystemExit) as ctx_err:
+                expect(self.Err("disk full"), "write failed")
+        self.assertEqual(ctx_err.exception.code, 101)
+        self.assertIn('write failed: "disk full"', err_buf2.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

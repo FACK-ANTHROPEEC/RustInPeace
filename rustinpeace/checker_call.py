@@ -116,11 +116,11 @@ class CallMixin:
                 if t not in ("str", "String"):
                     self.type_mismatch("&str", t, args[0].span)
                 e.call_kind = "file_open"
-                return "Result<File,String>"
+                return "Result<File,io::Error>"
             if full == ("std", "io", "Write", "flush"):
                 self._arity(0, args, e, "method `flush`")
                 e.call_kind = "io_flush"
-                return "Result<(),String>"
+                return "Result<(),io::Error>"
             if full == ("std", "io", "stderr"):
                 self._arity(0, args, e, "function `std::io::stderr`")
                 e.call_kind = "stderr"
@@ -806,7 +806,7 @@ class CallMixin:
                     if upath == ("std", "io", "Read"):
                         self.used_imports.add(local)
                 e.call_kind = "builtin"
-                return "Result<i64,String>"
+                return "Result<i64,io::Error>"
             if name == "read_to_string":
                 self._arity(1, args, e, "method `read_to_string`")
                 self.require_mut_borrow(recv)
@@ -817,7 +817,19 @@ class CallMixin:
                     if upath == ("std", "io", "Read"):
                         self.used_imports.add(local)
                 e.call_kind = "builtin"
-                return "Result<i64,String>"
+                return "Result<i64,io::Error>"
+            if name == "flush":
+                self._arity(0, args, e, "method `flush`")
+                self.require_mut_borrow(recv)
+                e.call_kind = "builtin"
+                return "Result<(),io::Error>"
+            self.no_method(name, rt, e.span)
+
+        if rt in ("Stdout", "Stderr"):
+            if name == "flush":
+                self._arity(0, args, e, "method `flush`")
+                e.call_kind = "builtin"
+                return "Result<(),io::Error>"
             self.no_method(name, rt, e.span)
 
         if rt == "Stdin":
@@ -827,7 +839,7 @@ class CallMixin:
                 if t != "String":
                     self.type_mismatch("&mut String", t, args[0].span)
                 e.call_kind = "builtin"
-                return "Result<i64,String>"
+                return "Result<i64,io::Error>"
             self.no_method(name, rt, e.span)
 
         if rt in ("io::Error", "std::io::Error", "Error"):
@@ -843,6 +855,11 @@ class CallMixin:
 
         if head in ("HashMap", "BTreeMap") and rargs is not None and len(rargs) == 2:
             kt, vt = rargs[0], rargs[1]
+            if name in ("iter", "into_iter"):
+                self._arity(0, args, e, f"method `{name}`")
+                col_iter = self._check_collection_iter(e, rt)
+                if col_iter is not None:
+                    return col_iter
             if name == "entry":
                 self._arity(1, args, e, "method `entry`")
                 self.require_mut_borrow(recv)
@@ -926,6 +943,11 @@ class CallMixin:
 
         if head == "HashSet" and rargs is not None and len(rargs) == 1:
             elem = rargs[0]
+            if name in ("iter", "into_iter"):
+                self._arity(0, args, e, f"method `{name}`")
+                col_iter = self._check_collection_iter(e, rt)
+                if col_iter is not None:
+                    return col_iter
             if name == "insert":
                 self._arity(1, args, e, "method `insert`")
                 self.require_mut_borrow(recv)
@@ -1088,6 +1110,13 @@ class CallMixin:
             err_t = parts[1] if len(parts) > 1 else "?"
             if name == "unwrap":
                 self._arity(0, args, e, "method `unwrap`")
+                return ok_t
+            if name == "expect":
+                self._arity(1, args, e, "method `expect`")
+                t = base(self.check_expr(args[0]))
+                if t not in ("str", "String"):
+                    self.type_mismatch("&str", t, args[0].span)
+                e.call_kind = "builtin"
                 return ok_t
             if name == "unwrap_or":
                 self._arity(1, args, e, "method `unwrap_or`")

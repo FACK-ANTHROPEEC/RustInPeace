@@ -402,12 +402,16 @@ class StmtMixin:
                     self.borrow_shared(inner.name, it.span)
                 else:
                     self.borrow_mut(inner.name, it.span)
-            bt = base(self.check_expr(inner))
+            resolved = self.resolve_ty(self.check_expr(inner))
+            inner.ty = resolved
+            it.ty = it.op + resolved
+            bt = base(resolved)
             elem = self._iter_elem(bt, it.span)
             if it.op == "&":
                 elem = "&" + elem
         else:
-            t = self.check_expr(it)
+            t = self.resolve_ty(self.check_expr(it))
+            it.ty = t
             bt = base(t)
             elem = self._iter_elem(bt, it.span)
             if isinstance(it, A.Ident):
@@ -442,10 +446,14 @@ class StmtMixin:
         sl = slice_elem(bt)
         if sl is not None:
             return sl
-        head, _args = type_head(bt)
+        head, args = type_head(bt)
+        if head in ("HashMap", "BTreeMap") and args and len(args) == 2:
+            return f"({args[0]},{args[1]})"
+        if head == "HashSet" and args and len(args) == 1:
+            return args[0]
         if head in getattr(self, "iter_items", {}):
             return self.iter_items[head]
         raise CompileError(
             f"`{bt}` is not an iterator", code="E0277", span=span,
-            note="this compiler iterates over ranges, Vec<T>, arrays, strings, &v, v.iter(), v.chars(), "
-                 "iterator adapters and types implementing `Iterator`")
+            note="this compiler iterates over ranges, Vec<T>, HashMap<K,V>, BTreeMap<K,V>, HashSet<T>, "
+                 "arrays, strings, &v, v.iter(), v.chars(), iterator adapters and types implementing `Iterator`")

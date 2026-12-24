@@ -277,8 +277,7 @@ BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq", "PartialEq", "Disp
 def normalize_type_alias(t):
     """Normalize known std type aliases.
 
-    - `io::Result<T>` / `std::io::Result<T>` -> `Result<T,String>` (backward compatible
-      with existing `File` / `Write` signatures in the checker).
+    - `io::Result<T>` / `std::io::Result<T>` -> `Result<T,io::Error>`.
     - `std::io::Error` -> `io::Error`.
     """
     if t == "std::io::Error":
@@ -287,8 +286,30 @@ def normalize_type_alias(t):
         if t.startswith(prefix) and t.endswith(">"):
             inner = t[len(prefix):-1]
             if len(split_args(inner)) == 1:
-                return f"Result<{inner},String>"
+                return f"Result<{inner},io::Error>"
     return t
+
+
+_HASH_PRIMS = frozenset({
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "bool", "char", "str", "String",
+})
+_DISPLAY_PRIMS = _HASH_PRIMS | frozenset({"f32", "f64", "io::Error"})
+
+
+def satisfies_builtin_trait(trait_name, t):
+    """Return True if `t` satisfies a built-in `Hash` or `Display` bound."""
+    cur = normalize_type_alias(_strip_all_refs(t))
+    if cur in ("?", "_") or is_infer_var(cur):
+        return True
+    if is_tuple(cur):
+        return all(satisfies_builtin_trait(trait_name, e) for e in tuple_elems(cur))
+    if trait_name == "Hash":
+        return cur in _HASH_PRIMS
+    if trait_name == "Display":
+        return cur in _DISPLAY_PRIMS
+    return False
 
 
 def compat(expected, actual):

@@ -595,6 +595,80 @@ class MacroExpander:
         return out
 
 
+def _escape_str(value: str) -> str:
+    out = ['"']
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\0":
+            out.append("\\0")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _escape_char(value: str) -> str:
+    if value == "\\":
+        return "'\\\\'"
+    if value == "'":
+        return "'\\''"
+    if value == "\n":
+        return "'\\n'"
+    if value == "\r":
+        return "'\\r'"
+    if value == "\t":
+        return "'\\t'"
+    if value == "\0":
+        return "'\\0'"
+    return f"'{value}'"
+
+
+def _tokens_to_source(tokens: Sequence[Token]) -> str:
+    """Render a token stream back to valid Rust source text, preserving lines."""
+    parts: List[str] = []
+    prev: Optional[Token] = None
+    for tok in tokens:
+        if tok.kind == "EOF":
+            break
+        if tok.kind == "STR":
+            piece = _escape_str(str(tok.value))
+        elif tok.kind == "CHAR":
+            piece = _escape_char(str(tok.value))
+        else:
+            piece = tok.text
+        if prev is not None:
+            if tok.line > prev.end_line:
+                parts.append("\n")
+            else:
+                parts.append(" ")
+        parts.append(piece)
+        prev = tok
+    return "".join(parts)
+
+
+def preprocess_macros(source: str, filename: str = "<input>", max_depth: int = 64) -> str:
+    """Expand declarative `macro_rules!` definitions/invocations in `source`.
+
+    Fast-paths immediately (returning `source` unchanged) when `macro_rules`
+    does not appear in `source`, adding negligible overhead to normal builds.
+    """
+    if "macro_rules" not in source:
+        return source
+    from .lexer import lex
+    tokens = lex(source, filename)
+    expanded = expand_macros(tokens, max_depth=max_depth)
+    return _tokens_to_source(expanded)
+
+
 def expand_invocation(
     macro_def: A.MacroRules,
     args_tokens: Sequence[Token],

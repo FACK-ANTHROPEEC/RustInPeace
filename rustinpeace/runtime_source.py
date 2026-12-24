@@ -246,6 +246,8 @@ def _rp_unwrap(x, loc=None):
 def _rp_expect(x, msg, loc=None):
     if isinstance(x, (_RpSome, _RpOk)):
         return x.value
+    if isinstance(x, _RpErr):
+        _rp_panic(str(msg) + ": " + _rp_debug(x.value), loc)
     _rp_panic(msg, loc)
 
 
@@ -1095,6 +1097,18 @@ def _rp_from_utf8(data, loc=None):
 
 
 def _rp_io_flush():
+    return _RpOk(None)
+
+
+def _rp_flush(stream):
+    if isinstance(stream, _RpFile):
+        stream = stream.f
+    if hasattr(stream, "flush"):
+        try:
+            stream.flush()
+            return _RpOk(None)
+        except OSError as exc:
+            return _RpErr(_rp_io_error(exc))
     return _RpOk(None)
 
 

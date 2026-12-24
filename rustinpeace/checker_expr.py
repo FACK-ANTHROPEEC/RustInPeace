@@ -674,7 +674,7 @@ class ExprMixin:
                             help=f"inline format captures only see local variables; declare `{cname}` or pass it as an argument")
                     if var.moved and not self.unsafe_depth:
                         self.moved_use_error(cname, var, e.span)
-            return "Result<(),String>"
+            return "Result<(),io::Error>"
         finally:
             del self.borrows[marker:]
 

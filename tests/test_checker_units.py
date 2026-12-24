@@ -196,15 +196,15 @@ class CheckerSplitTests(unittest.TestCase):
         self.assertIn(ctx.resolve(a), (a, b))
 
     def test_wildcard_and_type_alias_normalization(self):
-        self.assertEqual(checker_types.normalize_type_alias("io::Result<String>"), "Result<String,String>")
-        self.assertEqual(checker_types.normalize_type_alias("std::io::Result<i64>"), "Result<i64,String>")
+        self.assertEqual(checker_types.normalize_type_alias("io::Result<String>"), "Result<String,io::Error>")
+        self.assertEqual(checker_types.normalize_type_alias("std::io::Result<i64>"), "Result<i64,io::Error>")
         self.assertEqual(checker_types.normalize_type_alias("std::io::Error"), "io::Error")
         self.assertEqual(checker_types.normalize_type_alias("io::Error"), "io::Error")
         self.assertTrue(checker.compat("HashSet<_>", "HashSet<T>"))
         self.assertTrue(checker.compat("Vec<_>", "Vec<i64>"))
         self.assertTrue(checker.compat("HashMap<_,_>", "HashMap<str,i64>"))
         self.assertTrue(checker.compat("Vec<Option<_>>", "Vec<Option<String>>"))
-        self.assertTrue(checker.compat("Result<String,String>", "io::Result<String>"))
+        self.assertTrue(checker.compat("Result<String,io::Error>", "io::Result<String>"))
         self.assertTrue(checker.compat("io::Error", "std::io::Error"))
         self.assertFalse(checker.compat("HashSet<_>", "Vec<i64>"))
 
