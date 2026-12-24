@@ -157,6 +157,19 @@ class CodeGen:
         else:
             self.emit(f"return {item.name!r}")
         self.ind -= 1
+        if "PartialEq" in (getattr(item, "derives", []) or []):
+            self.emit("def __eq__(self, other):")
+            self.ind += 1
+            self.emit(f"if not isinstance(other, {cls}):")
+            self.ind += 1
+            self.emit("return NotImplemented")
+            self.ind -= 1
+            if fields:
+                cond = " and ".join(f"self.{pyf} == other.{pyf}" for _, pyf in fields)
+                self.emit(f"return {cond}")
+            else:
+                self.emit("return True")
+            self.ind -= 1
         self.ind -= 1
         self.emit("")
 
@@ -198,6 +211,19 @@ class CodeGen:
                 self.emit("def __repr__(self):")
                 self.ind += 1
                 self.emit(f"return {vname!r}")
+                self.ind -= 1
+            if "PartialEq" in (getattr(item, "derives", []) or []):
+                self.emit("def __eq__(self, other):")
+                self.ind += 1
+                self.emit("if type(other) is not type(self):")
+                self.ind += 1
+                self.emit("return NotImplemented")
+                self.ind -= 1
+                if n:
+                    cond = " and ".join(f"self.f{i} == other.f{i}" for i in range(n))
+                    self.emit(f"return {cond}")
+                else:
+                    self.emit("return True")
                 self.ind -= 1
             self.ind -= 1
         self.emit("")
@@ -798,6 +824,10 @@ class CodeGen:
             return f"{self.assoc_py[(parts[0], parts[1])]}({args})"
         if kind == "closure_call":
             return f"{self.lookup(e.callee.name)}({args})"
+        if kind == "builtin_fn":
+            return f"{e.builtin_fn}({args})"
+        if kind == "vec_from":
+            return f"_rp_clone({args})"
         raise CompileError(f"internal codegen error: unknown call kind {kind!r}",
                            span=getattr(e, "span", None))
 
@@ -875,26 +905,46 @@ class CodeGen:
         raise CompileError(f"internal codegen error: unhandled method `{name}`",
                            span=getattr(e, "span", None))
 
+    def _format_parts(self, fmt, explicit_nodes):
+        """Build (python_format_string, [generated_arg_expr, ...]) for a Rust
+        format string, expanding inline captures `{x}` to lookups."""
+        parts = parse_format(fmt or "")
+        explicit = [self.gen_expr(a) for a in explicit_nodes]
+        out_fmt = []
+        arg_list = []
+        ei = 0
+        for p in parts:
+            if p[0] == "lit":
+                out_fmt.append(p[1])
+            else:
+                _, name, spec = p
+                out_fmt.append("{" + spec + "}")
+                if name:
+                    arg_list.append(self.lookup(name))
+                else:
+                    arg_list.append(explicit[ei])
+                    ei += 1
+        return "".join(out_fmt), arg_list
+
     def gen_macro(self, e):
         n = e.name
+        if n in ("assert", "assert_eq"):
+            if n == "assert":
+                cond = self.gen_expr(e.args[0])
+                msg_nodes = e.args[1:]
+                base_call = "_rp_assert(" + cond
+            else:
+                left = self.gen_expr(e.args[0])
+                right = self.gen_expr(e.args[1])
+                msg_nodes = e.args[2:]
+                base_call = f"_rp_assert_eq({left}, {right}"
+            if e.fmt is None:
+                return f"{base_call}, None)"
+            new_fmt, arg_list = self._format_parts(e.fmt, msg_nodes)
+            msg = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
+            return f"{base_call}, {msg})"
         if n in ("println", "print", "format", "panic", "unreachable"):
-            parts = parse_format(e.fmt or "")
-            explicit = [self.gen_expr(a) for a in e.args]
-            out_fmt = []
-            arg_list = []
-            ei = 0
-            for p in parts:
-                if p[0] == "lit":
-                    out_fmt.append(p[1])
-                else:
-                    _, name, spec = p
-                    out_fmt.append("{" + spec + "}")
-                    if name:
-                        arg_list.append(self.lookup(name))
-                    else:
-                        arg_list.append(explicit[ei])
-                        ei += 1
-            new_fmt = "".join(out_fmt)
+            new_fmt, arg_list = self._format_parts(e.fmt, e.args)
             arg_suffix = "".join(", " + a for a in arg_list)
             if n == "println":
                 if e.fmt is None:

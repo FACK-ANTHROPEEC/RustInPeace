@@ -159,6 +159,21 @@ def _rp_panic(msg):
     _rp_sys.exit(101)
 
 
+def _rp_assert(cond, msg):
+    if not cond:
+        _rp_panic("assertion failed" + (": " + str(msg) if msg is not None else ""))
+
+
+def _rp_assert_eq(left, right, msg):
+    if left == right:
+        return
+    detail = ("assertion `left == right` failed\n  left: " + _rp_debug(left)
+              + "\n right: " + _rp_debug(right))
+    if msg is not None:
+        detail = str(msg) + "\n" + detail
+    _rp_panic(detail)
+
+
 def _rp_idiv(a, b):
     if b == 0:
         _rp_panic("attempt to divide by zero")

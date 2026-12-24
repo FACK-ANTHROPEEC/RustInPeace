@@ -13,7 +13,7 @@ from pathlib import Path
 from . import __version__
 from .checker import Checker
 from .codegen import CodeGen
-from .diagnostics import CompileError, explain, render
+from .diagnostics import CompileError, CompileErrors, explain, render, render_all
 from .lexer import lex
 from .parser import Parser
 
@@ -29,7 +29,14 @@ COMMANDS:
     explain <E0382>   explain an error code (the toy keeps a short list)
     --version         print the version and a confession
 
+OPTIONS:
+    -O                (run) pass -OO to CPython: removes docstrings, can't get slower
+    --emit tokens     dump the token stream instead of compiling
+    --emit ast        dump the parsed AST instead of compiling
+    --                stop option parsing
+
 PATH may also be a crate directory (containing Cargo.toml / src/main.rs).
+The checker reports every error it finds, sorted by line, then exits 1.
 For maximal drop-in vibes:  alias rustc='python -m rustinpeace'
 """
 
@@ -74,11 +81,59 @@ def _resolve(arg):
 def _compile(source):
     tokens = lex(source)
     program = Parser(tokens).parse_program()
-    Checker(program).check()
+    checker = Checker(program)
+    checker.check()
+    if checker.errors:
+        def pos(e):
+            spans = ([e.span] if e.span else []) + [
+                l.span for l in (e.labels or []) if l.span]
+            if not spans:
+                return (0, 0)
+            s = min(spans, key=lambda x: (x.line, x.col))
+            return (s.line, s.col)
+
+        errs = sorted(checker.errors, key=pos)
+        unique = []
+        seen = set()
+        for e in errs:
+            first_label = e.labels[0].message if e.labels else ""
+            key = (e.code, e.title, pos(e), first_label)
+            if key not in seen:
+                seen.add(key)
+                unique.append(e)
+        if len(unique) == 1:
+            raise unique[0]
+        raise CompileErrors(unique)
     return CodeGen(program).gen()
 
 
-def _do(mode, arg, extra):
+def _emit(what, arg):
+    if what not in ("tokens", "ast"):
+        print(f"error: unknown `--emit` value `{what}` (expected `tokens` or `ast`)",
+              file=sys.stderr)
+        return 2
+    rs, display, name, version = _resolve(arg)
+    if not rs.is_file():
+        print(f"error: couldn't read `{display}`: No such file or directory (os error 2)",
+              file=sys.stderr)
+        return 1
+    source = rs.read_text(encoding="utf-8")
+    try:
+        tokens = lex(source)
+        if what == "tokens":
+            for t in tokens:
+                print(f"{t.line}:{t.col}\t{t.kind}\t{t.text}")
+            return 0
+        program = Parser(tokens).parse_program()
+        import pprint
+        print(pprint.pformat(program, width=100, compact=False))
+        return 0
+    except CompileError as err:
+        print(render(err, source, display), file=sys.stderr)
+        return 1
+
+
+def _do(mode, arg, extra, opt=False, emit=None):
     rs, display, name, version = _resolve(arg)
     if not rs.is_file():
         print(f"error: couldn't read `{display}`: No such file or directory (os error 2)",
@@ -86,6 +141,9 @@ def _do(mode, arg, extra):
         print(f'error: could not compile `{name}` (bin "{name}") due to 1 previous error',
               file=sys.stderr)
         return 1
+
+    if emit is not None:
+        return _emit(emit, arg)
 
     source = rs.read_text(encoding="utf-8")
     verb = "Checking" if mode == "check" else "Compiling"
@@ -96,12 +154,15 @@ def _do(mode, arg, extra):
         py = _compile(source)
         elapsed = time.perf_counter() - t0
     except CompileError as err:
-        print(render(err, source, display), file=sys.stderr)
+        print(render_all(err, source, display), file=sys.stderr)
         print(file=sys.stderr)
-        print(f'error: could not compile `{name}` (bin "{name}") due to 1 previous error',
-              file=sys.stderr)
-        print("note: this is a toy compiler; it stops at the first error, unlike rustc, "
-              "which stops at the 100th", file=sys.stderr)
+        n = len(getattr(err, "errors", None) or [err])
+        print(f'error: could not compile `{name}` (bin "{name}") due to {n} previous error'
+              f'{"s" if n != 1 else ""}', file=sys.stderr)
+        if n == 1:
+            print("note: this is a toy compiler; it recovers at statement and item boundaries "
+                  "and reports what it collected (rustc's 100-error cap is not modelled)",
+                  file=sys.stderr)
         return 1
 
     print(f"    Finished `dev` profile [unoptimized + debuginfo] target(s) in {elapsed:.3f}s",
@@ -119,7 +180,12 @@ def _do(mode, arg, extra):
         return 0
 
     # run: build then hand it to CPython (the only backend that matters)
-    return subprocess.call([sys.executable, str(out)] + list(extra))
+    cpython_args = []
+    if opt:
+        cpython_args.append("-OO")
+        print("    Running with -O: passing -OO to CPython "
+              "(removes docstrings, can't get slower)", file=sys.stderr)
+    return subprocess.call([sys.executable, *cpython_args, str(out)] + list(extra))
 
 
 def main(argv=None):
@@ -138,12 +204,40 @@ def main(argv=None):
         code = argv[1] if len(argv) > 1 else ""
         print(explain(code))
         return 0
+    if cmd == "--emit":
+        if len(argv) < 3:
+            print("error: usage: `--emit <tokens|ast> <file.rs>`", file=sys.stderr)
+            return 2
+        return _emit(argv[1], argv[2])
     if cmd in ("check", "build", "run"):
-        arg = argv[1] if len(argv) > 1 else None
-        extra = argv[2:] if len(argv) > 2 else []
-        if extra and extra[0] == "--":
-            extra = extra[1:]
-        return _do(cmd, arg, extra)
+        rest = argv[1:]
+        opt = False
+        emit = None
+        paths = []
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "-O":
+                opt = True
+                i += 1
+            elif a == "--emit":
+                if i + 1 >= len(rest):
+                    print("error: `--emit` needs a value (`tokens` or `ast`)", file=sys.stderr)
+                    return 2
+                emit = rest[i + 1]
+                i += 2
+            elif a.startswith("--emit="):
+                emit = a.split("=", 1)[1]
+                i += 1
+            elif a == "--":
+                paths.extend(rest[i + 1:])
+                break
+            else:
+                paths.append(a)
+                i += 1
+        arg = paths[0] if paths else None
+        extra = paths[1:] if len(paths) > 1 else []
+        return _do(cmd, arg, extra, opt=opt, emit=emit)
     if cmd.endswith(".rs") or cmd == ".":
         # `rustinpeace file.rs` behaves like `build` (drop-in-ish, 70%)
         return _do("build", cmd, [])

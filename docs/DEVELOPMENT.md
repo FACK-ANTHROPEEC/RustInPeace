@@ -4,9 +4,9 @@ This is the developer-facing document: how the toy is put together, how to add a
 language feature to it, what it deliberately does *not* do yet, and the ordered
 plan for making it less of a toy.
 
-Status line: `rustinpeace 0.2.0` — Rust subset → Python source → CPython.
-Everything here is stdlib-only Python. The v0.2.0 (P0) roadmap items are implemented
-and CI runs the suite on every push.
+Status line: `rustinpeace 0.4.0` — Rust subset → Python source → CPython.
+Everything here is stdlib-only Python. The v0.2.0 (P0), v0.3.0 (P1) and v0.4.0 (P2) roadmap items are
+implemented, and CI runs the suite on every push.
 
 ---
 
@@ -19,8 +19,8 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 102 tests, ~45 s (mostly CPython startup)
-python benchmarks/bench.py                    # fib(32): rustc -O vs us
+python -m unittest discover -s tests -v      # 114 tests, ~55 s (mostly CPython startup)
+python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
 
@@ -40,8 +40,10 @@ rustinpeace/
   cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
-                     iterators, slicing, generics, traits, bench_fib)
-                     plus two intentional compile failures: ownership_fail.rs (E0382), borrow_fail.rs (E0502)
+                     iterators, slicing, generics, traits, derive, asserts, mini_std, bench_fib,
+                     bench_hello, bench_loop, bench_string)
+                     plus intentional failure cases: ownership_fail.rs (E0382), borrow_fail.rs
+                     (E0502), multi_error.rs (three E0308s)
 tests/               unittest suite (examples, every error code branch, CLI behaviour)
 benchmarks/bench.py  real measurement harness (median of 5)
 docs/                this file
@@ -149,6 +151,29 @@ Rules that keep it simple:
   treats a bound that names a declared trait as `base(ty) in trait_impls[bound]`
   (or membership in `cur_tbounds`), so `T: Area` works in fn/struct/impl bounds
   and is checked at generic call sites, struct literals and constructors.
+- Attributes/derives: `parse_attrs` handles `#[derive(...)]` (Debug, Clone, PartialEq,
+  Eq -> also adds PartialEq) and ignores `#[allow(...)]`; structs/enums store
+  `derives`. Codegen emits `__eq__` for PartialEq on structs (field-wise) and per
+  enum variant (`type(other) is type(self)`); `clone()` on a user struct/enum is
+  only accepted by the checker when `Clone` is derived (E0599 with a help line).
+  `Debug` is effectively always on (`__repr__` is emitted for every struct/enum).
+- Multi-error checking: `Checker.errors` accumulates recoverable `CompileError`s.
+  `collect` wraps each item, `check` wraps each fn/method, and `check_block`
+  catches per statement plus the tail expression (returning `?` on error), so
+  independent bugs in a file are all reported. `cli._compile` sorts by primary
+  label span, dedupes identical `(code, title, position, first label)`, raises
+  the single error directly or `CompileErrors` (a `CompileError` whose `.errors`
+  holds all of them). `diagnostics.render_all` renders each and appends
+  `error: aborting due to N previous errors`.
+- Macros: `assert!` / `assert_eq!` store the condition(s) first in `Macro.args`
+  and format args after; codegen `_format_parts` expands inline captures for all
+  format macros and emits `_rp_assert(cond, msg)` / `_rp_assert_eq(l, r, msg)`
+  (runtime `_rp_panic` -> exit 101; assert_eq shows `left` / `right`).
+- Mini-std: `UseDecl(path, alias)`; `Checker.uses` maps the local name to a
+  path tuple. Allowed paths: `std::cmp::max`, `std::cmp::min`, `std::vec::Vec`
+  (anything else E0432). Calls by imported name or by full path go through
+  `_check_mini_std_call` -> `call_kind="builtin_fn"`; `Vec::from(vec)` ->
+  `call_kind="vec_from"` (`_rp_clone`); `String::from` unchanged.
 
 ## 4. How to add a language feature
 
@@ -252,7 +277,18 @@ Language / checker:
 - Format strings: positional `{}`, `{:?}`, `{:.N}`, inline captures `{x}` /
   `{x:?}` / `{x:.N}` (identifier captures only; `{self.x}` and positional index
   arguments like `{0}` are not supported).
-- A single compile error aborts the build (first error wins, unlike rustc).
+- Multiple errors: lexer/parser errors still stop at the first problem (one
+  `CompileError`); the checker recovers per statement/item and keeps going, so
+  an error in one statement can cause follow-up errors (e.g. an unbound `let`
+  name used later). There is no rustc-style 100-error cap.
+- Derives: only `Debug`, `Clone`, `PartialEq`, `Eq`; no `Copy`, `Hash`,
+  `Default`, `PartialOrd`, `Ord`, or custom derive macros. `#[allow(...)]` is
+  parsed and ignored; any other attribute is an error. `Debug` output is the
+  always-generated `__repr__`.
+- Mini-std: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec`; `max`/`min`
+  take two values of the same orderable type (`i64`/`f64`/`char`/`str`/`String`),
+  `Vec::from` only accepts another `Vec` (deep copy). `assert!` / `assert_eq!`
+  take either no message or a string-literal message with format args.
 
 ## 6. Roadmap
 
@@ -317,23 +353,37 @@ inline format captures. `examples/strings.rs`; format parsing lives in
 | 11 ✅ | Slicing | `v[1..3]`, `&v[..]`, simplified `&s[1..3]` | example runs; out-of-bounds panics with a Rust-ish message |
 | 12 ✅ | `char` + String methods | `'a'` literals, `trim/split/contains/starts_with/parse/to_uppercase`, inline format captures `{x}` | char + string-method examples pass |
 
-### v0.4.0 — Diagnostics & polish (P2)
+### v0.4.0 — Diagnostics & polish (P2) — implemented
+
+Item 13: `#[derive(Debug, Clone, PartialEq)]` / `Eq` and ignored `#[allow(...)]`
+(`examples/derive.rs`; generated `__eq__`, Clone gating, derive error tests).
+Item 14: `assert!` / `assert_eq!` with format messages and readable panics
+(`examples/asserts.rs`). Item 15: `use` declarations + mini-std
+`std::cmp::max/min` and `Vec::from` (`examples/mini_std.rs`).
+Item 16: multiple diagnostics per run with abort summary (`examples/multi_error.rs`).
+Item 17: `run -O` passes `-OO` to CPython; `benchmarks/bench.py` now measures
+fib(32), hello world, a 2M loop and 20k string pushes.
+Item 18: `--emit tokens` / `--emit ast` dumps (also `check --emit ...`).
 
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
-| 13 | `#[derive(…)]` | parse `#[derive(Debug, Clone, PartialEq)]` (auto `__repr__`/`__eq__`); ignore `#[allow(…)]` | structs work with `{:?}` and `==` without hand-written impls |
-| 14 | `assert!` / `assert_eq!` | macros + panic message showing both sides, exit code 101 | failing-assert example prints a readable message |
-| 15 | Mini-std + `use` | `use …;` stops being an error; `std::cmp::max/min`, `Vec::from` | `use std::cmp::max;` works |
-| 16 | Multiple errors per run | collect all diagnostics in `checker`, sort by line, end with `aborting due to N previous errors` | a file with 3 bugs prints all 3 |
-| 17 | `-O` joke + wider benchmark | `rustinpeace run -O` (calls CPython with `-OO`, "removes docstrings, can't get slower"); bench adds hello / loop / string cases | README table refreshed with real numbers |
-| 18 | `--emit` debug switch | `--emit tokens`, `--emit ast` | `fib.rs` token stream / AST dumps |
+| 13 ✅ | `#[derive(…)]` | parse `#[derive(Debug, Clone, PartialEq)]` (auto `__repr__`/`__eq__`); ignore `#[allow(…)]` | structs work with `{:?}` and `==` without hand-written impls |
+| 14 ✅ | `assert!` / `assert_eq!` | macros + panic message showing both sides, exit code 101 | failing-assert example prints a readable message |
+| 15 ✅ | Mini-std + `use` | `use …;` stops being an error; `std::cmp::max/min`, `Vec::from` | `use std::cmp::max;` works |
+| 16 ✅ | Multiple errors per run | collect all diagnostics in `checker`, sort by line, end with `aborting due to N previous errors` | a file with 3 bugs prints all 3 |
+| 17 ✅ | `-O` joke + wider benchmark | `rustinpeace run -O` (calls CPython with `-OO`, "removes docstrings, can't get slower"); bench adds hello / loop / string cases | README table refreshed with real numbers |
+| 18 ✅ | `--emit` debug switch | `--emit tokens`, `--emit ast` | `fib.rs` token stream / AST dumps |
 
-### v0.5.0 — Release & outreach (P3)
+### v0.5.0 — Release & outreach (P3) — done
 
 | # | Item | Scope | Acceptance |
 |---|------|-------|------------|
-| 19 | CI + release | GitHub Actions: unittest + bench; tag `v0.2.0` with Release Notes ("what we did not optimize") | Actions green |
-| 20 | Sharing material | terminal screenshot/GIF in README, `docs/rust-python-cheatsheet.md` mapping, ASCII banner | repo front page has visuals |
+| 19 ✅ | CI + release | GitHub Actions: unittest + bench; tag `v0.2.0`, `v0.4.0` with Release Notes ("what we did not optimize") | Actions green |
+| 20 ✅ | Sharing material | terminal screenshot/GIF in README (`docs/demo.svg`), `docs/rust-python-cheatsheet.md` mapping, ASCII banner | repo front page has visuals |
+
+Notes: `v0.2.0` and `v0.4.0` are tagged and released; `v0.3.0` (items 7–12) shipped
+under commit history without its own tag (its items are listed in the `v0.4.0`
+notes). CI runs `unittest` (Python 3.10 + 3.13) and a `fib.rs` smoke run on every push.
 
 ## 7. Testing & benchmarks
 

@@ -311,6 +311,7 @@ class Borrow:
 class Checker:
     def __init__(self, program):
         self.program = program
+        self.errors = []       # accumulated CompileErrors (checker keeps going)
         self.fns = {}          # name -> FnInfo
         self.methods = {}      # (target, name) -> FnInfo
         self.assoc = {}        # (target, name) -> FnInfo
@@ -318,8 +319,11 @@ class Checker:
         self.enums = {}        # name -> {variant: [types] | None}
         self.struct_tparams = {}   # name -> list[TypeParam]
         self.enum_tparams = {}     # name -> list[TypeParam]
+        self.struct_derives = {}   # name -> set of derives
+        self.enum_derives = {}     # name -> set of derives
         self.traits = {}           # trait name -> {method name: FnInfo (signature)}
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
+        self.uses = {}             # local name -> full path tuple (mini-std imports)
         self.cur_tbounds = {}      # type param name -> [bound] in the fn being checked
         self.cur_ret = None        # resolved return type of the fn being checked
         self.fn_info = None
@@ -333,18 +337,32 @@ class Checker:
 
     # ---------------------------------------------------------- entrypoint
     def check(self):
+        self._collect_traits_guarded()
         self.collect()
-        for fn in self.fns.values():
-            self.check_fn(fn)
-        for fn in self.methods.values():
-            self.check_fn(fn)
-        for fn in self.assoc.values():
-            self.check_fn(fn)
-        for by_type in self.trait_impls.values():
-            for methods in by_type.values():
-                for fn in methods.values():
-                    self.check_fn(fn)
+        for fn in list(self.fns.values()):
+            self._check_one(fn)
+        for fn in list(self.methods.values()):
+            self._check_one(fn)
+        for fn in list(self.assoc.values()):
+            self._check_one(fn)
+        for by_type in list(self.trait_impls.values()):
+            for methods in list(by_type.values()):
+                for fn in list(methods.values()):
+                    self._check_one(fn)
         return self
+
+    def _check_one(self, fn):
+        try:
+            self.check_fn(fn)
+        except CompileError as e:
+            self.errors.append(e)
+
+    def _collect_traits_guarded(self):
+        # traits are a pre-pass (bounds and impls may refer to them); guard each
+        try:
+            self._collect_traits()
+        except CompileError as e:
+            self.errors.append(e)
 
     def _validate_tparams(self, tparams):
         seen = set()
@@ -393,82 +411,110 @@ class Checker:
                                      self_kind=kind, body=None, tparams=[])
             self.traits[item.name] = sig
 
+    MINI_STD = {
+        ("std", "cmp", "max"), ("std", "cmp", "min"),
+        ("std", "vec", "Vec"),
+    }
+
+    def _collect_use(self, item):
+        path = tuple(item.path)
+        if path not in self.MINI_STD:
+            raise CompileError(
+                f"unresolved import `{'::'.join(path)}`", code="E0432", span=item.span,
+                labels=[Label(item.span, "no such item in this toy's mini-std", True)],
+                note="the mini-std only knows `std::cmp::max`, `std::cmp::min` and `std::vec::Vec`")
+        if path == ("std", "vec", "Vec"):
+            local = item.alias or "Vec"
+        else:
+            local = item.alias or path[-1]
+        self.uses[local] = path
+
     def collect(self):
-        self._collect_traits()
         for item in self.program.items:
             if isinstance(item, A.TraitDecl):
                 continue
-            if isinstance(item, A.FnDecl):
-                if item.name in self.fns or item.name in ("Some", "Ok", "Err"):
-                    self.dup_error(item.name, item.span)
-                self._validate_tparams(item.tparams)
-                self.fns[item.name] = FnInfo(
-                    item.name, [p for p in item.params], item.ret, body=item.body,
-                    tparams=list(item.tparams))
-            elif isinstance(item, A.StructDecl):
-                self._validate_tparams(item.tparams)
-                self.structs[item.name] = list(item.fields)
-                self.struct_tparams[item.name] = list(item.tparams)
-            elif isinstance(item, A.EnumDecl):
-                if item.name in self.enums:
-                    self.dup_error(item.name, item.span)
-                self._validate_tparams(item.tparams)
-                self.enums[item.name] = {v: f for v, f in item.variants}
-                self.enum_tparams[item.name] = list(item.tparams)
-            elif isinstance(item, A.ImplBlock):
-                if item.trait_name is not None:
-                    self._collect_trait_impl(item)
-                    continue
-                if item.target not in self.structs and item.target not in self.enums:
+            try:
+                self._collect_one(item)
+            except CompileError as e:
+                self.errors.append(e)
+
+    def _collect_one(self, item):
+        if isinstance(item, A.UseDecl):
+            self._collect_use(item)
+            return
+        if isinstance(item, A.FnDecl):
+            if item.name in self.fns or item.name in ("Some", "Ok", "Err"):
+                self.dup_error(item.name, item.span)
+            self._validate_tparams(item.tparams)
+            self.fns[item.name] = FnInfo(
+                item.name, [p for p in item.params], item.ret, body=item.body,
+                tparams=list(item.tparams))
+        elif isinstance(item, A.StructDecl):
+            self._validate_tparams(item.tparams)
+            self.structs[item.name] = list(item.fields)
+            self.struct_tparams[item.name] = list(item.tparams)
+            self.struct_derives[item.name] = set(getattr(item, "derives", []) or [])
+        elif isinstance(item, A.EnumDecl):
+            if item.name in self.enums:
+                self.dup_error(item.name, item.span)
+            self._validate_tparams(item.tparams)
+            self.enums[item.name] = {v: f for v, f in item.variants}
+            self.enum_tparams[item.name] = list(item.tparams)
+            self.enum_derives[item.name] = set(getattr(item, "derives", []) or [])
+        elif isinstance(item, A.ImplBlock):
+            if item.trait_name is not None:
+                self._collect_trait_impl(item)
+                return
+            if item.target not in self.structs and item.target not in self.enums:
+                raise CompileError(
+                    f"cannot find type `{item.target}` in this scope",
+                    code="E0412", span=item.span)
+            self._validate_tparams(item.tparams)
+            decl_tps = (self.struct_tparams.get(item.target)
+                        or self.enum_tparams.get(item.target) or [])
+            if decl_tps:
+                names = [tp.name for tp in decl_tps]
+                own = [tp.name for tp in item.tparams]
+                targs = [base(a) for a in item.args]
+                if own != names or targs != names:
                     raise CompileError(
-                        f"cannot find type `{item.target}` in this scope",
-                        code="E0412", span=item.span)
-                self._validate_tparams(item.tparams)
-                decl_tps = (self.struct_tparams.get(item.target)
-                            or self.enum_tparams.get(item.target) or [])
-                if decl_tps:
-                    names = [tp.name for tp in decl_tps]
-                    own = [tp.name for tp in item.tparams]
-                    targs = [base(a) for a in item.args]
-                    if own != names or targs != names:
-                        raise CompileError(
-                            f"impl of generic type `{item.target}` must be written "
-                            f"`impl<{', '.join(names)}> {item.target}<{', '.join(names)}>`",
-                            span=item.span,
-                            labels=[Label(item.span, "unsupported generic impl form in this toy", True)])
-                    decl_bounds = {tp.name: list(tp.bounds) for tp in decl_tps}
-                    impl_tps = [A.TypeParam(tp.name, tp.bounds or decl_bounds.get(tp.name, []),
-                                            tp.span) for tp in item.tparams]
-                    self_type = f"{item.target}<{','.join(names)}>"
+                        f"impl of generic type `{item.target}` must be written "
+                        f"`impl<{', '.join(names)}> {item.target}<{', '.join(names)}>`",
+                        span=item.span,
+                        labels=[Label(item.span, "unsupported generic impl form in this toy", True)])
+                decl_bounds = {tp.name: list(tp.bounds) for tp in decl_tps}
+                impl_tps = [A.TypeParam(tp.name, tp.bounds or decl_bounds.get(tp.name, []),
+                                        tp.span) for tp in item.tparams]
+                self_type = f"{item.target}<{','.join(names)}>"
+            else:
+                if item.tparams or item.args:
+                    raise CompileError(
+                        f"type `{item.target}` takes no type parameters",
+                        span=item.span,
+                        labels=[Label(item.span, "this type is not generic", True)])
+                impl_tps = []
+                self_type = item.target
+            for m in item.methods:
+                if m.tparams:
+                    raise CompileError(
+                        "generic methods are not supported in this toy; put the type parameters on the `impl`",
+                        span=m.tparams[0].span)
+                has_self = bool(m.params) and m.params[0].name == "self"
+                if has_self:
+                    st = m.params[0].ty
+                    kind = "ref" if st == "&Self" else ("mut" if st == "&mut Self" else "value")
+                    info = FnInfo(m.name, list(m.params[1:]), m.ret,
+                                  self_kind=kind, target=item.target, body=m.body,
+                                  tparams=impl_tps, self_type=self_type)
                 else:
-                    if item.tparams or item.args:
-                        raise CompileError(
-                            f"type `{item.target}` takes no type parameters",
-                            span=item.span,
-                            labels=[Label(item.span, "this type is not generic", True)])
-                    impl_tps = []
-                    self_type = item.target
-                for m in item.methods:
-                    if m.tparams:
-                        raise CompileError(
-                            "generic methods are not supported in this toy; put the type parameters on the `impl`",
-                            span=m.tparams[0].span)
-                    has_self = bool(m.params) and m.params[0].name == "self"
-                    if has_self:
-                        st = m.params[0].ty
-                        kind = "ref" if st == "&Self" else ("mut" if st == "&mut Self" else "value")
-                        info = FnInfo(m.name, list(m.params[1:]), m.ret,
-                                      self_kind=kind, target=item.target, body=m.body,
-                                      tparams=impl_tps, self_type=self_type)
-                    else:
-                        info = FnInfo(m.name, list(m.params), m.ret,
-                                      target=item.target, body=m.body,
-                                      tparams=impl_tps, self_type=self_type)
-                    key = (item.target, m.name)
-                    table = self.methods if has_self else self.assoc
-                    if key in table or key in (self.methods if not has_self else self.assoc):
-                        self.dup_error(m.name, m.span)
-                    table[key] = info
+                    info = FnInfo(m.name, list(m.params), m.ret,
+                                  target=item.target, body=m.body,
+                                  tparams=impl_tps, self_type=self_type)
+                key = (item.target, m.name)
+                table = self.methods if has_self else self.assoc
+                if key in table or key in (self.methods if not has_self else self.assoc):
+                    self.dup_error(m.name, m.span)
+                table[key] = info
 
     def _collect_trait_impl(self, item):
         trait = item.trait_name
@@ -579,6 +625,7 @@ class Checker:
             self.scopes[0][p.name] = Var(subst_type(p.ty, selfmap), mutable=p.mutable)
         ret_ty = subst_type(fn.ret, selfmap)
         self.cur_ret = ret_ty
+        err_before = len(self.errors)
         try:
             tail_t = self.check_block(fn.body)
             if fn.body.tail is not None:
@@ -588,6 +635,8 @@ class Checker:
                 pass
             elif tail_t == "!" or self.block_diverges(fn.body):
                 pass
+            elif len(self.errors) > err_before:
+                pass        # an error inside the body already explains the missing tail
             else:
                 raise CompileError(
                     "mismatched types", code="E0308", span=fn.body.span,
@@ -1006,10 +1055,17 @@ class Checker:
         uses = self._block_uses(block)
         try:
             for i, s in enumerate(block.stmts):
-                self.check_stmt(s)
+                try:
+                    self.check_stmt(s)
+                except CompileError as err:
+                    self.errors.append(err)
                 self._expire_borrows(uses, i)
             if block.tail is not None:
-                return self.check_expr(block.tail)
+                try:
+                    return self.check_expr(block.tail)
+                except CompileError as err:
+                    self.errors.append(err)
+                    return "?"
             if block.stmts and self.stmt_diverges(block.stmts[-1]):
                 return "!"
             return "()"
@@ -1491,6 +1547,9 @@ class Checker:
                 return f"Result<?,{t}>"
             fn = self.fns.get(name)
             if fn is None:
+                path = self.uses.get(name)
+                if path is not None:
+                    return self._check_mini_std_call(path, args, e)
                 raise CompileError(
                     f"cannot find function `{name}` in this scope", code="E0425", span=callee.span)
             if fn.tparams:
@@ -1501,6 +1560,20 @@ class Checker:
             return fn.ret
         if isinstance(callee, A.Path):
             parts = callee.parts
+            if tuple(parts) in (("std", "cmp", "max"), ("std", "cmp", "min")):
+                return self._check_mini_std_call(tuple(parts), args, e)
+            if parts == ["Vec", "from"]:
+                self._arity(1, args, e, "function `Vec::from`")
+                t = base(self.check_expr(args[0]))
+                if not (t.startswith("Vec<") and t.endswith(">")):
+                    raise CompileError(
+                        f"the trait bound `Vec<_>: From<{t}>` is not satisfied",
+                        code="E0277", span=e.span,
+                        labels=[Label(e.span, f"`{t}` cannot be converted into a `Vec` in this toy", True)],
+                        note="this toy only supports `Vec::from` on another `Vec`")
+                self.move_if_needed(args[0])
+                e.call_kind = "vec_from"
+                return t
             if parts == ["String", "from"]:
                 self._arity(1, args, e, "function `String::from`")
                 t = base(self.check_expr(args[0]))
@@ -1570,6 +1643,27 @@ class Checker:
                 code="E0425", span=callee.span)
         self.check_expr(callee)
         raise CompileError("this expression is not callable", code="E0618", span=e.span)
+
+    def _check_mini_std_call(self, path, args, e):
+        name = path[-1]
+        if path in (("std", "cmp", "max"), ("std", "cmp", "min")):
+            self._arity(2, args, e, f"function `std::cmp::{name}`")
+            t1 = base(self.check_expr(args[0]))
+            t2 = base(self.check_expr(args[1]))
+            if t1 != t2:
+                self.type_mismatch(t1, t2, args[1].span)
+            if t1 not in ("i64", "f64", "char", "str", "String"):
+                self.type_mismatch("i64", t1, args[0].span)
+            self.move_if_needed(args[0])
+            self.move_if_needed(args[1])
+            e.call_kind = "builtin_fn"
+            e.builtin_fn = name
+            return t1
+        if path == ("std", "vec", "Vec"):
+            raise CompileError("`Vec` is a type, not a function", span=e.span)
+        raise CompileError(
+            f"cannot find function `{'::'.join(path)}` in this scope",
+            code="E0425", span=e.span)
 
     def _arity(self, expected, args, e, what):
         if len(args) != expected:
@@ -1653,6 +1747,13 @@ class Checker:
         if head in self.structs or head in self.enums:
             if name == "clone":
                 self._arity(0, args, e, "method `clone`")
+                derives = self.struct_derives.get(head) or self.enum_derives.get(head) or set()
+                if "Clone" not in derives:
+                    raise CompileError(
+                        f"no method named `clone` found for type `{rt}` in the current scope",
+                        code="E0599", span=e.span,
+                        labels=[Label(e.span, f"the trait `Clone` is not implemented for `{head}`", True)],
+                        help=f"add `#[derive(Clone)]` above the declaration of `{head}`")
                 e.call_kind = "builtin"
                 return rt
             self.no_method(name, rt, e.span)
@@ -2023,6 +2124,43 @@ class Checker:
 
     def _check_macro_inner(self, e):
         name = e.name
+        if name in ("assert", "assert_eq"):
+            offset = 1 if name == "assert" else 2
+            if name == "assert":
+                ct = base(self.check_expr(e.args[0]))
+                if ct != "bool":
+                    self.type_mismatch("bool", ct, e.args[0].span)
+            else:
+                lt = base(self.check_expr(e.args[0]))
+                rt = base(self.check_expr(e.args[1]))
+                if not (compat(lt, rt) or compat(rt, lt)):
+                    self.type_mismatch(lt, rt, e.args[1].span)
+            fmt_args = e.args[offset:]
+            if e.fmt is not None:
+                try:
+                    parts = parse_format(e.fmt)
+                except ValueError as ex:
+                    raise CompileError(str(ex), span=e.span)
+                slots = sum(1 for p in parts if p[0] == "slot" and p[1] == "")
+                if slots != len(fmt_args):
+                    was = "was" if len(fmt_args) == 1 else "were"
+                    raise CompileError(
+                        f"{slots} positional argument{'s' if slots != 1 else ''} in format string, "
+                        f"but there {was} {len(fmt_args)} argument{'s' if len(fmt_args) != 1 else ''}",
+                        span=e.span)
+                for p in parts:
+                    if p[0] == "slot" and p[1]:
+                        cname = p[1]
+                        var = self.lookup(cname)
+                        if var is None:
+                            raise CompileError(
+                                f"cannot find value `{cname}` in this scope", code="E0425", span=e.span,
+                                labels=[Label(e.span, "not found in this scope", True)])
+                        if var.moved and not self.unsafe_depth:
+                            self.moved_use_error(cname, var, e.span)
+                for a in fmt_args:
+                    self.check_expr(a)
+            return "()"
         if name in ("println", "print", "format", "panic", "unreachable"):
             fmt = e.fmt or ""
             for a in e.args:

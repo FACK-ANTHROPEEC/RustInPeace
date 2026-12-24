@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="460" viewBox="0 0 820 460" role="img" aria-label="rustinpeace terminal demo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e1e2e"/>
+      <stop offset="1" stop-color="#11111b"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="804" height="444" rx="14" fill="url(#bg)" stroke="#313244" stroke-width="2"/>
+  <rect x="8" y="8" width="804" height="40" rx="14" fill="#181825"/>
+  <rect x="8" y="30" width="804" height="18" fill="#181825"/>
+  <circle cx="34" cy="28" r="7" fill="#f38ba8"/>
+  <circle cx="56" cy="28" r="7" fill="#f9e2af"/>
+  <circle cx="78" cy="28" r="7" fill="#a6e3a1"/>
+  <text x="410" y="33" text-anchor="middle" font-family="Consolas, 'Courier New', monospace" font-size="14" fill="#a6adc8">rustinpeace — Rust, rewritten in Python</text>
+  <g font-family="Consolas, 'Courier New', 'DejaVu Sans Mono', monospace" font-size="15" fill="#cdd6f4">
+    <text x="28" y="78" fill="#89b4fa">$ python -m rustinpeace run examples/fib.rs</text>
+    <text x="28" y="100" fill="#a6adc8">   Compiling fib v0.1.0</text>
+    <text x="28" y="122" fill="#a6adc8">    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.001s</text>
+    <text x="28" y="152">fib(0) = 0</text>
+    <text x="28" y="172">fib(1) = 1</text>
+    <text x="28" y="192">fib(2) = 1</text>
+    <text x="28" y="212">fib(3) = 2</text>
+    <text x="28" y="232">fib(4) = 3</text>
+    <text x="28" y="252">fib(5) = 5</text>
+    <text x="28" y="272">fib(6) = 8</text>
+    <text x="28" y="292">fib(7) = 13</text>
+    <text x="28" y="312">fib(8) = 21</text>
+    <text x="28" y="332">fib(9) = 34</text>
+    <text x="28" y="352">fib(10) = 55</text>
+    <text x="28" y="382" fill="#89b4fa">$ python -m rustinpeace check examples/borrow_fail.rs</text>
+    <text x="28" y="404" fill="#f38ba8">error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable</text>
+    <text x="28" y="426" fill="#a6adc8"> --> examples/borrow_fail.rs:4:13</text>
+  </g>
+  <rect x="640" y="358" width="154" height="30" rx="8" fill="#f9e2af"/>
+  <text x="717" y="378" text-anchor="middle" font-family="Consolas, 'Courier New', monospace" font-size="13" font-weight="bold" fill="#1e1e2e">blazingly slow</text>
+</svg>

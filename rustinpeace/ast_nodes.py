@@ -366,6 +366,7 @@ class StructDecl:
     fields: list               # list[(name, type)]
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)
+    derives: list = field(default_factory=list)   # e.g. ['Debug', 'Clone', 'PartialEq']
 
 
 @dataclass
@@ -374,6 +375,7 @@ class EnumDecl:
     variants: list             # list[(name, list[type] | None)]
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)
+    derives: list = field(default_factory=list)
 
 
 @dataclass
@@ -391,6 +393,13 @@ class ImplBlock:
     tparams: list = field(default_factory=list)
     args: list = field(default_factory=list)        # target type args, e.g. ['T']
     trait_name: Optional[str] = None                # `impl Trait for Type`
+
+
+@dataclass
+class UseDecl:
+    path: list                 # list[str], e.g. ['std', 'cmp', 'max']
+    span: Span = field(default_factory=_default_span)
+    alias: Optional[str] = None
 
 
 @dataclass

@@ -30,6 +30,27 @@ class CompileError(Exception):
         super().__init__(title)
 
 
+class CompileErrors(CompileError):
+    """Several compile errors collected in one run (the checker keeps going)."""
+
+    def __init__(self, errors):
+        self.errors = list(errors)
+        first = self.errors[0]
+        super().__init__(first.title, span=first.span, code=first.code,
+                         labels=first.labels, note=first.note, help=first.help)
+
+
+def render_all(err, source: str, filename: str) -> str:
+    """Render one error, or all collected errors plus rustc's abort summary."""
+    errors = getattr(err, "errors", None)
+    if not errors:
+        return render(err, source, filename)
+    parts = [render(e, source, filename) for e in errors]
+    n = len(errors)
+    parts.append(f"error: aborting due to {n} previous error{'s' if n != 1 else ''}")
+    return "\n\n".join(parts)
+
+
 def _gutter(width):
     return " " * width + " |"
 

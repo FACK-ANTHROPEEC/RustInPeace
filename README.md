@@ -1,6 +1,16 @@
 # RustInPeace
 
+```text
+  ____            _   ____  _
+ |  _ \ _   _ ___| |_|  _ \()_ __   ___  __ _  ___ ___
+ | |_) | | | / __| __| |_) | | '_ \ / _ \/ _` |/ __/ _ \
+ |  _ <| |_| \__ \ |_|  __/| | | | |  __/ (_| | (_|  __/
+ |_| \_\__,_|___/\__|_|   |_|_| |_|\___|\__,_|\___\___|
+```
+
 > **Rust, rewritten in Python. Rest in peace, performance.** 🦀 → 🐍
+
+![terminal demo](docs/demo.svg)
 
 ![blazingly slow](https://img.shields.io/badge/blazingly%20slow-%F0%9F%90%A2-yellow)
 ![written in](https://img.shields.io/badge/written%20in-100%25%20Python-ffd43b)
@@ -29,14 +39,15 @@ It is not fast. It was never going to be fast. It was rewritten in Python.
 
 ## Blazingly slow 🔥
 
-`examples/bench_fib.rs` (naive recursive `fib(32)`), median of 5 runs, measured by
-`python benchmarks/bench.py`:
+`python benchmarks/bench.py` measures four tiny programs (`examples/bench_fib.rs`
+recursive fib(32), hello world, a 2M-iteration `while` loop, 20,000 `push_str`
+calls), median of 5 runs, on rustc 1.98.1 vs CPython 3.13.14:
 
-| Implementation | time |
-|---|---|
-| `rustc -O` (rustc 1.98.1) | 0.0306 s |
-| `rustinpeace run` (CPython 3.13.14 backend) | 0.9435 s |
-| **slowdown** | **31x slower** |
+| Implementation | fib(32) | hello world | loop 2M | string 20k |
+|---|---|---|---|---|
+| `rustc -O` | 0.0317 s | 0.0240 s | 0.0324 s | 0.0252 s |
+| `rustinpeace` (CPython backend) | 0.9609 s | 0.5153 s | 0.6157 s | 0.5027 s |
+| **slowdown** | **30x** | **22x** | **19x** | **20x** |
 
 Machine: Windows 10, AMD64. Total compile time for the whole program: **0.001 s**.
 We compile 100x faster because we're not doing very much. Pick your battles.
@@ -67,7 +78,7 @@ cd RustInPeace
 python -m rustinpeace run examples/fib.rs
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 102 tests, all passing (slowly)
+python -m unittest discover -s tests           # 114 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -77,9 +88,12 @@ Commands:
 ```
 python -m rustinpeace check <file.rs>    # type-check + borrow-check, build nothing
 python -m rustinpeace build <file.rs>    # "compile" to target/debug/<name>.py
-python -m rustinpeace run   <file.rs>    # build, then run with CPython
+python -m rustinpeace run <file.rs>      # build, then run with CPython
+python -m rustinpeace run -O <file.rs>   # run with CPython -OO ("optimizations")
+python -m rustinpeace --emit tokens <file.rs>   # token stream dump
+python -m rustinpeace --emit ast <file.rs>      # AST dump
 python -m rustinpeace explain E0382     # explain an error code
-python -m rustinpeace --version          # rustinpeace 0.2.0 (blazingly slow)
+python -m rustinpeace --version          # rustinpeace 0.4.0 (blazingly slow)
 ```
 
 ## The borrow checker (yes, really)
@@ -193,16 +207,32 @@ traits: `trait Name { fn m(&self) -> T; }` signatures, `impl Trait for Type`, `T
 (mixable with builtin bounds, e.g. `T: Area + Copy`), static dispatch through type parameters,
 trait methods on generic structs/impls, `&self` / `&mut self` receivers, requirement checks
 (missing/extra methods, signature mismatches, conflicting impls, ambiguous methods) ·
+`#[derive(Debug, Clone, PartialEq)]` (and `Eq`) on structs/enums: generated `__eq__`, `.clone()`
+available, `{:?}` formatting; `#[allow(...)]` accepted and ignored ·
+`assert!(cond)` / `assert_eq!(a, b)` with optional format message, readable panic showing
+`left` / `right`, exit code 101 ·
+mini-std + `use`: `use std::cmp::max;`, `use std::cmp::{max, min};`, `std::cmp::max/min`
+(also `f64`/`char`/strings), `Vec::from(vec)` ·
+multiple diagnostics per run (sorted by line, `aborting due to N previous errors`) ·
 `i64`, `f64`, `bool`, `char`, `str`, `clone()` on everything ·
 `println!`, `print!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
 inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
 `&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
 
-Not supported (a non-exhaustive list, ironically): lifetimes, `use`, `mod`, fixed-size arrays,
+Not supported (a non-exhaustive list, ironically): lifetimes, `mod`, fixed-size arrays,
 slice *views* (slicing copies into a new `Vec`/`str`, and string indices count chars, not UTF-8
-bytes), `let-else`, refutable `let` patterns, struct update syntax, `as`, `assert!`, `std::*`,
-positional index arguments (`{0}`), and any macro that isn't one of the five above.
+bytes), `let-else`, refutable `let` patterns, struct update syntax, `as`, positional index
+arguments (`{0}`), and any macro that isn't one of the seven above.
 `?` only keeps compatible error types (no `From`).
+
+Mini-std is tiny: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec` can be imported
+(or called by path); `use std::...` aliases (`as`) are supported but glob/brace aliases and
+other std paths are E0432. `#[derive(...)]` knows only `Debug`, `Clone`, `PartialEq`, `Eq`
+(no `Copy`, no `Hash`, no `Default`, no custom derives); `#[allow(...)]` is parsed and
+ignored; other attributes are rejected. `assert!` / `assert_eq!` type-check like normal
+calls; the message must be a string literal. Multi-error checking recovers at statement and
+item boundaries, so an error in one expression can produce follow-up errors in later
+statements, and lex/parse errors still abort at the first one.
 
 Generics are simplified: no turbofish (`id::<i64>(x)` — annotate the binding or the
 parameter instead), no generic methods (`impl<T> Pair<T>` may only hold methods on
@@ -228,8 +258,8 @@ no `Trait::method` UFCS disambiguation). At runtime trait impl methods are attac
 Iterator adapters are eager Python lists (not lazy), and closures capture variables
 by Python reference (a later reassignment is visible to an already-created closure;
 `move` closures are not modelled). `split` returns a `Vec<str>` directly, `parse()`
-only targets `i64`, and `{:?}` prints a `char` like a short string. There is no
-stdlib. There are no imports. There is only vibes.
+only targets `i64`, and `{:?}` prints a `char` like a short string. There is no full
+stdlib; the mini-std is three paths and vibes. `mod` still does not exist.
 
 ## How it works
 

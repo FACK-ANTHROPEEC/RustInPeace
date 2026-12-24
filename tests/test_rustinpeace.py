@@ -148,6 +148,23 @@ class ExamplesRunTest(unittest.TestCase):
             "total of firsts = 4",
         ])
 
+    def test_asserts(self):
+        self.assertRun("asserts.rs", ["all assertions passed"])
+
+    def test_mini_std(self):
+        self.assertRun("mini_std.rs", [
+            "max(3, 7) = 7", "min(3, 7) = 3",
+            "clamp(12, 0, 10) = 10", "clamp(-5, 0, 10) = 0",
+            "b = [4, 5, 6], c = [4, 5, 6, 7]", "direct = 2.5",
+        ])
+
+    def test_derive(self):
+        self.assertRun("derive.rs", [
+            "a == b: true", "a == c: false", "d = Point { x: 1, y: 2 }",
+            "a == d after clone: true", "s1 == s2: true", "s1 == s3: false",
+            "s4 == s5: true", "s3 = Rect(3, 4), clone eq: true",
+        ])
+
     def test_traits(self):
         self.assertRun("traits.rs", [
             "circle: area = 3.14",
@@ -665,6 +682,108 @@ class ErrorsTest(unittest.TestCase):
             'trait A { fn go(&self) -> i64; }\nstruct D {}\n'
             'impl<T> A for D { fn go(&self) -> i64 { 1 } }\nfn main() {}',
             "generic trait impls")
+
+    def test_derive_errors(self):
+        self.inline_error('#[derive(Serialize)]\nstruct P { x: i64 }\nfn main() {}', "E0425")
+        self.inline_error('#[foo(bar)]\nstruct P { x: i64 }\nfn main() {}',
+                          "cannot find attribute")
+        self.inline_error('#[derive(Debug)]\nfn main() {}', "structs and enums")
+        self.inline_error(
+            'struct P { x: i64 }\nfn main() { let p = P { x: 1 }; let q = p.clone(); }',
+            "E0599")
+        from rustinpeace.cli import _compile
+        from rustinpeace.diagnostics import CompileError
+        with self.assertRaises(CompileError) as ctx:
+            _compile('struct P { x: i64 }\n'
+                     'fn main() { let p = P { x: 1 }; let q = p.clone(); }')
+        self.assertIn("#[derive(Clone)]", ctx.exception.help or "")
+
+    def test_assert_macros(self):
+        from rustinpeace.cli import _compile
+        src = ('fn main() { assert!(1 + 1 == 2); assert_eq!(2 * 3, 6); '
+               'assert_eq!(1 + 1, 2, "math works"); println!("ok"); }\n')
+        py = _compile(src)
+        self.assertIn("_rp_assert", py)
+        r = self.run_source(src)
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("ok", r.stdout)
+        r = self.run_source('fn main() { assert_eq!(1 + 1, 3); }')
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("assertion", r.stderr.lower())
+        self.assertIn("left: 2", r.stderr)
+        self.assertIn("right: 3", r.stderr)
+        r = self.run_source('fn main() { assert!(1 > 2, "nope: {}", 5); }')
+        self.assertEqual(r.returncode, 101)
+        self.assertIn("nope: 5", r.stderr)
+
+    def test_assert_macro_errors(self):
+        self.inline_error('fn main() { assert!(1); }', "E0308")
+        self.inline_error('fn main() { assert_eq!(1, true); }', "E0308")
+        self.inline_error('fn main() { assert_eq!(1); }', "E0061")
+        self.inline_error('fn main() { assert!(true, "{}", 1, 2); }', "positional argument")
+
+    def test_use_and_mini_std(self):
+        r = self.run_source(
+            'use std::cmp::max;\n'
+            'use std::cmp::min;\n'
+            'fn main() {\n'
+            '    println!("max = {}", max(3, 7));\n'
+            '    println!("min = {}", min(3, 7));\n'
+            '    let v: Vec<i64> = Vec::from(vec![1, 2, 3]);\n'
+            '    println!("v = {:?}", v);\n'
+            '}\n')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("max = 7", r.stdout)
+        self.assertIn("min = 3", r.stdout)
+        self.assertIn("v = [1, 2, 3]", r.stdout)
+        r = self.run_source('fn main() { println!("{}", std::cmp::max(-2, 5)); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("5", r.stdout)
+
+    def test_use_errors(self):
+        self.inline_error('use std::cmp::nope;\nfn main() {}', "E0432")
+        self.inline_error(
+            'use std::cmp::max;\nfn main() { max(true, false); }', "E0308")
+        self.inline_error(
+            'use std::cmp::max;\nfn main() { max(1); }', "E0061")
+        self.inline_error(
+            'fn main() { let v: Vec<i64> = Vec::from(5); }', "E0277")
+
+    def test_multi_error_example(self):
+        r = run_cli("check", "examples/multi_error.rs")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.count("error[E0308]"), 3)
+        self.assertIn("aborting due to 3 previous errors", r.stderr)
+        self.assertIn("could not compile `multi_error`", r.stderr)
+
+    def test_multiple_errors_reported(self):
+        r = self.run_source(
+            'fn a() -> i64 { let x: i64 = true; 1 }\n'
+            'fn b() -> i64 { let y: bool = 1; 2 }\n'
+            'fn main() {\n'
+            '    let z: String = 3;\n'
+            '}\n')
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.count("mismatched types"), 3)
+        self.assertIn("aborting due to 3 previous errors", r.stderr)
+
+    def test_emit_tokens_and_ast(self):
+        r = run_cli("--emit", "tokens", "examples/fib.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("FN", r.stdout)
+        self.assertIn("IDENT", r.stdout)
+        r = run_cli("--emit", "ast", "examples/fib.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("FnDecl", r.stdout)
+        self.assertIn("Program", r.stdout)
+        r = run_cli("--emit", "nope", "examples/fib.rs")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_run_with_O_flag(self):
+        r = run_cli("run", "-O", "examples/fib.rs")
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertIn("fib(10) = 55", r.stdout)
+        self.assertIn("-OO", r.stderr)
 
     def test_closure_type_inferred_from_function_param(self):
         from rustinpeace.cli import _compile

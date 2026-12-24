@@ -5,11 +5,10 @@ ones (rustc, ruff, rustpython) do it, and because it gives us nice spans for
 the diagnostics.
 """
 from . import ast_nodes as A
-from .diagnostics import CompileError
+from .diagnostics import CompileError, Label
 from .lexer import Token
 
 UNSUPPORTED_ITEMS = {
-    "USE": "`use` is not supported: this toy has no stdlib, and no imports either",
     "MOD": "`mod` is not supported: every file is a single-module program here",
 }
 
@@ -55,23 +54,78 @@ class Parser:
         items = []
         while not self.at("EOF"):
             self.skip_pub()
+            derives = self.parse_attrs()
+            self.skip_pub()
             t = self.peek()
             if t.kind == "FN":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
                 items.append(self.parse_fn())
             elif t.kind == "STRUCT":
-                items.append(self.parse_struct())
+                items.append(self.parse_struct(derives))
             elif t.kind == "ENUM":
-                items.append(self.parse_enum())
+                items.append(self.parse_enum(derives))
             elif t.kind == "IMPL":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
                 items.append(self.parse_impl())
             elif t.kind == "TRAIT":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
                 items.append(self.parse_trait())
+            elif t.kind == "USE":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this toy", t)
+                items.extend(self.parse_use())
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
                 self.error(
                     f"expected item (fn, struct, enum, impl), found `{_show(t)}`", t)
         return A.Program(items)
+
+    def parse_attrs(self):
+        """Parse `#[derive(...)]` / `#[allow(...)]`; returns the derive list."""
+        derives = []
+        while self.at("#"):
+            self.eat("#")
+            self.expect("[")
+            attr_tok = self.expect("IDENT")
+            attr = attr_tok.text
+            if not self.at("("):
+                self.error(f"attribute `{attr}` needs arguments, e.g. `#[{attr}(...)]`")
+            self.eat("(")
+            names = []
+            if not self.at(")"):
+                while True:
+                    names.append(self.expect("IDENT").text)
+                    if self.at(","):
+                        self.eat(",")
+                        if self.at(")"):
+                            break
+                        continue
+                    break
+            self.expect(")")
+            self.expect("]")
+            if attr == "derive":
+                for nm in names:
+                    if nm not in ("Debug", "Clone", "PartialEq", "Eq"):
+                        raise CompileError(
+                            f"cannot find derive macro `{nm}` in this scope",
+                            code="E0425", span=attr_tok.span,
+                            labels=[Label(attr_tok.span, "not a derive known to this toy", True)],
+                            note="this toy only knows `Debug`, `Clone`, `PartialEq` and `Eq` (Eq implies PartialEq)")
+                    if nm == "Eq" and "PartialEq" not in derives:
+                        derives.append("PartialEq")
+                    if nm not in derives:
+                        derives.append(nm)
+            elif attr == "allow":
+                continue
+            else:
+                raise CompileError(
+                    f"cannot find attribute `{attr}` in this scope", span=attr_tok.span,
+                    note="this toy only knows `#[derive(...)]` and `#[allow(...)]`")
+        return derives
 
     # ---------------------------------------------------------------- types
     def parse_type(self):
@@ -218,7 +272,7 @@ class Parser:
         return A.Param(name_tok.text, ty, mutable=mut, span=_span(start))
 
     # -------------------------------------------------------------- struct
-    def parse_struct(self):
+    def parse_struct(self, derives=None):
         start = self.expect("STRUCT")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
@@ -234,10 +288,11 @@ class Parser:
                 continue
             break
         self.expect("}")
-        return A.StructDecl(name, fields, span=_span(start), tparams=tparams)
+        return A.StructDecl(name, fields, span=_span(start), tparams=tparams,
+                            derives=list(derives or []))
 
     # ---------------------------------------------------------------- enum
-    def parse_enum(self):
+    def parse_enum(self, derives=None):
         start = self.expect("ENUM")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
@@ -262,7 +317,36 @@ class Parser:
                 continue
             break
         self.expect("}")
-        return A.EnumDecl(name, variants, span=_span(start), tparams=tparams)
+        return A.EnumDecl(name, variants, span=_span(start), tparams=tparams,
+                          derives=list(derives or []))
+
+    # ------------------------------------------------------------------ use
+    def parse_use(self):
+        start = self.expect("USE")
+        segments = [self.expect("IDENT").text]
+        while self.at("::"):
+            self.eat("::")
+            if self.at("{"):
+                self.eat("{")
+                names = []
+                while not self.at("}"):
+                    names.append(self.expect("IDENT").text)
+                    if self.at(","):
+                        self.eat(",")
+                        if self.at("}"):
+                            break
+                        continue
+                    break
+                self.expect("}")
+                self.expect(";")
+                return [A.UseDecl(segments + [nm], span=_span(start)) for nm in names]
+            segments.append(self.expect("IDENT").text)
+        alias = None
+        if self.at("AS"):
+            self.eat("AS")
+            alias = self.expect("IDENT").text
+        self.expect(";")
+        return [A.UseDecl(segments, span=_span(start), alias=alias)]
 
     # ---------------------------------------------------------------- trait
     def parse_trait(self):
@@ -934,12 +1018,42 @@ class Parser:
             self.expect(close_k)
             return A.Macro("vec", None, items, False, span=_span(start))
 
-        if name not in ("println", "print", "format", "panic", "unreachable", "assert"):
+        if name not in ("println", "print", "format", "panic", "unreachable",
+                        "assert", "assert_eq"):
             raise CompileError(f"cannot find macro `{name}!` in this scope",
                                span=_span(start))
         if not self.at("("):
             self.error(f"expected `(` after `{name}!`")
         self.eat("(")
+        if name in ("assert", "assert_eq"):
+            need = 1 if name == "assert" else 2
+            exps = []
+            if not self.at(")"):
+                exps.append(self.parse_expr())
+                while self.at(","):
+                    self.eat(",")
+                    if self.at(")"):
+                        break
+                    exps.append(self.parse_expr())
+            self.expect(")")
+            if len(exps) < need:
+                got = len(exps)
+                raise CompileError(
+                    f"this macro takes at least {need} argument{'s' if need != 1 else ''} "
+                    f"but {got} {'were' if got != 1 else 'was'} supplied",
+                    code="E0061", span=_span(start),
+                    labels=[Label(_span(start), f"expected at least {need} argument{'s' if need != 1 else ''}, found {got}", True)])
+            fmt = None
+            rest = exps[need:]
+            if rest:
+                msg_expr = rest[0]
+                if not isinstance(msg_expr, A.StrLit):
+                    raise CompileError(
+                        "format argument must be a string literal",
+                        span=getattr(msg_expr, "span", _span(start)))
+                fmt = msg_expr.value
+                rest = rest[1:]
+            return A.Macro(name, fmt, exps[:need] + rest, False, span=_span(start))
         if self.at(")"):
             self.eat(")")
             return A.Macro(name, None, [], False, span=_span(start))
@@ -960,9 +1074,6 @@ class Parser:
                 break
             args.append(self.parse_expr())
         self.expect(")")
-        if name == "assert":
-            raise CompileError("`assert!` is not supported in this toy",
-                               span=_span(start))
         return A.Macro(name, fmt, args, False, span=_span(start))
 
 
