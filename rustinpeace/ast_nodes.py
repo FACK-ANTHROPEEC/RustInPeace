@@ -12,6 +12,7 @@ class Span:
     col: int
     end_line: int
     end_col: int
+    file: str = ""
 
 
 def _default_span():
@@ -448,6 +449,13 @@ class StaticDecl:
     mutable: bool = False
     span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
+
+
+@dataclass
+class ModDecl:
+    name: str
+    items: Optional[list] = None   # None -> external `mod name;`
+    span: Span = field(default_factory=_default_span)
 
 
 @dataclass

@@ -15,6 +15,7 @@ from .checker import Checker
 from .codegen import CodeGen
 from .diagnostics import CompileError, CompileErrors, explain, render, render_all
 from .lexer import lex
+from .modules import flatten_program, load_program
 from .parser import Parser
 
 USAGE = f"""rustinpeace {__version__} — Rust, rewritten in Python. Rest in peace, performance.
@@ -79,9 +80,25 @@ def _resolve(arg):
     return p, arg, p.stem, "0.1.0"
 
 
-def _compile_checked(source, filename="<source>"):
-    tokens = lex(source)
-    program = Parser(tokens).parse_program()
+def _cargo_deps(directory: Path):
+    """External crate names declared in a Cargo.toml (not supported yet)."""
+    cargo = directory / "Cargo.toml"
+    if not cargo.is_file():
+        return []
+    try:
+        import tomllib
+        data = tomllib.loads(cargo.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    names = []
+    for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+        deps = data.get(sec) or {}
+        if isinstance(deps, dict):
+            names.extend(deps.keys())
+    return sorted(set(names))
+
+
+def _check_program(program, filename="<source>"):
     checker = Checker(program)
     checker.check()
     if checker.errors:
@@ -108,6 +125,12 @@ def _compile_checked(source, filename="<source>"):
     return CodeGen(program, filename=filename).gen(), list(getattr(checker, "warnings", []))
 
 
+def _compile_checked(source, filename="<source>"):
+    tokens = lex(source, filename)
+    program = Parser(tokens).parse_program()
+    return _check_program(program, filename)
+
+
 def _compile(source, filename="<source>"):
     return _compile_checked(source, filename)[0]
 
@@ -124,7 +147,7 @@ def _emit(what, arg):
         return 1
     source = rs.read_text(encoding="utf-8")
     try:
-        tokens = lex(source)
+        tokens = lex(source, display)
         if what == "tokens":
             for t in tokens:
                 print(f"{t.line}:{t.col}\t{t.kind}\t{t.text}")
@@ -150,16 +173,34 @@ def _do(mode, arg, extra, opt=False, emit=None):
     if emit is not None:
         return _emit(emit, arg)
 
-    source = rs.read_text(encoding="utf-8")
+    if Path(arg).is_dir():
+        deps = _cargo_deps(Path(arg))
+        if deps:
+            print("error: external crates are not supported by this compiler", file=sys.stderr)
+            print("  = note: Cargo.toml declares dependencies: " + ", ".join(deps), file=sys.stderr)
+            print("  = help: remove [dependencies] or copy the needed code into src/ as modules",
+                  file=sys.stderr)
+            return 1
+
     verb = "Checking" if mode == "check" else "Compiling"
     print(f"   {verb} {name} v{version}", file=sys.stderr)
 
+    sources = {}
     try:
         t0 = time.perf_counter()
-        py, warnings = _compile_checked(source, display)
+        program, sources, _root = load_program(rs, display=str(rs))
+        program = flatten_program(program)
+        py, warnings = _check_program(program, str(rs))
         elapsed = time.perf_counter() - t0
     except CompileError as err:
-        print(render_all(err, source, display), file=sys.stderr)
+        sources = getattr(err, "sources", None) or sources
+        root_src = sources.get(str(rs))
+        if root_src is None:
+            try:
+                root_src = rs.read_text(encoding="utf-8")
+            except OSError:
+                root_src = ""
+        print(render_all(err, root_src, str(rs), sources), file=sys.stderr)
         print(file=sys.stderr)
         n = len(getattr(err, "errors", None) or [err])
         print(f'error: could not compile `{name}` (bin "{name}") due to {n} previous error'
@@ -171,8 +212,9 @@ def _do(mode, arg, extra, opt=False, emit=None):
 
     from .diagnostics import render_warning
     if warnings:
+        root_src = sources.get(str(rs), "")
         for w in warnings:
-            print(render_warning(w, source, display), file=sys.stderr)
+            print(render_warning(w, root_src, str(rs), sources), file=sys.stderr)
         print(file=sys.stderr)
     print(f"    Finished `dev` profile [unoptimized + debuginfo] target(s) in {elapsed:.3f}s",
           file=sys.stderr)

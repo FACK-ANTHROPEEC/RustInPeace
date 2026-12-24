@@ -54,14 +54,18 @@ class Token:
     col: int
     end_line: int
     end_col: int
+    file: str = ""
 
     @property
     def span(self):
-        return Span(self.line, self.col, self.end_line, self.end_col)
+        return Span(self.line, self.col, self.end_line, self.end_col, self.file)
 
 
-def lex(src: str):
+def lex(src: str, filename: str = ""):
     toks = []
+
+    def sp(sl, sc, el, ec):
+        return Span(sl, sc, el, ec, filename)
     i = 0
     n = len(src)
     line = 1
@@ -78,7 +82,7 @@ def lex(src: str):
             i += 1
 
     def add(kind, text, value, sl, sc, el, ec):
-        toks.append(Token(kind, text, value, sl, sc, el, ec))
+        toks.append(Token(kind, text, value, sl, sc, el, ec, filename))
 
     while i < n:
         c = src[i]
@@ -103,7 +107,7 @@ def lex(src: str):
                 advance()
             if not closed:
                 raise CompileError("unterminated block comment",
-                                   span=Span(sl, sc, sl, sc + 2))
+                                   span=sp(sl, sc, sl, sc + 2))
             continue
 
         sl, sc = line, col
@@ -128,7 +132,7 @@ def lex(src: str):
                     if esc not in mapping:
                         raise CompileError(
                             f"unknown escape sequence: `\\{esc}`",
-                            span=Span(line, col, line, col + 2))
+                            span=sp(line, col, line, col + 2))
                     buf.append(mapping[esc])
                     advance(2)
                     continue
@@ -136,7 +140,7 @@ def lex(src: str):
                 advance()
             if not closed:
                 raise CompileError("unterminated string literal",
-                                   span=Span(sl, sc, sl, sc + 1))
+                                   span=sp(sl, sc, sl, sc + 1))
             add("STR", src_slice(src, i, sl, sc), "".join(buf), sl, sc, line, col)
             continue
 
@@ -158,31 +162,31 @@ def lex(src: str):
             advance()
             if i >= n:
                 raise CompileError("unterminated character literal",
-                                   span=Span(sl, sc, sl, sc + 1))
+                                   span=sp(sl, sc, sl, sc + 1))
             ch = src[i]
             if ch == "\\":
                 if i + 1 >= n:
                     raise CompileError("unterminated character literal",
-                                       span=Span(sl, sc, sl, sc + 1))
+                                       span=sp(sl, sc, sl, sc + 1))
                 esc = src[i + 1]
                 mapping = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\",
                            "'": "'", '"': '"', "0": "\0"}
                 if esc not in mapping:
                     raise CompileError(
                         f"unknown character escape: `\\{esc}`",
-                        span=Span(line, col, line, col + 2))
+                        span=sp(line, col, line, col + 2))
                 val = mapping[esc]
                 advance(2)
             elif ch == "'":
                 raise CompileError("empty character literal",
-                                   span=Span(sl, sc, sl, sc + 2))
+                                   span=sp(sl, sc, sl, sc + 2))
             else:
                 val = ch
                 advance()
             if i >= n or src[i] != "'":
                 raise CompileError(
                     "character literal may only contain one codepoint",
-                    span=Span(sl, sc, line, col))
+                    span=sp(sl, sc, line, col))
             advance()
             add("CHAR", "'" + val + "'", val, sl, sc, line, col)
             continue
@@ -246,7 +250,7 @@ def lex(src: str):
             continue
 
         raise CompileError(f"unknown start of token: `{c}`",
-                           span=Span(sl, sc, sl, sc + 1))
+                           span=sp(sl, sc, sl, sc + 1))
 
     add("EOF", "", None, line, col, line, col)
     return toks

@@ -8,9 +8,7 @@ from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .lexer import Token
 
-UNSUPPORTED_ITEMS = {
-    "MOD": "`mod` is not supported: every file is a single-module program here",
-}
+UNSUPPORTED_ITEMS = {}
 
 # Integer widths are aliased to i64 (this compiler has one integer type).
 PRIM_ALIASES = {
@@ -22,7 +20,7 @@ PRIM_ALIASES = {
 
 def _span(a, b=None):
     b = b or a
-    return A.Span(a.line, a.col, b.end_line, b.end_col)
+    return A.Span(a.line, a.col, b.end_line, b.end_col, getattr(a, "file", ""))
 
 
 class Parser:
@@ -55,11 +53,25 @@ class Parser:
     def skip_pub(self):
         while self.at("PUB"):
             self.eat("PUB")
+            if self.at("("):
+                # `pub(crate)` / `pub(super)` / `pub(in path)` — visibility is not modeled
+                depth = 0
+                while not self.at("EOF"):
+                    if self.at("("):
+                        depth += 1
+                    elif self.at(")"):
+                        depth -= 1
+                    self.eat()
+                    if depth == 0:
+                        break
 
     # -------------------------------------------------------------- program
     def parse_program(self):
+        return A.Program(self.parse_items("EOF"))
+
+    def parse_items(self, stop):
         items = []
-        while not self.at("EOF"):
+        while not self.at(stop):
             self.skip_pub()
             attrs = self.parse_attrs()
             derives, allows = attrs["derives"], attrs["allows"]
@@ -93,12 +105,25 @@ class Parser:
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.append(self.parse_static(allows=allows))
+            elif t.kind == "MOD":
+                items.append(self.parse_mod(allows=allows))
             elif t.kind in UNSUPPORTED_ITEMS:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
                 self.error(
-                    f"expected item (fn, struct, enum, impl), found `{_show(t)}`", t)
-        return A.Program(items)
+                    f"expected item (fn, struct, enum, impl, trait, const, static, use, mod), found `{_show(t)}`", t)
+        return items
+
+    def parse_mod(self, allows=None):
+        start = self.expect("MOD")
+        name_tok = self.expect("IDENT")
+        if self.at(";"):
+            self.eat(";")
+            return A.ModDecl(name_tok.text, None, span=_span(start))
+        self.expect("{")
+        items = self.parse_items("}")
+        close = self.expect("}")
+        return A.ModDecl(name_tok.text, items, span=_span(start, close))
 
     def parse_attrs(self):
         """Parse `#[derive(...)]` / `#[allow(...)]`.
@@ -214,10 +239,15 @@ class Parser:
                 self.eat("->")
                 ret = self.parse_type()
             return f"fn({','.join(args)})->{ret}"
-        name = self.expect("IDENT").text
-        name = PRIM_ALIASES.get(name, name)
-        if self.at("::"):
-            self.error("paths in type positions are not supported (write `Vec<i64>`, not `std::vec::Vec<i64>`)")
+        first = self.expect("IDENT").text
+        segs = [first]
+        while self.at("::"):
+            self.eat("::")
+            segs.append(self.expect("IDENT").text)
+        if len(segs) == 1:
+            name = PRIM_ALIASES.get(first, first)
+        else:
+            name = "::".join(segs)
         if self.at("<"):
             self.eat("<")
             args = [self.parse_type()]
@@ -364,6 +394,7 @@ class Parser:
         self.expect("{")
         fields = []
         while not self.at("}"):
+            self.skip_pub()
             fname = self.expect("IDENT").text
             self.expect(":")
             fty = self.parse_type()
@@ -408,14 +439,23 @@ class Parser:
     # ------------------------------------------------------------------ use
     def parse_use(self, allows=None):
         start = self.expect("USE")
-        segments = [self.expect("IDENT").text]
+        def seg():
+            if self.at("SELF"):
+                return self.eat("SELF").text
+            return self.expect("IDENT").text
+        segments = [seg()]
         while self.at("::"):
             self.eat("::")
             if self.at("{"):
                 self.eat("{")
                 names = []
                 while not self.at("}"):
-                    names.append(self.expect("IDENT").text)
+                    nm = seg()
+                    al = None
+                    if self.at("AS"):
+                        self.eat("AS")
+                        al = seg()
+                    names.append((nm, al))
                     if self.at(","):
                         self.eat(",")
                         if self.at("}"):
@@ -424,12 +464,17 @@ class Parser:
                     break
                 self.expect("}")
                 self.expect(";")
-                return [A.UseDecl(segments + [nm], span=_span(start), allows=list(allows or [])) for nm in names]
-            segments.append(self.expect("IDENT").text)
+                return [A.UseDecl(segments + [nm], span=_span(start), alias=al,
+                                  allows=list(allows or [])) for nm, al in names]
+            if self.at("*"):
+                self.eat("*")
+                segments.append("*")
+                break
+            segments.append(seg())
         alias = None
         if self.at("AS"):
             self.eat("AS")
-            alias = self.expect("IDENT").text
+            alias = seg()
         self.expect(";")
         return [A.UseDecl(segments, span=_span(start), alias=alias, allows=list(allows or []))]
 
@@ -960,7 +1005,13 @@ class Parser:
             return self.parse_match()
         if t.kind == "SELF":
             self.eat()
-            return A.Ident("self", span=_span(t))
+            parts = ["self"]
+            while self.at("::"):
+                self.eat("::")
+                parts.append(self.expect("IDENT").text)
+            if len(parts) == 1:
+                return A.Ident("self", span=_span(t))
+            return A.Path(parts, span=_span(t))
         if t.kind == "IDENT":
             self.eat()
             name = t.text
@@ -972,6 +1023,8 @@ class Parser:
                 parts.append(self.expect("IDENT").text)
             if len(parts) == 1 and self.at("{") and allow_struct:
                 return self.parse_struct_lit(name, t)
+            if len(parts) > 1 and self.at("{") and allow_struct:
+                return self.parse_struct_lit("::".join(parts), t)
             if len(parts) == 1:
                 return A.Ident(name, span=_span(t))
             return A.Path(parts, span=_span(t))

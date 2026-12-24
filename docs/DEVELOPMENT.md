@@ -20,7 +20,7 @@ optional and only used by `benchmarks/bench.py` for the "slowdown" number.
 git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
-python -m unittest discover -s tests -v      # 147 tests, ~2 min (mostly CPython startup)
+python -m unittest discover -s tests -v      # 151 tests, ~3 min (mostly CPython startup)
 python benchmarks/bench.py                    # fib(32)/hello/loop/string: rustc -O vs us
 python -m rustinpeace run examples/fib.rs
 ```
@@ -45,7 +45,8 @@ rustinpeace/
   diagnostics.py     CompileError + Label, rustc-style render(), EXPLAIN texts
   codegen.py         AST → self-contained Python source (target/debug/<name>.py)
   runtime_source.py  the runtime shim embedded at the top of every generated .py
-  cli.py             check / build / run / explain, Cargo.toml name sniffing, cargo-ish output
+  cli.py             check / build / run / explain, Cargo.toml sniffing, cargo-ish output
+  modules.py         `mod` file loading + module flattening/renaming for multi-file crates
 examples/            runnable .rs programs (fib, fizzbuzz, enum_match, struct_impl, vec, option_result,
                      if_let, question_mark, match_enhance, tuples, value_positions, nll, strings,
                      iterators, iter_trait (custom `impl Iterator`), slicing, arrays, copy_semantics,
@@ -349,7 +350,7 @@ Language / checker:
   `Box<dyn Trait>` or UFCS (`Trait::method`) disambiguation — two traits with
   the same method name on one type is E0034. Inherent methods shadow trait
   methods. At runtime impl methods become `_rp_t...` class attributes.
-- No lifetime checking, no `mod`, no slice views produced by slicing: arrays exist as
+- No lifetime checking and no slice views produced by slicing: arrays exist as
   `[T; N]` values and `&[T]`/`&mut [T]` alias an array/`Vec` directly (they cannot be
   sliced into new views; `v[a..b]` copies). `as` only covers the `i64`/`f64`/`bool`/`char` table (E0054/E0605).
   Mutable scalar references (`&mut i64` etc.) are boxed and write back after calls; they do
@@ -510,6 +511,13 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   `std::mem::replace`, `std::env::args_os()` chain, `split_at_mut`, `iter_mut`,
   iterator `clone()`, `f64` methods, compound assignment, `break`/`return` as
   expressions, lexer `+=` tokens.
+- Multi-file/Cargo (`modules.py`): `mod name;` loads `name.rs` / `name/mod.rs` relative to the
+  declaring file (nested `mod` included), inline `mod name { ... }` works; `use crate::/self::/super::`,
+  aliases and globs are resolved; every module item is flattened to `_rpmod_<path>__<name>` with
+  references, types, struct literals and enum variant paths rewritten. Cargo directory entry
+  (`src/main.rs`) names the build from `Cargo.toml`; declared `[dependencies]` are rejected with a
+  clear "external crates are not supported" error. Visibility, re-exports and `lib.rs` crates are
+  not modelled. `Span.file` + source maps give per-file diagnostics.
 - Rosetta Code guests (`corpus/rosettacode/`, from `acmeism/RosettaCodeData`):
   `sieve-of-eratosthenes.rs`, `100-doors.rs`, `n-queens-problem.rs` all compile unmodified
   and match `rustc 1.98.1`. Added along the way: pattern references (`&pat`, `|&x|`,
@@ -517,7 +525,7 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   against the inferred type), `Vec<String>::join`, const names as array repeat counts,
   scalar `&mut i64` / `&mut f64` / `&mut bool` boxed values + write-back, reborrow `&mut r`
   coercion in calls, `*count += 1`, nested array index assignment.
-- Next corpus guests: more self-contained Rosetta Code tasks. The remaining Benchmarks Game
+- Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 
 ## 7. Testing & benchmarks

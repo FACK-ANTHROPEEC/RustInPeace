@@ -102,9 +102,10 @@ git clone https://github.com/FACK-ANTHROPEEC/RustInPeace
 cd RustInPeace
 
 python -m rustinpeace run examples/fib.rs
+python -m rustinpeace run path/to/crate/        # Cargo dir: src/main.rs + mod files
 python -m rustinpeace build examples/fib.rs    # -> target/debug/fib.py
 python target/debug/fib.py                     # it's just Python; it runs
-python -m unittest discover -s tests           # 147 tests, all passing (slowly)
+python -m unittest discover -s tests           # 151 tests, all passing (slowly)
 ```
 
 No install needed. If you insist: `pip install -e .` gives you a `rustinpeace` command.
@@ -279,10 +280,17 @@ multiple diagnostics per run (sorted by line, `aborting due to N previous errors
 `i64`, `f64`, `bool`, `char`, `str`, `clone()` on everything ·
 `println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `panic!`, `unreachable!` (with `{}`, `{:?}`, `{:.2}`-style precision and
 inline captures `{x}` / `{x:?}` / `{x:.2}` mixing freely with positional args) ·
-`&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments.
+`&x`, `&mut x`, `*x` · `unsafe { ... }` · `pub` (ignored, respectfully) · `//` and `/* */` comments ·
+**multi-file / Cargo-style crates**: `mod foo;` loads `foo.rs` or `foo/mod.rs` relative to the
+declaring file (nested `mod` supported), `mod inner { ... }` inline modules, `use crate::foo::{bar, baz as qux};`,
+`use self::...` / `use super::...` / glob `use crate::foo::*;`, qualified calls `foo::bar()`,
+qualified types `foo::Point`, qualified struct literals `foo::Point { ... }`, and
+`python -m rustinpeace run <crate-dir>` reads `Cargo.toml` name/version and `src/main.rs`.
+Modules are flattened to unique names before checking; visibility (`pub`) is accepted but not enforced.
+External crates (`[dependencies]` in Cargo.toml) are rejected with a clear message.
 
 Not supported (a non-exhaustive list, ironically): lifetime *checking* (lifetimes are parsed
-and erased), `mod`, slice *views* (slicing copies into a new `Vec`/`str`; `&[T]`/`&mut [T]`
+and erased), slice *views* (slicing copies into a new `Vec`/`str`; `&[T]`/`&mut [T]`
 references alias the original array/Vec but cannot be produced by slicing or from arrays with
 `&arr[a..b]`), array repeat counts that are not integer literals or `const` names,
 `let-else`, refutable `let` patterns, struct update
@@ -324,13 +332,14 @@ Iterator chains are lazy pull-based Python iterators (`_RpListIter`, `_RpMap`, `
 `_RpTake`, `_RpSkip`, `_RpRev`, `_RpEnumerate`); `rev` materializes its input, and `split` still
 returns a `Vec<str>` directly. Closures capture variables by Python reference (a later
 reassignment is visible to an already-created closure; `move` closures are not modelled).
-`&mut &mut T` parameters are boxed and written back after the call; assignment through a
-plain `&mut i64` / `&mut f64` (a pointer to a scalar) is not supported because scalars are
-immutable Python values. `const` items are compile-time literals only (no `const fn`), and
+`&mut &mut T` parameters are boxed and written back after the call; scalar `&mut i64` /
+`&mut f64` / `&mut bool` parameters are boxed too, `&mut r` reborrows without adding a layer, and
+`std::mem::replace` / `*r = value` / `*count += 1` work. Multi-file crates do not model `pub`
+visibility, re-exports (`pub use`), `#[path]`, `lib.rs` crates, or external dependencies; module
+items are flattened into one namespace before checking. `const` items are compile-time literals only (no `const fn`), and
 `static` items are initialised once at module load. Numeric width aliases mean `x: i32` and
 `x: i64` are the same type. `parse()` only targets `i64`, and `{:?}` prints a `char` like a
 short string. There is no full stdlib; the mini-std is a handful of paths and vibes.
-`mod` still does not exist.
 
 `#[derive(Copy)]` gives real value semantics at the boundaries that matter: bindings, arguments,
 returns, struct-literal fields, array/`vec!` elements and pattern/`for` bindings are copied with

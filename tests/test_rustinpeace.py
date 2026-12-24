@@ -299,6 +299,105 @@ class CorpusRosettaCodeTest(unittest.TestCase):
                          "32eeea31d029d687208dfeaa8096ccf39a20d422ec3f2e3016fba61d43dc3729")
 
 
+class CargoMultiFileTest(unittest.TestCase):
+    """Cargo directories and `mod foo;` multi-file crates."""
+
+    def _write(self, root: Path, rel: str, text: str):
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_cargo_project_with_mods_matches_rustc(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "Cargo.toml",
+                        '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n')
+            self._write(root, "src/main.rs", (
+                "mod math;\n"
+                "mod shapes;\n"
+                "mod inline {\n"
+                "    pub fn double(x: i64) -> i64 { x * 2 }\n"
+                "}\n"
+                "\n"
+                "use crate::math::{add, mul as times};\n"
+                "use crate::shapes::Point;\n"
+                "\n"
+                "fn main() {\n"
+                "    let p = shapes::Point { x: 3, y: 4 };\n"
+                "    let q = Point { x: add(p.x, p.y), y: inline::double(p.y) };\n"
+                '    println!("sum={} q=({}, {}) area={}", math::add(q.x, q.y), q.x, q.y, shapes::area(&q));\n'
+                '    println!("{}", times(6, 7));\n'
+                '    println!("{}", math::from_extra());\n'
+                "}\n"))
+            self._write(root, "src/math.rs", (
+                "mod extra;\n"
+                "\n"
+                "pub fn add(a: i64, b: i64) -> i64 { a + b }\n"
+                "pub fn mul(a: i64, b: i64) -> i64 { a * b }\n"
+                "pub fn from_extra() -> i64 { extra::triple(4) }\n"))
+            self._write(root, "src/math/extra.rs",
+                        "pub fn triple(x: i64) -> i64 { x * 3 }\n")
+            self._write(root, "src/shapes/mod.rs", (
+                "mod sub;\n"
+                "\n"
+                "pub struct Point {\n"
+                "    pub x: i64,\n"
+                "    pub y: i64,\n"
+                "}\n"
+                "\n"
+                "pub fn area(p: &Point) -> i64 { p.x * p.y + sub::value() * 0 }\n"))
+            self._write(root, "src/shapes/sub.rs",
+                        "pub fn value() -> i64 { 5 }\n")
+            r = run_cli("run", str(root))
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertEqual(r.stdout.splitlines(), [
+                "sum=15 q=(7, 8) area=56",
+                "42",
+                "12",
+            ])
+
+    def test_error_in_module_reports_module_file(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "Cargo.toml",
+                        '[package]\nname = "badmod"\nversion = "0.1.0"\n')
+            self._write(root, "src/main.rs",
+                        'mod helper;\nfn main() { println!("{}", helper::value()); }\n')
+            self._write(root, "src/helper.rs",
+                        "pub fn value() -> i64 { true }\n")
+            r = run_cli("check", str(root))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("mismatched types", r.stderr)
+            self.assertIn("helper.rs:1:", r.stderr)
+            self.assertIn("src", r.stderr)
+
+    def test_missing_module_file_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "src/main.rs", "mod nope;\nfn main() {}\n")
+            r = run_cli("check", str(root))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("file not found for module `nope`", r.stderr)
+            self.assertIn("E0583", r.stderr)
+
+    def test_external_crate_dependency_rejected(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write(root, "Cargo.toml", (
+                '[package]\nname = "deps"\nversion = "0.1.0"\n'
+                '[dependencies]\nserde = "1"\n'))
+            self._write(root, "src/main.rs", "fn main() {}\n")
+            r = run_cli("run", str(root))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("external crates are not supported", r.stderr)
+            self.assertIn("serde", r.stderr)
+
+
 class ErrorsTest(unittest.TestCase):
     def test_ownership_fail(self):
         r = run_cli("check", "examples/ownership_fail.rs")

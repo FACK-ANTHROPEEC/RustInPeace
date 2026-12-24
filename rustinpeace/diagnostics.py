@@ -45,23 +45,35 @@ class CompileErrors(CompileError):
                          labels=first.labels, note=first.note, help=first.help)
 
 
-def render_all(err, source: str, filename: str) -> str:
+def render_all(err, source: str, filename: str, sources=None) -> str:
     """Render one error, or all collected errors plus rustc's abort summary."""
     errors = getattr(err, "errors", None)
     if not errors:
-        return render(err, source, filename)
-    parts = [render(e, source, filename) for e in errors]
+        return render(err, source, filename, sources)
+    parts = [render(e, source, filename, sources) for e in errors]
     n = len(errors)
     parts.append(f"error: aborting due to {n} previous error{'s' if n != 1 else ''}")
     return "\n\n".join(parts)
+
+
+def _source_for(err, source: str, filename: str, sources):
+    if not sources:
+        return source, filename
+    sp = getattr(err, "span", None)
+    if sp is None and getattr(err, "labels", None):
+        sp = err.labels[0].span
+    if sp is not None and getattr(sp, "file", "") and sp.file in sources:
+        return sources[sp.file], sp.file
+    return source, filename
 
 
 def _gutter(width):
     return " " * width + " |"
 
 
-def render(err: CompileError, source: str, filename: str) -> str:
+def render(err: CompileError, source: str, filename: str, sources=None) -> str:
     """Render a CompileError the way rustc would (roughly)."""
+    source, filename = _source_for(err, source, filename, sources)
     lines = source.splitlines()
     out = []
     sev = "warning" if getattr(err, "is_warning", False) else "error"
@@ -110,8 +122,8 @@ def render(err: CompileError, source: str, filename: str) -> str:
     return "\n".join(out)
 
 
-def render_warning(w, source: str, filename: str) -> str:
-    return render(w, source, filename)
+def render_warning(w, source: str, filename: str, sources=None) -> str:
+    return render(w, source, filename, sources)
 
 
 # ------------------------------------------------------------------ explain
