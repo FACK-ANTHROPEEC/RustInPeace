@@ -158,10 +158,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
     def _dyn_of(self, t):
         """Return the trait name if `t` is (behind refs/Box) `dyn Trait`."""
         t = strip_all_refs(t or "")
-        while t.startswith("Box<") and t.endswith(">"):
-            inner = unwrap_generic(t, "Box")
-            if not inner:
-                break
+        while (inner := unwrap_generic(t, "Box")) is not None:
             t = strip_all_refs(inner)
         if t.startswith("dyn "):
             return t[4:].split("+")[0].strip()
@@ -205,10 +202,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
                 return False
             # concrete type behind refs/Box converts to dyn Trait if it implements it
             a = strip_all_refs(actual or "")
-            while a.startswith("Box<") and a.endswith(">"):
-                inner = unwrap_generic(a, "Box")
-                if not inner:
-                    break
+            while (inner := unwrap_generic(a, "Box")) is not None:
                 a = strip_all_refs(inner)
             if a.startswith("dyn "):
                 aname = a[4:].split("+")[0].strip()

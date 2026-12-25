@@ -820,9 +820,11 @@ class CollectMixin:
         # written without an explicit `type Item = E;`.
         if trait == "Iterator" and "Item" not in resolved_assoc:
             for m in item.methods:
-                if m.name == "next" and m.ret.startswith("Option<") and m.ret.endswith(">"):
-                    resolved_assoc["Item"] = m.ret[7:-1]
-                    break
+                if m.name == "next":
+                    _next_inner = _ir.unwrap_generic(m.ret, "Option")
+                    if _next_inner is not None:
+                        resolved_assoc["Item"] = _next_inner
+                        break
         missing_assoc = [a for a in expected_assoc if a not in resolved_assoc]
         if missing_assoc:
             names = ", ".join(f"`{x}`" for x in missing_assoc)
@@ -921,10 +923,12 @@ class CollectMixin:
         ap = array_parts(t)
         if ap is not None:
             return self._is_copy_deep(ap[0], seen)
-        if t.startswith("Option<") and t.endswith(">"):
-            return self._is_copy_deep(t[7:-1], seen)
-        if t.startswith("Result<") and t.endswith(">"):
-            return all(self._is_copy_deep(x, seen) for x in split_args(t[7:-1]))
+        opt_inner = _ir.unwrap_generic(t, "Option")
+        if opt_inner is not None:
+            return self._is_copy_deep(opt_inner, seen)
+        res_args = _ir.unwrap_generic_args(t, "Result")
+        if res_args is not None:
+            return all(self._is_copy_deep(x, seen) for x in res_args)
         head, args = type_head(t)
         if head in self.structs:
             if "Copy" not in self.struct_derives.get(head, set()):

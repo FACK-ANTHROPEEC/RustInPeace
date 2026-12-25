@@ -204,10 +204,12 @@ def is_copy(t):
     ap = array_parts(t)
     if ap is not None:
         return is_copy(ap[0])
-    if t.startswith("Option<") and t.endswith(">"):
-        return is_copy(t[7:-1])
-    if t.startswith("Result<") and t.endswith(">"):
-        return all(is_copy(x) for x in split_args(t[7:-1]))
+    opt_inner = _ir.unwrap_generic(t, "Option")
+    if opt_inner is not None:
+        return is_copy(opt_inner)
+    res_args = _ir.unwrap_generic_args(t, "Result")
+    if res_args is not None:
+        return all(is_copy(x) for x in res_args)
     return False
 
 

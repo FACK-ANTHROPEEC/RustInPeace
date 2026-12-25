@@ -796,10 +796,12 @@ class ExprMixin:
 
     def _adapter_filter_map(self, e, elem, it_t, hint):
         cl, ret = self._adapter_closure_arg(e, elem, "filter_map")
-        if not (ret.startswith("Option<") and ret.endswith(">")):
+        inner_opt = unwrap_generic(ret, "Option")
+        if inner_opt is None:
             self.type_mismatch("Option<_>", base(ret), cl.body.span)
+            inner_opt = "?"
         e.call_kind = "builtin"
-        return f"Iter<{ret[7:-1]}>"
+        return f"Iter<{inner_opt}>"
 
     def _adapter_fold(self, e, elem, it_t, hint):
         args = e.args
@@ -837,11 +839,13 @@ class ExprMixin:
         t = self._check_closure(cl, params=[f"&mut {init_t}", elem])
         cl.ty = t
         ret = fn_type_parts(t)[1]
-        if not (ret.startswith("Option<") and ret.endswith(">")):
+        inner_opt = unwrap_generic(ret, "Option")
+        if inner_opt is None:
             self.type_mismatch("Option<_>", base(ret), cl.body.span)
+            inner_opt = "?"
         self.move_if_needed(args[0])
         e.call_kind = "builtin"
-        return f"Iter<{ret[7:-1]}>"
+        return f"Iter<{inner_opt}>"
 
     def _adapter_other_iter(self, e, elem, what):
         self._arity(1, e.args, e, f"method `{what}`")
@@ -1324,9 +1328,9 @@ class ExprMixin:
         ret = base(getattr(self, "cur_ret", None) or self.fn_info.ret) if self.fn_info is not None else "()"
         base_msg = ("the `?` operator can only be used in a function that returns "
                     "`Result` or `Option` (or another type that implements `FromResidual`)")
-        if t.startswith("Option<") and t.endswith(">"):
-            inner = t[7:-1]
-            if not (ret.startswith("Option<") and ret.endswith(">")):
+        opt_inner = unwrap_generic(t, "Option")
+        if opt_inner is not None:
+            if unwrap_generic(ret, "Option") is None:
                 raise CompileError(
                     base_msg, code="E0277", span=e.span,
                     labels=[Label(e.span,
@@ -1334,17 +1338,18 @@ class ExprMixin:
                     note=f"the function returns `{ret}`")
             self.move_if_needed(e.expr)
             e.try_kind = "option"
-            return inner
-        if t.startswith("Result<") and t.endswith(">"):
-            parts = split_args(t[7:-1])
-            ok_t, err_t = (parts + ["?", "?"])[:2]
-            if not (ret.startswith("Result<") and ret.endswith(">")):
+            return opt_inner
+        res_args = unwrap_generic_args(t, "Result")
+        if res_args is not None:
+            ok_t, err_t = (list(res_args) + ["?", "?"])[:2]
+            ret_res_args = unwrap_generic_args(ret, "Result")
+            if ret_res_args is None:
                 raise CompileError(
                     base_msg, code="E0277", span=e.span,
                     labels=[Label(e.span,
                                   f"this function should return `Result` to accept `?`", True)],
                     note=f"the function returns `{ret}`")
-            rparts = split_args(ret[7:-1])
+            rparts = list(ret_res_args)
             ret_err = rparts[1] if len(rparts) > 1 else "?"
             conv = self._from_conv_kind(err_t, ret_err)
             if conv is None:

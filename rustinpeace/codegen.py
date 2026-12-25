@@ -14,7 +14,7 @@ from .checker import (
 from .checker_types import subst_type
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
-from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic
+from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic, unwrap_generic_args
 
 
 def _is_mut_mut_ref(t):
@@ -225,11 +225,12 @@ class CodeGen:
             return self.needs_cp(ap[0])
         if is_tuple(t):
             return any(self.needs_cp(x) for x in tuple_elems(t))
-        if t.startswith("Option<") and t.endswith(">"):
-            return self.needs_cp(t[7:-1])
-        if t.startswith("Result<") and t.endswith(">"):
-            parts = split_args(t[7:-1])
-            return len(parts) == 2 and any(self.needs_cp(x) for x in parts)
+        opt_inner = unwrap_generic(t, "Option")
+        if opt_inner is not None:
+            return self.needs_cp(opt_inner)
+        res_args = unwrap_generic_args(t, "Result")
+        if res_args is not None:
+            return len(res_args) == 2 and any(self.needs_cp(x) for x in res_args)
         head, args = type_head(t)
         if head in self.copy_types:
             return True
