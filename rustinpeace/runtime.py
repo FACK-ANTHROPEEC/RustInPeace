@@ -221,6 +221,32 @@ def _rp_cp(x):
     return x
 
 
+def _rp_drop(x):
+    """Run destructors for a value (Drop::drop then fields, recursively)."""
+    if x is None:
+        return
+    if isinstance(x, (list, tuple)):
+        for item in reversed(x):
+            _rp_drop(item)
+        return
+    if isinstance(x, (_RpSome, _RpOk, _RpErr)):
+        _rp_drop(x.value)
+        return
+    cls = type(x)
+    fn = getattr(cls, "_rp_drop_impl", None)
+    if fn is not None:
+        fn(x)
+    for slot in getattr(cls, "__slots__", ()):
+        try:
+            v = getattr(x, slot)
+        except AttributeError:
+            continue
+        if v is not None and (getattr(type(v), "_rp_drop_impl", None) is not None
+                              or isinstance(v, (list, tuple, _RpSome, _RpOk, _RpErr))
+                              or getattr(type(v), "__slots__", ())):
+            _rp_drop(v)
+
+
 def _rp_vec_pop(v):
     if v:
         return _RpSome(v.pop())
@@ -765,7 +791,7 @@ def _rp_split_at_mut(v, i, loc=None):
     n = len(v)
     if i < 0 or i > n:
         _rp_panic("mid > len", loc)
-    return (list(v[:i]), list(v[i:]))
+    return (_RpSlice(v, 0, i), _RpSlice(v, i, n))
 
 
 class _RpChars(_RpIterBase):
@@ -1025,6 +1051,16 @@ def _rp_char_is_uppercase(c):
 def _rp_char_is_lowercase(c):
     s = str(c)
     return len(s) == 1 and s.islower()
+
+
+def _rp_char_is_whitespace(c):
+    s = str(c)
+    return len(s) == 1 and s.isspace()
+
+
+def _rp_char_is_control(c):
+    o = ord(str(c)[0]) if str(c) else 0
+    return o < 0x20 or 0x7F <= o <= 0x9F
 
 
 def _rp_to_digit(c, radix):
@@ -1515,6 +1551,56 @@ def _rp_set_index(v, i, val, loc=None):
     v[i] = val
 
 
+class _RpSlice(list):
+    """Borrowed view into a list/Vec (`&[T]` / `&mut [T]`), Rust-like aliasing."""
+
+    def __init__(self, src, start, end):
+        super().__init__()
+        self._src = src
+        self._start = start
+        self._end = end
+
+    def __len__(self):
+        return self._end - self._start
+
+    def __getitem__(self, idx):
+        n = self._end - self._start
+        if isinstance(idx, slice):
+            st, sp, step = idx.indices(n)
+            if step != 1:
+                return [self._src[self._start + i] for i in range(st, n, step)]
+            return _RpSlice(self._src, self._start + st, self._start + sp)
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError("index out of bounds")
+        return self._src[self._start + idx]
+
+    def __setitem__(self, idx, val):
+        n = self._end - self._start
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError("index out of bounds")
+        self._src[self._start + idx] = val
+
+    def __iter__(self):
+        for i in range(self._start, self._end):
+            yield self._src[i]
+
+    def __repr__(self):
+        return _rp_debug(self)
+
+    def __eq__(self, other):
+        if isinstance(other, (list, tuple, _RpSlice)):
+            return list(self) == list(other)
+        return NotImplemented
+
+    def __ne__(self, other):
+        r = self.__eq__(other)
+        return NotImplemented if r is NotImplemented else not r
+
+
 def _rp_slice(v, start, end, incl, loc=None):
     n = len(v)
     if start is None:
@@ -1531,23 +1617,165 @@ def _rp_slice(v, start, end, incl, loc=None):
         _rp_panic("slice index starts at " + str(start) + " but ends at " + str(end), loc)
     if end > n:
         _rp_panic("range end index " + str(end) + " out of range for slice of length " + str(n), loc)
-    return list(v[start:end])
+    return _RpSlice(v, start, end)
+
+
+def _rp_to_vec(x):
+    """`to_vec()` — a fresh owned Vec cloned out of a slice/Vec/array view."""
+    if isinstance(x, _RpSlice):
+        return [_rp_clone(x._src[i]) for i in range(x._start, x._end)]
+    return [_rp_clone(e) for e in x]
+
+
+def _rp_str_boundary(s, idx, loc=None):
+    """Validate that byte offset `idx` is a UTF-8 char boundary in `s`."""
+    data = s.encode("utf-8")
+    n = len(data)
+    if idx < 0 or idx > n:
+        _rp_panic("byte index " + str(idx) + " is out of bounds of `" + s + "`", loc)
+    if idx == 0 or idx == n or (data[idx] & 0xC0) != 0x80:
+        return
+    # idx is inside a multi-byte scalar: find its start byte and the char.
+    start = idx
+    while start > 0 and (data[start] & 0xC0) == 0x80:
+        start -= 1
+    # determine length from the leading byte
+    lead = data[start]
+    if lead < 0xE0:
+        ln = 2
+    elif lead < 0xF0:
+        ln = 3
+    else:
+        ln = 4
+    ch = data[start:start + ln].decode("utf-8")
+    _rp_panic(
+        "byte index " + str(idx) + " is not a char boundary; it is inside "
+        + repr(ch) + " (bytes " + str(start) + ".." + str(start + ln) + ") of `" + s + "`",
+        loc,
+    )
 
 
 def _rp_slice_str(s, start, end, incl, loc=None):
-    n = len(s)
+    data = s.encode("utf-8")
+    n = len(data)
     if start is None:
         start = 0
-    if start > n:
-        _rp_panic("char index " + str(start) + " is out of bounds of `" + s + "`", loc)
+    if start < 0 or start > n:
+        _rp_panic("byte index " + str(start) + " is out of bounds of `" + s + "`", loc)
+    _rp_str_boundary(s, start, loc)
     if end is None:
         end = n
-    elif incl:
-        if end >= n:
-            _rp_panic("char index " + str(end) + " is out of bounds of `" + s + "`", loc)
-        end = end + 1
+    else:
+        if incl:
+            if end >= n:
+                _rp_panic("byte index " + str(end) + " is out of bounds of `" + s + "`", loc)
+            end = end + 1
+        if end < 0 or end > n:
+            _rp_panic("byte index " + str(end) + " is out of bounds of `" + s + "`", loc)
+        _rp_str_boundary(s, end, loc)
     if start > end:
         _rp_panic("slice index starts at " + str(start) + " but ends at " + str(end), loc)
-    if end > n:
-        _rp_panic("char index " + str(end) + " is out of bounds of `" + s + "`", loc)
-    return s[start:end]
+    return data[start:end].decode("utf-8")
+
+
+def _rp_as_bytes(s):
+    return list(_rp_to_string(s).encode("utf-8"))
+
+
+def _rp_bytes_iter(s):
+    return _RpListIter(_rp_as_bytes(s))
+
+
+def _rp_char_indices(s):
+    t = _rp_to_string(s)
+    out = []
+    off = 0
+    for ch in t:
+        out.append((off, _RpChar(ch)))
+        off += len(ch.encode("utf-8"))
+    return _RpListIter(out)
+
+
+def _rp_find(s, pat):
+    t = _rp_to_string(s)
+    p = _rp_to_string(pat)
+    i = t.find(p)
+    if i < 0:
+        return None
+    return _RpSome(len(t[:i].encode("utf-8")))
+
+
+def _rp_rfind(s, pat):
+    t = _rp_to_string(s)
+    p = _rp_to_string(pat)
+    i = t.rfind(p)
+    if i < 0:
+        return None
+    return _RpSome(len(t[:i].encode("utf-8")))
+
+
+def _rp_char_len_utf8(c):
+    return len(str(c).encode("utf-8"))
+
+
+def _rp_char_len_utf16(c):
+    return len(str(c).encode("utf-16-le")) // 2
+
+
+def _rp_char_from_u32(v):
+    v = int(v)
+    if v < 0 or v > 0x10FFFF or (0xD800 <= v <= 0xDFFF):
+        return None
+    return _RpSome(_RpChar(chr(v)))
+
+
+def _rp_char_from_digit(v, radix):
+    v = int(v)
+    radix = int(radix)
+    if radix < 2 or radix > 36 or v >= radix:
+        return None
+    if v < 10:
+        return _RpSome(_RpChar(chr(48 + v)))
+    return _RpSome(_RpChar(chr(87 + v)))
+
+
+def _rp_char_is_ascii(c):
+    return ord(str(c)[0]) < 128 if str(c) else False
+
+
+def _rp_char_is_ascii_alpha(c):
+    s = str(c)
+    return len(s) == 1 and s.isascii() and s.isalpha()
+
+
+def _rp_char_is_ascii_alnum(c):
+    s = str(c)
+    return len(s) == 1 and s.isascii() and s.isalnum()
+
+
+def _rp_char_is_ascii_digit(c):
+    s = str(c)
+    return len(s) == 1 and s.isascii() and s.isdigit()
+
+
+def _rp_char_is_ascii_upper(c):
+    s = str(c)
+    return len(s) == 1 and s.isascii() and s.isupper()
+
+
+def _rp_char_is_ascii_lower(c):
+    s = str(c)
+    return len(s) == 1 and s.isascii() and s.islower()
+
+
+def _rp_char_is_ascii_hex(c):
+    return str(c) in "0123456789abcdefABCDEF"
+
+
+def _rp_char_is_ascii_ws(c):
+    return str(c) in " \t\n\r\x0b\x0c"
+
+
+def _rp_char_is_ascii_punct(c):
+    s = str(c)
+    return len(s) == 1 and s.isascii() and not (s.isalnum() or s.isspace() or s == "")

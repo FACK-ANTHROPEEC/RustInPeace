@@ -11,6 +11,7 @@ from . import ast_nodes as A
 from .checker import (
     array_parts, base, is_tuple, parse_format, split_args, trait_attr, tuple_elems, type_head,
 )
+from .checker_types import subst_type
 from .diagnostics import CompileError
 from .runtime_source import RUNTIME
 from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic
@@ -102,6 +103,29 @@ class CodeGen:
         self.glob_variant_cls = {}
         self.assoc_py = {}
         self.method_attr = {}       # (target, method) -> python attribute name
+        self.from_conv_py = {}      # (src type, dst type) -> generated `From::from` fn name
+        self.drop_scopes = []       # stack of [python var names] needing Drop at scope exit
+        self._closure_bases = []    # scope depth where each active closure starts
+        self._closure_caps = []     # captured outer python names for each active closure
+        self.loop_depths = []       # len(drop_scopes) at each enclosing loop body
+        self._drop_cache = {}
+        self.drop_types = set()
+        if hir is not None:
+            self.drop_types = set(hir.trait_impls.get("Drop", {}).keys())
+        else:
+            for it in program.items:
+                if isinstance(it, A.ImplBlock) and it.trait_name == "Drop":
+                    self.drop_types.add(it.target)
+        self._struct_fields = {}
+        self._enum_fields = {}
+        self._tparam_map = {}
+        for it in program.items:
+            if isinstance(it, A.StructDecl):
+                self._struct_fields[it.name] = list(it.fields)
+                self._tparam_map[it.name] = list(getattr(it, "tparams", []) or [])
+            elif isinstance(it, A.EnumDecl):
+                self._enum_fields[it.name] = dict(it.variants)
+                self._tparam_map[it.name] = list(getattr(it, "tparams", []) or [])
         self.has_main = False
         if hir is not None:
             self.copy_types = set(hir.copy_types)
@@ -138,6 +162,56 @@ class CodeGen:
                     for (ev_enum, ev_name), vcls in self.variant_cls.items():
                         if ev_enum == ename:
                             self.glob_variant_cls[ev_name] = vcls
+
+    def needs_drop(self, t):
+        """Does dropping a value of type `t` run any user destructor?"""
+        t = (t or "").strip()
+        if not t or is_ref(t):
+            return False
+        if t in self._drop_cache:
+            return self._drop_cache[t]
+        self._drop_cache[t] = False
+        res = False
+        if t in self.drop_types or type_head(t)[0] in self.drop_types:
+            res = True
+        elif is_tuple(t):
+            res = any(self.needs_drop(x) for x in tuple_elems(t))
+        else:
+            ap = array_parts(t)
+            if ap is not None:
+                res = self.needs_drop(ap[0])
+            else:
+                head, args = type_head(t)
+                if head == "Vec" and args:
+                    res = self.needs_drop(args[0])
+                elif head == "Box" and args:
+                    res = self.needs_drop(args[0])
+                elif head == "Option" and args:
+                    res = self.needs_drop(args[0])
+                elif head == "Result" and args:
+                    res = any(self.needs_drop(a) for a in args)
+                elif head in self._struct_fields:
+                    fields = self._struct_fields[head]
+                    tps = [tp.name for tp in (self._tparam_map.get(head, []))]
+                    for _fn, ft in fields:
+                        if tps and args and len(tps) == len(args):
+                            ft = subst_type(ft, dict(zip(tps, args))) if 'subst_type' in globals() else ft
+                        if self.needs_drop(ft):
+                            res = True
+                            break
+                elif head in self._enum_fields:
+                    tps = [tp.name for tp in (self._tparam_map.get(head, []))]
+                    for _vn, fts in self._enum_fields[head].items():
+                        for ft in (fts or []):
+                            if tps and args and len(tps) == len(args):
+                                ft = subst_type(ft, dict(zip(tps, args))) if 'subst_type' in globals() else ft
+                            if self.needs_drop(ft):
+                                res = True
+                                break
+                        if res:
+                            break
+        self._drop_cache[t] = res
+        return res
 
     def needs_cp(self, t):
         """Does this static type contain a user type that derives `Copy`?"""
@@ -205,9 +279,13 @@ class CodeGen:
         return py
 
     def lookup(self, name):
-        for s in reversed(self.scopes):
+        for idx in range(len(self.scopes) - 1, -1, -1):
+            s = self.scopes[idx]
             if name in s:
-                return s[name]
+                pyn = s[name]
+                if self._closure_bases and idx < self._closure_bases[-1]:
+                    self._closure_caps[-1].add(pyn)
+                return pyn
         raise CompileError(
             f"internal codegen error: name `{name}` was not declared (please report, slowly)")
 
@@ -391,11 +469,22 @@ class CodeGen:
     def gen_trait_impl(self, item):
         cls = self.struct_py.get(item.target) or self.enum_py.get(item.target) or sanitize(item.target)
         trait = item.trait_name
+        if trait == "From" and item.methods:
+            m = item.methods[0]
+            src = base(m.params[0].ty)
+            dst = base(m.ret)
+            pyfn = f"_rp_from_{sanitize(src)}_{sanitize(dst)}"
+            self.from_conv_py[(src, dst)] = pyfn
+            self.gen_fn(m, name_override=pyfn)
+            self.emit("")
+            return
         for m in item.methods:
             pyfn = f"{cls}_{sanitize(trait)}_{sanitize(m.name)}"
             self.gen_fn(m, name_override=pyfn)
             attr = trait_attr(trait, m.name)
             self.emit(f"{cls}.{attr} = {pyfn}")
+            if trait == "Drop" and m.name == "drop":
+                self.emit(f"{cls}._rp_drop_impl = {pyfn}")
             self.emit("")
             if trait == "Iterator" and m.name == "next":
                 bridge = f"_rp_iter_next_{cls}"
@@ -410,6 +499,20 @@ class CodeGen:
                 self.ind -= 1
                 self.emit(f"{cls}.__next__ = {bridge}")
                 self.emit(f"{cls}.__iter__ = lambda self: self")
+                self.emit("")
+        # default methods provided by the trait but not overridden here
+        overridden = {m.name for m in item.methods}
+        decl = next((it for it in self.program.items
+                     if isinstance(it, A.TraitDecl) and it.name == trait), None)
+        if decl is not None:
+            for m in decl.methods:
+                if m.name in overridden or m.body is None:
+                    continue
+                pyfn = f"{cls}_{sanitize(trait)}_{sanitize(m.name)}"
+                self.gen_fn(m, name_override=pyfn)
+                self.emit(f"{cls}.{trait_attr(trait, m.name)} = {pyfn}")
+                if trait == "Drop" and m.name == "drop":
+                    self.emit(f"{cls}._rp_drop_impl = {pyfn}")
                 self.emit("")
 
     def program_fields(self, target):
@@ -441,53 +544,97 @@ class CodeGen:
         self.pop_scope()
         self.emit("")
 
+    def _emit_drops_from(self, depth0, exclude=()):
+        for sc in reversed(self.drop_scopes[depth0:]):
+            for p in reversed(sc):
+                if p not in exclude:
+                    self.emit(f"_rp_drop({p})")
+
+    def _emit_all_drops(self, exclude=()):
+        self._emit_drops_from(0, exclude)
+
+    def _exclude_moved_return(self, expr):
+        """If a returned expression moves a local out, don't drop it."""
+        if isinstance(expr, A.Ident):
+            try:
+                return {self.lookup(expr.name)}
+            except CompileError:
+                return set()
+        return set()
+
     def gen_block(self, block, tail_mode="void"):
         self.push_scope()
+        self.drop_scopes.append([])
         start = len(self.lines)
+        terminated = False
         try:
             for s in block.stmts:
                 self.gen_stmt(s)
             if block.tail is not None:
                 if tail_mode == "return":
-                    self.gen_tail_return(block.tail)
+                    terminated = self.gen_tail_return(block.tail)
                 else:
                     self.gen_expr_stmt(block.tail)
+                    terminated = isinstance(block.tail, (A.Break, A.Continue, A.Return))
+            if not terminated:
+                self._emit_drops_from(len(self.drop_scopes) - 1)
             if len(self.lines) == start:
                 self.emit("pass")
         finally:
+            self.drop_scopes.pop()
             self.pop_scope()
 
     def gen_block_into(self, block, target):
         """Emit a block whose tail expression is assigned to `target`."""
         self.push_scope()
+        self.drop_scopes.append([])
         start = len(self.lines)
+        terminated = False
         try:
             for s in block.stmts:
                 self.gen_stmt(s)
             if block.tail is not None:
                 if target is None:
                     self.gen_expr_stmt(block.tail)
+                    terminated = isinstance(block.tail, (A.Break, A.Continue, A.Return))
                 elif isinstance(block.tail, (A.Break, A.Continue, A.Return)):
                     self.gen_stmt(block.tail)
+                    terminated = True
                 else:
                     val = self.gen_expr(block.tail)
                     if self.needs_cp(getattr(block.tail, "ty", "")):
                         val = f"_rp_cp({val})"
-                    self.emit(f"{target} = {val}")
+                    tmp = self.fresh("blk")
+                    self.emit(f"{tmp} = {val}")
+                    self._emit_drops_from(len(self.drop_scopes) - 1)
+                    self.emit(f"{target} = {tmp}")
+                    terminated = True
+            if not terminated:
+                self._emit_drops_from(len(self.drop_scopes) - 1)
             if len(self.lines) == start:
                 self.emit("pass")
         finally:
+            self.drop_scopes.pop()
             self.pop_scope()
 
     def gen_tail_return(self, expr):
         ret = self.ret_stack[-1]
         if isinstance(expr, (A.Break, A.Continue, A.Return)):
             self.gen_stmt(expr)
-            return
+            return True
         if ret == "()":
             self.gen_expr_stmt(expr)
-            return
-        self.emit(f"return {self.gen_typed_value(expr)}")
+            return False
+        val = self.gen_typed_value(expr)
+        exclude = self._exclude_moved_return(expr)
+        if self.drop_scopes:
+            tmp = self.fresh("ret")
+            self.emit(f"{tmp} = {val}")
+            self._emit_all_drops(exclude)
+            self.emit(f"return {tmp}")
+        else:
+            self.emit(f"return {val}")
+        return True
 
     # ---------------------------------------------------------- statements
     def gen_stmt(self, s):
@@ -497,9 +644,18 @@ class CodeGen:
             self.gen_expr_stmt(s.expr)
         elif isinstance(s, A.Return):
             if s.expr is None:
+                self._emit_all_drops()
                 self.emit("return")
             else:
-                self.emit(f"return {self.gen_typed_value(s.expr)}")
+                val = self.gen_typed_value(s.expr)
+                exclude = self._exclude_moved_return(s.expr)
+                if self.drop_scopes:
+                    tmp = self.fresh("ret")
+                    self.emit(f"{tmp} = {val}")
+                    self._emit_all_drops(exclude)
+                    self.emit(f"return {tmp}")
+                else:
+                    self.emit(f"return {val}")
         elif isinstance(s, A.While):
             self.gen_while(s)
         elif isinstance(s, A.WhileLet):
@@ -507,13 +663,19 @@ class CodeGen:
         elif isinstance(s, A.Loop):
             self.emit("while True:")
             self.ind += 1
+            self.loop_depths.append(len(self.drop_scopes))
             self.gen_block(s.body, "void")
+            self.loop_depths.pop()
             self.ind -= 1
         elif isinstance(s, A.For):
             self.gen_for(s)
         elif isinstance(s, A.Break):
+            if self.loop_depths:
+                self._emit_drops_from(self.loop_depths[-1])
             self.emit("break")
         elif isinstance(s, A.Continue):
+            if self.loop_depths:
+                self._emit_drops_from(self.loop_depths[-1])
             self.emit("continue")
         elif isinstance(s, A.UnsafeStmt):
             self.gen_block(s.body, "void")
@@ -548,6 +710,17 @@ class CodeGen:
             return
         pyn = self.declare(s.name)
         self.emit(f"{pyn} = {val}")
+        vty = getattr(s, "ty", None) or getattr(s.value, "ty", "")
+        if self.needs_drop(vty):
+            if self.drop_scopes:
+                self.drop_scopes[-1].append(pyn)
+            if isinstance(s.value, A.Ident) and self.needs_drop(getattr(s.value, "ty", "")):
+                try:
+                    src = self.lookup(s.value.name)
+                except CompileError:
+                    src = None
+                if src and src != pyn:
+                    self.emit(f"{src} = None")
 
     def gen_while(self, s):
         self.emit("while True:")
@@ -557,7 +730,9 @@ class CodeGen:
         self.ind += 1
         self.emit("break")
         self.ind -= 1
+        self.loop_depths.append(len(self.drop_scopes))
         self.gen_block(s.body, "void")
+        self.loop_depths.pop()
         self.ind -= 1
 
     def gen_while_let(self, s):
@@ -713,7 +888,9 @@ class CodeGen:
             self.emit(f"{target} = [{seq}[{idx}]]")
             self.emit("try:")
             self.ind += 1
+            self.loop_depths.append(len(self.drop_scopes))
             self.gen_block(s.body, "void")
+            self.loop_depths.pop()
             self.ind -= 1
             self.emit("finally:")
             self.ind += 1
@@ -730,7 +907,9 @@ class CodeGen:
         self.ind += 1
         if s.pat is None and self.needs_cp(getattr(s, "elem_ty", "")):
             self.emit(f"{target} = _rp_cp({target})")
+        self.loop_depths.append(len(self.drop_scopes))
         self.gen_block(s.body, "void")
+        self.loop_depths.pop()
         self.ind -= 1
         self.pop_scope()
 
@@ -1047,9 +1226,18 @@ class CodeGen:
 
     def gen_closure(self, e):
         """Lower a closure to a nested Python `def` emitted before the current
-        statement and return its name. Captures are plain Python closure reads."""
+        statement and return its name. Captured outer variables are tracked so
+        `move` closures snapshot them (default args) and mutating closures get
+        a `nonlocal` declaration."""
         name = self.fresh("closure")
         self.push_scope()
+        base_depth = len(self.scopes) - 1
+        self._closure_bases.append(base_depth)
+        self._closure_caps.append(set())
+        header_idx = len(self.lines)
+        def_indent = self.ind
+        self.lines.append("" + "    " * def_indent + f"def {name}():")
+        self.ind += 1
         params = []
         binds = []
         try:
@@ -1060,8 +1248,6 @@ class CodeGen:
                     binds.append((p.pat, pyn))
                 else:
                     params.append(self.declare(p.name))
-            self.emit(f"def {name}({', '.join(params)}):")
-            self.ind += 1
             for pat, pyn in binds:
                 target = self.py_target(pat, declare=True)
                 self.emit(f"{target} = {pyn}")
@@ -1072,12 +1258,32 @@ class CodeGen:
                     self.gen_block(e.body.block, "return")
                 elif ret_ty == "()":
                     self.gen_expr_stmt(e.body)
+                elif isinstance(e.body, A.Closure):
+                    inner = self.gen_closure(e.body)
+                    self.emit(f"return {inner}")
                 else:
                     self.emit(f"return {self.gen_typed_value(e.body)}")
             finally:
                 self.ret_stack.pop()
+            caps = self._closure_caps.pop()
+            self._closure_bases.pop()
+            final_params = list(params)
+            if getattr(e, "move", False):
+                for pyn in sorted(caps):
+                    if pyn not in final_params:
+                        final_params.append(f"{pyn}={pyn}")
+            self.lines[header_idx] = (
+                "    " * def_indent + f"def {name}({', '.join(final_params)}):"
+            )
+            if caps and not getattr(e, "move", False):
+                self.lines.insert(
+                    header_idx + 1,
+                    "    " * (def_indent + 1) + "nonlocal " + ", ".join(sorted(caps)),
+                )
             self.ind -= 1
         finally:
+            while self._closure_bases and len(self._closure_bases) > len(self._closure_caps):
+                self._closure_bases.pop()
             self.pop_scope()
         return name
 
@@ -1101,10 +1307,31 @@ class CodeGen:
             self.emit("return None")
             self.ind -= 1
         else:
-            self.emit(f"if isinstance({tmp}, _RpErr):")
-            self.ind += 1
-            self.emit(f"return {tmp}")
-            self.ind -= 1
+            conv = getattr(e, "try_conv", None)
+            if conv is not None:
+                src = getattr(e, "try_src", None)
+                dst = getattr(e, "try_dst", None)
+                val = f"{tmp}.value"
+                if conv == "impl":
+                    pyfn = self.from_conv_py.get((src, dst))
+                    if pyfn is None:
+                        raise CompileError(
+                            f"internal codegen error: missing From<{src}> for {dst}",
+                            span=getattr(e, "span", None))
+                    cval = f"{pyfn}({val})"
+                elif conv == "to_string":
+                    cval = f"_rp_to_string({val})"
+                else:
+                    cval = val
+                self.emit(f"if isinstance({tmp}, _RpErr):")
+                self.ind += 1
+                self.emit(f"return _RpErr({cval})")
+                self.ind -= 1
+            else:
+                self.emit(f"if isinstance({tmp}, _RpErr):")
+                self.ind += 1
+                self.emit(f"return {tmp}")
+                self.ind -= 1
         return f"{tmp}.value"
 
     def gen_cast(self, e):
@@ -1232,6 +1459,18 @@ class CodeGen:
             return self._apply_writebacks(f"{self.fn_py[e.callee.name]}({args_s})", wb)
         if kind == "args_os":
             return "_rp_args_os()"
+        if kind == "mem_drop":
+            arg = e.args[0]
+            code = self.gen_typed_value(arg)
+            if isinstance(arg, A.Ident) and self.needs_drop(getattr(arg, "ty", "")):
+                tmp = self.fresh("dropv")
+                self.emit(f"{tmp} = {code}")
+                try:
+                    self.emit(f"{self.lookup(arg.name)} = None")
+                except CompileError:
+                    pass
+                return f"_rp_drop({tmp})"
+            return f"_rp_drop({code})"
         if kind == "mem_replace":
             a0 = e.args[0]
             if isinstance(a0, A.Ident) and _is_mut_mut_ref(getattr(a0, "ty", "")):
@@ -1252,6 +1491,10 @@ class CodeGen:
             return f"_RpErr({args})"
         if kind == "string_from":
             return f"_rp_to_string({args})"
+        if kind == "char_from_u32":
+            return f"_rp_char_from_u32({args})"
+        if kind == "char_from_digit":
+            return f"_rp_char_from_digit({args})"
         if kind == "string_new":
             return '""'
         if kind == "iter_once":
@@ -1343,6 +1586,36 @@ class CodeGen:
             return f"_rp_to_digit({rcv()}, {args})"
         if name == "chars":
             return f"_rp_chars({rcv()})"
+        if name == "as_bytes":
+            return f"_rp_as_bytes({rcv()})"
+        if name == "bytes":
+            return f"_rp_bytes_iter({rcv()})"
+        if name == "char_indices":
+            return f"_rp_char_indices({rcv()})"
+        if name in ("find", "rfind"):
+            return f"_rp_{name}({rcv()}, {args})"
+        if name == "is_ascii":
+            return f"_rp_char_is_ascii({rcv()})"
+        if name == "is_ascii_alphabetic":
+            return f"_rp_char_is_ascii_alpha({rcv()})"
+        if name == "is_ascii_alphanumeric":
+            return f"_rp_char_is_ascii_alnum({rcv()})"
+        if name == "is_ascii_uppercase":
+            return f"_rp_char_is_ascii_upper({rcv()})"
+        if name == "is_ascii_lowercase":
+            return f"_rp_char_is_ascii_lower({rcv()})"
+        if name == "is_ascii_hexdigit":
+            return f"_rp_char_is_ascii_hex({rcv()})"
+        if name == "is_ascii_whitespace":
+            return f"_rp_char_is_ascii_ws({rcv()})"
+        if name == "is_ascii_punctuation":
+            return f"_rp_char_is_ascii_punct({rcv()})"
+        if name in ("len_utf8", "len_utf16"):
+            return f"_rp_char_{name}({rcv()})"
+        if name == "is_whitespace":
+            return f"_rp_char_is_whitespace({rcv()})"
+        if name == "is_control":
+            return f"_rp_char_is_control({rcv()})"
         if name in ("iter", "into_iter", "iter_mut"):
             recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
             if recv_head == "BTreeMap":
@@ -1356,6 +1629,8 @@ class CodeGen:
             return f"_rp_flush({rcv()})"
         if name == "split_at_mut":
             return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
+        if name == "to_vec":
+            return f"_rp_to_vec({rcv()})"
         if name == "read_to_end":
             return f"_rp_file_read_to_end({rcv()}, {args}, {self.loc(e)})"
         if name == "read_to_string":

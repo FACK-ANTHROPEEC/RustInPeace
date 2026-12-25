@@ -60,20 +60,38 @@ class Parser:
         tok = tok or self.peek()
         raise CompileError(msg, span=tok.span)
 
-    def skip_pub(self):
-        while self.at("PUB"):
-            self.eat("PUB")
-            if self.at("("):
-                # `pub(crate)` / `pub(super)` / `pub(in path)` — visibility is not modeled
-                depth = 0
-                while not self.at("EOF"):
-                    if self.at("("):
-                        depth += 1
-                    elif self.at(")"):
-                        depth -= 1
-                    self.eat()
-                    if depth == 0:
-                        break
+    def parse_visibility(self):
+        """Parse an optional visibility modifier.
+
+        Returns one of `"private"`, `"pub"`, `"crate"`, `"super"`, `"self"`,
+        or `"in:<path>"` for `pub(in path)`."""
+        if not self.at("PUB"):
+            return "private"
+        self.eat("PUB")
+        if not self.at("("):
+            return "pub"
+        self.eat("(")
+        parts = []
+        depth = 1
+        while not self.at("EOF"):
+            tok = self.eat()
+            if tok.kind == "(":
+                depth += 1
+            elif tok.kind == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            parts.append(tok.text)
+        inner = "".join(parts).strip()
+        if inner == "crate":
+            return "crate"
+        if inner == "super":
+            return "super"
+        if inner == "self":
+            return "self"
+        if inner.startswith("in"):
+            return "in:" + inner[2:].strip()
+        return "pub"
 
     # -------------------------------------------------------------- program
     def parse_program(self):
@@ -82,19 +100,21 @@ class Parser:
     def parse_items(self, stop):
         items = []
         while not self.at(stop):
-            self.skip_pub()
+            vis = self.parse_visibility()
             attrs = self.parse_attrs()
             derives, allows = attrs["derives"], attrs["allows"]
-            self.skip_pub()
+            vis2 = self.parse_visibility()
+            if vis2 != "private":
+                vis = vis2
             t = self.peek()
             if t.kind == "FN":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
-                items.append(self.parse_fn(allows=allows))
+                items.append(self.parse_fn(allows=allows, visibility=vis))
             elif t.kind == "STRUCT":
-                items.append(self.parse_struct(derives, allows))
+                items.append(self.parse_struct(derives, allows, visibility=vis))
             elif t.kind == "ENUM":
-                items.append(self.parse_enum(derives, allows))
+                items.append(self.parse_enum(derives, allows, visibility=vis))
             elif t.kind == "IMPL":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
@@ -102,21 +122,24 @@ class Parser:
             elif t.kind == "TRAIT":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
-                items.append(self.parse_trait(allows=allows))
+                items.append(self.parse_trait(allows=allows, visibility=vis))
             elif t.kind == "USE":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
-                items.extend(self.parse_use(allows=allows))
+                items.extend(self.parse_use(allows=allows, visibility=vis))
             elif t.kind == "CONST":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
-                items.append(self.parse_const(allows=allows))
+                if self.peek(1).kind == "FN":
+                    items.append(self.parse_fn(allows=allows, visibility=vis))
+                else:
+                    items.append(self.parse_const(allows=allows, visibility=vis))
             elif t.kind == "STATIC":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
-                items.append(self.parse_static(allows=allows))
+                items.append(self.parse_static(allows=allows, visibility=vis))
             elif t.kind == "MOD":
-                items.append(self.parse_mod(allows=allows))
+                items.append(self.parse_mod(allows=allows, visibility=vis))
             elif t.kind == "EXTERN":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
@@ -208,16 +231,16 @@ class Parser:
         return A.ExternCrate(name, alias=alias, span=_span(start, semi),
                              allows=list(allows or []))
 
-    def parse_mod(self, allows=None):
+    def parse_mod(self, allows=None, visibility="private"):
         start = self.expect("MOD")
         name_tok = self.expect("IDENT")
         if self.at(";"):
             self.eat(";")
-            return A.ModDecl(name_tok.text, None, span=_span(start))
+            return A.ModDecl(name_tok.text, None, span=_span(start), visibility=visibility)
         self.expect("{")
         items = self.parse_items("}")
         close = self.expect("}")
-        return A.ModDecl(name_tok.text, items, span=_span(start, close))
+        return A.ModDecl(name_tok.text, items, span=_span(start, close), visibility=visibility)
 
     # Attributes accepted as no-ops (optimizer/lint hints that do not affect semantics here).
     HINT_ATTRS = frozenset(("inline", "cold", "must_use", "doc", "cfg", "test"))
@@ -365,6 +388,15 @@ class Parser:
                 self.eat("->")
                 ret = self.parse_type()
             return f"fn({','.join(args)})->{ret}"
+        if self.peek().text == "dyn" and not self.at("<"):
+            self.eat("IDENT")
+            first = self.expect("IDENT").text
+            segs = [first]
+            while self.at("::"):
+                self.eat("::")
+                segs.append(self.expect("IDENT").text)
+            name = PRIM_ALIASES.get(first, first) if len(segs) == 1 else "::".join(segs)
+            return "dyn " + name
         first = self.expect("IDENT").text
         segs = [first]
         while self.at("::"):
@@ -376,11 +408,19 @@ class Parser:
             name = "::".join(segs)
         if self.at("<"):
             self.eat("<")
-            args = [self.parse_type()]
-            while self.at(","):
-                self.eat(",")
-                args.append(self.parse_type())
+            args = []
+            while not self.at(">"):
+                if self.at("LIFETIME"):
+                    self.eat("LIFETIME")
+                else:
+                    args.append(self.parse_type())
+                if self.at(","):
+                    self.eat(",")
+                    continue
+                break
             self.expect(">")
+            if not args:
+                return name
             return f"{name}<{','.join(args)}>"
         return name
 
@@ -418,6 +458,22 @@ class Parser:
                     while self.at("::"):
                         self.eat("::")
                         bname = self.expect("IDENT").text
+                    if self.at("("):
+                        self.eat("(")
+                        bargs = []
+                        if not self.at(")"):
+                            bargs.append(self.parse_type())
+                            while self.at(","):
+                                self.eat(",")
+                                if self.at(")"):
+                                    break
+                                bargs.append(self.parse_type())
+                        self.expect(")")
+                        if self.at("->"):
+                            self.eat("->")
+                            bname = f"{bname}({','.join(bargs)})->{self.parse_type()}"
+                        else:
+                            bname = f"{bname}({','.join(bargs)})"
                     bounds.append(bname)
                     if self.at("+"):
                         self.eat("+")
@@ -434,7 +490,7 @@ class Parser:
         return out
 
     # ------------------------------------------------------------------- const / static
-    def parse_const(self, allows=None):
+    def parse_const(self, allows=None, visibility="private"):
         start = self.expect("CONST")
         name = self.expect("IDENT").text
         self.expect(":")
@@ -442,9 +498,10 @@ class Parser:
         self.expect("=")
         expr = self.parse_expr()
         self.expect(";")
-        return A.ConstDecl(name, ty, expr, span=_span(start), allows=list(allows or []))
+        return A.ConstDecl(name, ty, expr, span=_span(start), allows=list(allows or []),
+                           visibility=visibility)
 
-    def parse_static(self, allows=None):
+    def parse_static(self, allows=None, visibility="private"):
         start = self.expect("STATIC")
         mutable = False
         if self.at("MUT"):
@@ -457,11 +514,16 @@ class Parser:
         expr = self.parse_expr()
         self.expect(";")
         return A.StaticDecl(name, ty, expr, mutable=mutable, span=_span(start),
-                            allows=list(allows or []))
+                            allows=list(allows or []), visibility=visibility)
 
     # ------------------------------------------------------------------- fn
-    def parse_fn(self, allows=None):
-        start = self.expect("FN")
+    def parse_fn(self, allows=None, visibility="private"):
+        start = self.peek()
+        is_const = False
+        if self.at("CONST"):
+            self.eat("CONST")
+            is_const = True
+        self.expect("FN")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
         self.expect("(")
@@ -483,7 +545,7 @@ class Parser:
         tparams = self.parse_where(tparams)
         body = self.parse_block()
         return A.FnDecl(name, params, ret, body, span=_span(start), tparams=tparams,
-                        allows=list(allows or []))
+                        allows=list(allows or []), is_const=is_const, visibility=visibility)
 
     def parse_where(self, tparams):
         """Optional `where T: Bound + ..., F: Fn(T) -> T` clause after the return type."""
@@ -560,15 +622,20 @@ class Parser:
         return A.Param(name_tok.text, ty, mutable=mut, span=_span(start))
 
     # -------------------------------------------------------------- struct
-    def parse_struct(self, derives=None, allows=None):
+    def parse_struct(self, derives=None, allows=None, visibility="private"):
         start = self.expect("STRUCT")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
+        field_vis = {}
         if self.at("("):
             self.eat("(")
             tfields = []
             while not self.at(")"):
-                tfields.append((str(len(tfields)), self.parse_type()))
+                fvis = self.parse_visibility()
+                fname = str(len(tfields))
+                if fvis != "private":
+                    field_vis[fname] = fvis
+                tfields.append((fname, self.parse_type()))
                 if self.at(","):
                     self.eat(",")
                     continue
@@ -578,25 +645,28 @@ class Parser:
                 self.eat(";")
             return A.StructDecl(name, tfields, span=_span(start), tparams=tparams,
                                 derives=list(derives or []), allows=list(allows or []),
-                                tuple=True)
+                                tuple=True, visibility=visibility, field_vis=field_vis)
         self.expect("{")
         fields = []
         while not self.at("}"):
-            self.skip_pub()
+            fvis = self.parse_visibility()
             fname = self.expect("IDENT").text
             self.expect(":")
             fty = self.parse_type()
             fields.append((fname, fty))
+            if fvis != "private":
+                field_vis[fname] = fvis
             if self.at(","):
                 self.eat(",")
                 continue
             break
         self.expect("}")
         return A.StructDecl(name, fields, span=_span(start), tparams=tparams,
-                            derives=list(derives or []), allows=list(allows or []))
+                            derives=list(derives or []), allows=list(allows or []),
+                            visibility=visibility, field_vis=field_vis)
 
     # ---------------------------------------------------------------- enum
-    def parse_enum(self, derives=None, allows=None):
+    def parse_enum(self, derives=None, allows=None, visibility="private"):
         start = self.expect("ENUM")
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
@@ -622,10 +692,11 @@ class Parser:
             break
         self.expect("}")
         return A.EnumDecl(name, variants, span=_span(start), tparams=tparams,
-                          derives=list(derives or []), allows=list(allows or []))
+                          derives=list(derives or []), allows=list(allows or []),
+                          visibility=visibility)
 
     # ------------------------------------------------------------------ use
-    def parse_use(self, allows=None):
+    def parse_use(self, allows=None, visibility="private"):
         start = self.expect("USE")
         allow_list = list(allows or [])
 
@@ -674,22 +745,34 @@ class Parser:
         entries = parse_tree([])
         semi = self.expect(";")
         span = _span(start, semi)
-        return [A.UseDecl(path, span=span, alias=alias, allows=list(allow_list))
+        return [A.UseDecl(path, span=span, alias=alias, allows=list(allow_list),
+                          visibility=visibility)
                 for path, alias in entries]
 
     # ---------------------------------------------------------------- trait
-    def parse_trait(self, allows=None):
+    def parse_trait(self, allows=None, visibility="private"):
         start = self.expect("TRAIT")
         name = self.expect("IDENT").text
         if self.at("<"):
             self.error("generic traits are not supported in this compiler", self.peek())
+        supertraits = []
         if self.at(":"):
-            self.error("trait supertraits (`trait A: B`) are not supported in this compiler", self.peek())
+            self.eat(":")
+            while True:
+                b = self.expect("IDENT").text
+                while self.at("::"):
+                    self.eat("::")
+                    b = b + "::" + self.expect("IDENT").text
+                supertraits.append(b)
+                if self.at("+"):
+                    self.eat("+")
+                    continue
+                break
         self.expect("{")
         methods = []
         assoc = []
         while not self.at("}"):
-            self.skip_pub()
+            mvis = self.parse_visibility()
             if self.at("IDENT") and self.peek().text == "type":
                 self.eat("IDENT")
                 aname = self.expect("IDENT").text
@@ -716,14 +799,16 @@ class Parser:
             if self.at("->"):
                 self.eat("->")
                 ret = self.parse_type()
+            body = None
             if self.at("{"):
-                self.error(
-                    "default trait method bodies are not supported in this compiler; "
-                    "write a signature ending in `;` and implement it for each type")
-            self.expect(";")
-            methods.append(A.FnDecl(mname, params, ret, None, span=_span(mstart), tparams=[]))
+                body = self.parse_block()
+            else:
+                self.expect(";")
+            methods.append(A.FnDecl(mname, params, ret, body, span=_span(mstart), tparams=[],
+                                    visibility=mvis))
         self.expect("}")
-        return A.TraitDecl(name, methods, span=_span(start), allows=list(allows or []), assoc=assoc)
+        return A.TraitDecl(name, methods, span=_span(start), allows=list(allows or []), assoc=assoc,
+                           visibility=visibility, supertraits=supertraits)
 
     # ---------------------------------------------------------------- impl
     def parse_impl(self, allows=None):
@@ -734,28 +819,34 @@ class Parser:
         first_args = []
         if self.at("<"):
             self.eat("<")
-            first_args.append(self.parse_type())
-            while self.at(","):
-                self.eat(",")
-                if self.at(">"):
-                    break
-                first_args.append(self.parse_type())
+            while not self.at(">"):
+                if self.at("LIFETIME"):
+                    self.eat("LIFETIME")
+                else:
+                    first_args.append(self.parse_type())
+                if self.at(","):
+                    self.eat(",")
+                    continue
+                break
             self.expect(">")
         if self.at("FOR"):
             self.eat("FOR")
-            if first_args:
+            if first_args and first != "From":
                 self.error("traits do not take type parameters in this compiler", first_tok)
             target_tok = self.expect("IDENT")
             target = target_tok.text
             target_args = []
             if self.at("<"):
                 self.eat("<")
-                target_args.append(self.parse_type())
-                while self.at(","):
-                    self.eat(",")
-                    if self.at(">"):
-                        break
-                    target_args.append(self.parse_type())
+                while not self.at(">"):
+                    if self.at("LIFETIME"):
+                        self.eat("LIFETIME")
+                    else:
+                        target_args.append(self.parse_type())
+                    if self.at(","):
+                        self.eat(",")
+                        continue
+                    break
                 self.expect(">")
             tparams = self.parse_where(tparams)
             self.expect("{")
@@ -771,18 +862,20 @@ class Parser:
                     assoc[aname] = aty
                     continue
                 mattrs = self.parse_attrs()
-                self.skip_pub()
-                methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"]))
+                mvis = self.parse_visibility()
+                methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"],
+                                             visibility=mvis))
             self.expect("}")
             return A.ImplBlock(target, methods, span=_span(start), tparams=tparams,
                                args=target_args, trait_name=first, allows=list(allows or []),
-                               assoc=assoc)
+                               assoc=assoc, trait_args=first_args)
         self.expect("{")
         methods = []
         while not self.at("}"):
             mattrs = self.parse_attrs()
-            self.skip_pub()
-            methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"]))
+            mvis = self.parse_visibility()
+            methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"],
+                                         visibility=mvis))
         self.expect("}")
         return A.ImplBlock(first, methods, span=_span(start), tparams=tparams,
                            args=first_args, allows=list(allows or []))
@@ -1107,6 +1200,9 @@ class Parser:
             return A.Unary("&", self.parse_unary(allow_struct), span=_span(t))
         if t.kind in ("|", "||"):
             return self.parse_closure()
+        if t.kind == "IDENT" and t.text == "move" and self.peek(1).kind in ("|", "||"):
+            self.eat("IDENT")
+            return self.parse_closure(move=True)
         if t.kind == "BREAK":
             self.eat("BREAK")
             return A.Break(span=_span(t))
@@ -1120,7 +1216,7 @@ class Parser:
             return A.Return(self.parse_expr(allow_struct), span=_span(t))
         return self.parse_postfix(allow_struct)
 
-    def parse_closure(self):
+    def parse_closure(self, move=False):
         start = self.peek()
         params = []
         if self.at("||"):
@@ -1138,7 +1234,7 @@ class Parser:
                     break
             self.expect("|")
         body = self.parse_expr()
-        return A.Closure(params, body, span=_span(start))
+        return A.Closure(params, body, span=_span(start), move=move)
 
     def parse_closure_param(self):
         t = self.peek()

@@ -14,7 +14,7 @@
 ![blazingly slow](https://img.shields.io/badge/blazingly%20slow-%F0%9F%90%A2-yellow)
 ![written in](https://img.shields.io/badge/written%20in-100%25%20Python-ffd43b)
 ![dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)
-![tests](https://img.shields.io/badge/tests-385%2B%20passing-brightgreen)
+![tests](https://img.shields.io/badge/tests-390%2B%20passing-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
 ## Benchmarks
@@ -35,7 +35,7 @@ Compile time for small programs is ~0.001 s — largely because we are not doing
 
 `rustinpeace` is a pure-Python, zero-dependency compiler for a substantial subset of Rust. It implements a complete toolchain — lexer, recursive-descent parser, declarative `macro_rules!` expander, structured type IR with Hindley–Milner-style local inference, borrow checker, code generator, embedded Python runtime, and `rustc`-style diagnostics — and lowers Rust source files into standalone executable Python scripts.
 
-Every module in `rustinpeace/` uses only the Python standard library (~13.5k lines of compiler code plus ~4.3k lines of tests). It is not a full replacement for `rustc`, `std`, or `Cargo`, but it genuinely type-checks, borrow-checks, macro-expands, and runs unmodified external Rust programs.
+Every module in `rustinpeace/` uses only the Python standard library (~18k lines of compiler code plus ~5.5k lines of tests). It is not a full replacement for `rustc`, `std`, or `Cargo`, but it genuinely type-checks, borrow-checks, macro-expands, and runs unmodified external Rust programs.
 
 ## Quick Start
 
@@ -55,7 +55,7 @@ python -m rustinpeace run examples/fib.rs
 # Run a multi-file Cargo-style directory (reads Cargo.toml + src/main.rs)
 python -m rustinpeace run path/to/crate/
 
-# Run the test suite (385+ tests, stdlib unittest)
+# Run the test suite (390+ tests, stdlib unittest)
 python -m unittest discover -s tests
 ```
 
@@ -102,26 +102,32 @@ typed AST
 target/debug/<name>.py  ──►  CPython
 ```
 
-Errors and warnings are rendered by `rustinpeace/diagnostics.py` with aligned source gutters, multi-line spans, tab/Unicode display-width handling, `note:`/`help:` suggestions, structured `to_dict()` JSON output, and an `EXPLANATIONS` index covering all 46 emitted `E0xxx` error codes.
+Errors and warnings are rendered by `rustinpeace/diagnostics.py` with aligned source gutters, multi-line spans, tab/Unicode display-width handling, `note:`/`help:` suggestions, structured `to_dict()` JSON output, and an `EXPLANATIONS` index covering all 60 emitted `E0xxx` error codes.
 
 ## Key Capabilities
 
 ### Language & Type System
 - **Structured Type IR (`types.py`)**: immutable dataclasses covering primitives, unit `()`, never `!`, wildcards `_`, inference vars `?k`, generic params, references (`&T`, `&mut T`), tuples, arrays `[T; N]`, slices `[T]`, named generics, associated types (`Self::Item`, `<T as Trait>::Item`), and function types `fn(...) -> R`, bridged to the checker's `InferCtx` with occurs check and cycle-safe resolution.
-- **Functions, generics, traits**: `fn`, closures (`|x|`, `|(a, b)|`, `|&x|`, `|| ...`), function items as values, generic structs/enums/impls, `where` clauses, trait definitions with associated types (`type Item;`), generic trait impls (`impl<T> Trait for Type<T>`), missing/extraneous associated type and method checks (`E0046`, `E0407`, `E0437`, `E0053`, `E0119`, `E0034`).
-- **Control flow & patterns**: `if` / `else`, `if let`, `while`, `while let`, `loop`, `break`/`continue`/`return` as expressions, `for` over ranges/slices/arrays/iterators/maps/sets, `match` with nested patterns, or-patterns, `@` bindings, guards, and exhaustiveness checking (`E0004`).
-- **Ownership & borrow checking (`checker_borrow.py`)**: flow-sensitive move tracking (including loop two-pass detection), NLL-lite last-use borrow expiry with shadowing/self-shadow/cross-shadow precision, and diagnostics for `E0382`, `E0499`, `E0502`, `E0505`, `E0506`, `E0507`, `E0515`, `E0594`, and `E0596`.
+- **Functions, generics, traits**: `fn`, function items as values, generic structs/enums/impls, `where` clauses, trait definitions with associated types (`type Item;`), default method bodies, supertraits (`trait A: B`), generic trait impls (`impl<T> Trait for Type<T>`), and `dyn Trait` trait objects (`Box<dyn Trait>`, `&dyn Trait`, arguments/returns, supertrait method lookup) with object-safety checks (`E0038`, `E0191`, `E0405`). Missing/extraneous methods and associated types are reported as `E0046`, `E0407`, `E0437`, `E0053`, `E0119`, `E0034`.
+- **Closures as values**: `|x| ...`, `|(a, b)|`, `|&x|`, `move |...|`; closure bodies infer `Fn`/`FnMut`/`FnOnce` (calling a `mut`-capturing closure through a shared binding is `E0596`, calling a `move`-out closure twice is `E0382`), `F: Fn(A) -> B` / `FnMut` / `FnOnce` bounds drive inference for closure arguments, and `move` snapshots captured values.
+- **Control flow & patterns**: `if` / `else`, `if let`, `while`, `while let`, `loop`, `break`/`continue`/`return` as expressions, `for` over ranges/slices/arrays/iterators/maps/sets, `match` with nested patterns, or-patterns, `@` bindings, guards, and witness-based exhaustiveness checking (`E0004`) over bools, tuples, `Option`, `Result`, and enums (nested constructors included; guards never count).
+- **Ownership, borrows & lifetimes**: flow-sensitive move tracking (including loop two-pass detection), NLL-lite last-use borrow expiry with shadowing/self-shadow/cross-shadow precision, `E0382`, `E0499`, `E0502`, `E0505`, `E0506`, `E0507`, `E0515`, `E0594`, `E0596`, and dangling-reference detection (`E0597`). Slicing produces real views (`v[a..b]`, `&mut v[..]`, `split_at_mut`) that write back to the source; lifetimes (`'a`, `Holder<'a>`, `impl<'a> ...`) are parsed and erased.
+- **`Drop` and destructors**: `impl Drop for T { fn drop(&mut self) }` runs at scope exit in reverse declaration order, on `break`/`continue` and early returns; `std::mem::drop(v)` drops eagerly, and explicit drop calls / use-after-drop are rejected (`E0040`, `E0382`).
+- **Visibility & modules**: `pub`, `pub(crate)`, `pub(super)`, `pub(self)`, `pub(in path)` on items, struct fields and modules; `pub use` re-exports; private access is `E0603` / `E0616` / `E0451` / `E0624` / `E0364`, enforced across multi-file Cargo-style `mod` trees.
+- **`const` evaluation, casts and `?`**: `const` items evaluate integer/float/string/bool expressions over literals and other consts (including array lengths); `?` applies `From` conversions (`impl From<A> for B`) when bubbling errors.
+- **UTF-8 strings & `char`**: `str::len()`/slicing use byte offsets, `char` is a Unicode scalar value (`chars()`, `char_indices()`, `as_bytes()`, `bytes()`), slicing at a non-char boundary panics like `rustc`, and out-of-range byte indices panic instead of silently truncating.
 - **Attributes & lints**: generic `#[name]`, `#[name(...)]`, `#[name = "..."]` parsing; `#[derive(Debug, Clone, Copy, PartialEq, Eq)]` with real `Copy` value semantics (`E0204` on non-Copy fields); working `#[allow(...)]` lints for unused variables, unused `mut`, unused imports, dead code, and unreachable code.
 - **Declarative macros**: `macro_rules!` parsing and token-level expansion supporting `expr`/`ident`/`ty`/`literal`/`stmt`/`block`/`pat`/`tt` fragments, `$(...)*`/`+`/`?` repetitions with separators, multi-arm dispatch, nested delimiters, gensym hygiene (`__rip_m{id}_{name}`), and recursion limits. Built-in macros: `println!`, `print!`, `eprintln!`, `eprint!`, `format!`, `write!`, `writeln!`, `vec!`, `assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `matches!`, and legacy `try!`.
 - **Standard library subset & runtime**:
-  - Collections: `Vec<T>` (`push`, `pop`, `dedup`, `drain`, `extend`, `sort_unstable`, `sort_unstable_by_key`, `from`), `HashMap<K, V>`, `BTreeMap<K, V>` (sorted iteration, `Entry` API with `or_insert`/`or_insert_with`/`and_modify` returning synced mutable ref boxes), and `HashSet<T>` (`new`, `insert`, `contains`, `FromIterator`, `IntoIterator`).
+  - Collections: `Vec<T>` (`push`, `pop`, `dedup`, `drain`, `extend`, `sort_unstable`, `sort_unstable_by_key`, `split_at_mut`, `from`), `HashMap<K, V>`, `BTreeMap<K, V>` (sorted iteration, `Entry` API with `or_insert`/`or_insert_with`/`and_modify` returning synced mutable ref boxes), and `HashSet<T>` (`new`, `insert`, `contains`, `FromIterator`, `IntoIterator`).
   - Iterators: lazy pull-based `map`, `filter`, `filter_map`, `chain`, `zip`, `scan`, `fold`, `enumerate`, `take`, `skip`, `rev`, `all`, `any`, `last`, `eq`, `for_each`, `nth`, `sum`, `count`, `collect` (with `FromIterator` and turbofish).
   - Strings & chars: `String`, `str`, `char` (with Rust-style `{:?}` debug formatting via `_RpChar`), `is_alphabetic`/`is_alphanumeric`/`is_numeric`/`is_uppercase`/`is_lowercase`, `as_bytes`/`bytes`, general `str::parse::<T>()` via bounds-checked `_rp_parse_int`.
-  - I/O, env & process: `std::io::{stdin, stdout, stderr, Read, Write, Error}` (real `_RpIoError` with `raw_os_error()`), `std::fs::File` (`open`, `read_to_end`, `read_to_string`), `std::env::{args, args_os}`, `std::process::exit`, `std::mem::replace`, `Option`/`Result` combinators (`ok_or`, `unwrap_or_else`, `expect`, `?`).
-  - Checked arithmetic: `i64` `+ - * / % -x` overflow checks that panic in default mode and wrap under `run -O`.
+  - I/O, env & process: `std::io::{stdin, stdout, stderr, Read, Write, Error}` (real `_RpIoError` with `raw_os_error()`), `std::fs::File` (`open`, `read_to_end`, `read_to_string`), `std::env::{args, args_os}`, `std::process::exit`, `std::mem::{replace, drop}`, `Option`/`Result` combinators (`ok_or`, `unwrap_or_else`, `expect`, `?`).
+  - Checked arithmetic: `i64` `+ - * / % -x` overflow checks that panic in default mode and wrap under `run -O`; default integer literals infer `i32` with hint propagation like rustc.
 
 ### Real-World Verification
 
+- **Differential parity (`tests/parity/`, `tools/parity.py`)**: 44 focused cases covering the Rust-ness checklist (closures, traits/`dyn`, visibility, `Drop`, slices, lifetimes, `?`/`From`, UTF-8, const eval, exhaustiveness) are compiled and run through both `rustc` and `rustinpeace`; stdout, exit codes, panic text and error codes must match. `golden.json` is recorded from real `rustc`, so CI without rustc still checks all 44.
 - **Corpus (`corpus/`)**: unmodified external Rust programs (Benchmarks Game `nbody.rs` and 14 Rosetta Code programs) verified against `rustc` output. See [corpus/README.md](corpus/README.md).
 - **Additional real programs**: `tests/test_real_programs.py` covers 5 end-to-end utilities written from scratch (character frequency counter with `BTreeMap::entry`, deduplicate-and-sort pipeline with `HashSet<_>`, enum/match arithmetic evaluator, text stats processor, and ASCII Caesar shift).
 - **Expanded candidate probes (`target/candidates/`)**: `palindrome-detection-1.rs` matches `rustc` byte-for-byte across ASCII, CJK, Cyrillic, and Hangul; `remove-duplicate-elements.rs`, `letter-frequency.rs`, `caesar-cipher.rs`, and `flatten-a-list.rs` compile and run end-to-end.
@@ -149,22 +155,25 @@ Pass `--error-format json` to emit structured diagnostic arrays for tooling and 
 
 ## Current Limitations
 
-- **No lifetime checking**: lifetime parameters (`'a`) are parsed and erased; no Polonius/CFG-complete borrow analysis, and field-level partial moves are not modeled.
-- **Real numeric widths, Typed HIR, CFG & Trait Resolution**: `parser.py:PRIM_ALIASES` is retired; all 12 integer widths (`i8`/`u8`..`i128`/`u128`/`isize`/`usize`) plus `f32`/`f64` are preserved end-to-end with literal suffixes, strict width checking, `Box<T>` deref coercion, `IntoIterator`, a frozen `HirProgram` (`rustinpeace/hir.py`), a unified `TraitResolver` (`rustinpeace/trait_resolve.py`), and a simplified MIR-style CFG & dataflow pass (`rustinpeace/cfg.py`).
-- **Trait dispatch & coherence**: no `dyn Trait` trait objects, no default trait method bodies, no supertraits, no `proc_macro` / custom derives, and trait dispatch runs through Python attributes at runtime.
-- **No `async`/`.await`, `const fn`, or `unsafe` pointer semantics**: `unsafe { ... }` disables move/borrow checks inside the block; closures capture by Python reference rather than `move`.
-- **Single-file / simplified module flattening**: `pub` visibility is parsed but not enforced, and external Cargo dependencies are rejected.
-- **Python backend**: generated code runs under CPython with garbage collection rather than deterministic `Drop` or native machine code.
+- **Lifetimes are parsed and erased, not fully checked**: `'a` parameters, `Holder<'a>`, `impl<'a> ...` are accepted and erased, and a block returning a reference to one of its own locals is rejected with `E0597`. There is no full region inference (no `E0716` temporary dropped while borrowed, no `'static` outlives analysis, no cross-function borrow signatures), and field-level partial moves are not modeled.
+- **Borrow checking is NLL-lite**: overlapping shared/mutable borrows, double mutable borrows, moves out of borrowed values and assignment while borrowed are caught (`E0499`, `E0502`, `E0505`, `E0506`). A plain read through an indexed place while the same variable is mutably borrowed (`let r = &mut v; let x = v[0]; r.push(1);`) is not flagged; use-after-move through loops is a conservative two-pass approximation.
+- **No `async`/`.await`, `const fn`, `unsafe` pointer semantics, threads, or external crates**: `unsafe { ... }` disables move/borrow checks inside the block; `unsafe fn` and raw-pointer deref are not supported. No `std` ecosystem, no `proc_macro` / custom derives, and `[dependencies]` in `Cargo.toml` are rejected with a clear error. Cargo-style `mod` trees work, but `lib.rs` library crates are not modeled.
+- **Trait objects and dispatch**: `dyn Trait` / `Box<dyn Trait>` support method calls, supertrait method lookup and object-safety checks (`E0038` for `Self` in signatures / non-object-safe methods, `E0191` for associated types). There are no associated types/consts on `dyn Trait`, no trait upcasting coercions beyond method lookup, no UFCS disambiguation (`<T as Trait>::m` is not callable), and dynamic dispatch runs through Python attributes at runtime.
+- **Const generics and advanced const eval**: `const` expressions cover integer/float/bool/string arithmetic and references to other consts (including array lengths); there are no const generics (`struct S<const N: usize>`), no `const fn` evaluation, and array repeat counts must be literals or const names.
+- **Closures**: `Fn`/`FnMut`/`FnOnce` inference, `move` capture and `Fn`-bound argument inference are implemented; closures still cannot be stored in struct fields or returned from functions, and non-`move` closures capture by Python late-binding reference (nothing tracks borrows captured by a closure).
+- **Small syntax gaps**: unit structs must be written `struct X {}` (not `struct X;`), uninitialized `let x;` declarations are rejected, and generic function turbofish (`fn::<T>()`) is not parsed (method turbofish such as `collect::<Vec<_>>()` works).
+- **Python backend**: generated code runs under CPython with garbage collection rather than native machine code. `Drop` is implemented as explicit calls at scope exit / `mem::drop`, not tied to refcounting, and `run -O` merely passes `-OO` to CPython.
 
 ## Repository Layout
 
 | Path | Description |
 |---|---|
-| `rustinpeace/` | Compiler package (20 modules, 13,485 lines, stdlib only) |
-| `tests/` | Unit, borrow, parser, macro, HIR, CFG, trait, runtime, CLI, and corpus tests (15 files, 385+ tests) |
+| `rustinpeace/` | Compiler package (22 modules, ~18k lines, stdlib only) |
+| `tests/` | Unit, borrow, parser, macro, HIR, CFG, trait, runtime, CLI, parity and corpus tests (17 files, 390+ tests, plus 44 rustc-parity cases) |
 | `corpus/` | Unmodified real-world Rust programs checked against `rustc` |
 | `examples/` | Small demonstration and diagnostic examples |
 | `benchmarks/` | Benchmark runner comparing against `rustc -O` |
+| `tools/` | Differential parity runner (`parity.py`) comparing compiler output with real `rustc` |
 | `docs/` | Architecture and development notes ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)) |
 
 ## FAQ

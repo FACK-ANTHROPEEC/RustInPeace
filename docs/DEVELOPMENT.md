@@ -271,55 +271,69 @@ Worked recipe — the same order every time:
 8. **Docs**: update the Supported subset / Not supported lists in `README.md`
    and tick the item in §6 below.
 
-## 5. Known limitations (honest list, 0.6.0)
+## 5. Known limitations (honest list, 0.9.0)
 
 Language / checker:
 
-- Slicing is by value: `v[a..b]` / `&v[..]` return a new `Vec<T>` and
-  `&s[a..b]` returns a `str` (slices cannot be produced by slicing expressions;
-  there are no lifetime checks). String slice indices count characters, not UTF-8
-  bytes. Non-slicing references to slices do exist: `&[T]` / `&mut [T]` types
-  (arrays and `Vec<T>` coerce to them at bindings/arguments), with indexing,
-  `len`, `is_empty`, `iter`, `iter_mut`, `split_at_mut`. `vec[i]` reads/writes and
-  slices go through `_rp_index` / `_rp_set_index` / `_rp_slice` / `_rp_slice_str`
-  and panic with Rust-ish messages when out of bounds.
-- `&mut &mut T` is a real one-element box at runtime (`*r = v` writes `r[0]`),
-  and `&mut r` call arguments are written back from the box after the call.
-  A plain `&mut i64` / `&mut f64` is still an alias, so `*r = 1` on a scalar
-  reference is rejected by the checker ("only supported through a `&mut &mut T`").
-- Lifetimes (`<'a>`, `&'a mut T`, `'static`) are lexed, parsed and erased; there is
-  no lifetime checking. Integer width names (`usize`, `i32`, `u8`, …) are aliases
-  for `i64`, `f32` for `f64`. `const` items are literals/arithmetic over literals
-  and other consts; `static` items are initialised at module load. Array *types*
-  accept a const name as length (`[T; N_BODIES]`); `[value; n]` repeat counts
-  still must be integer literals.
+- Slices are views (`_RpSlice`): `v[a..b]` / `&mut v[a..b]` / `split_at_mut`
+  alias the original `Vec` (writes through the view hit the source), and
+  `to_vec()` clones an owned copy. `&s[a..b]` slices UTF-8 **bytes** and panics
+  on non-char boundaries or out-of-range indices like `rustc`. `vec[i]`
+  reads/writes and slices go through `_rp_index` / `_rp_set_index` /
+  `_rp_slice` / `_rp_slice_str` and panic with Rust-ish messages.
+- `&mut` scalars (`&mut i64`, `&mut f64`, `&mut bool`) are boxed and written
+  back after calls; `&mut &mut T` uses the same box mechanism and `*r = v`
+  writes `r[0]`.
+- Lifetimes (`<'a>`, `&'a mut T`, `'static`) are lexed, parsed and erased; a
+  block returning a reference to its own local is rejected with `E0597`, but
+  there is no full region inference (no `E0716` temporary lifetime, no
+  `'static` outlives checks, no cross-function borrow signatures).
+- All 12 integer widths (`i8`/`u8`..`i128`/`u128`/`isize`/`usize`) plus
+  `f32`/`f64` are preserved end-to-end with literal suffixes and strict width
+  checking; unsuffixed integer literals default to `i32` with rustc-style hint
+  propagation. `const` items evaluate literal arithmetic and references to other
+  consts; `static` items are initialised at module load. `[value; n]` repeat
+  counts accept integer literals and const names; const generics
+  (`struct S<const N: usize>`) and `const fn` are not supported.
 - Compound assignment (`+= -= *= /= %=`) is lowered like the corresponding binary
-  operator (`i64` goes through `_rp_iadd` etc., so overflow checks apply).
+  operator (overflow checks apply to sized ints).
 - Borrow checking is NLL-lite, not full NLL: liveness is approximated per
   block by the last statement that mentions the holder's name (shadowing or a
   macro/closure reference over-approximates; a borrow hidden in a struct field
-  or returned by a function is not tracked). Borrows inside `if`/`match`
-  branches share the enclosing block's statement index.
+  or returned by a function is not tracked). Overlapping shared/mutable
+  borrows, double mutable borrows, moves while borrowed and assignment while
+  borrowed are reported (`E0499`, `E0502`, `E0505`, `E0506`), but a plain read
+  through an indexed place while the variable is mutably borrowed
+  (`let r = &mut v; let x = v[0]; r.push(1);`) is not flagged. Borrows inside
+  `if`/`match` branches share the enclosing block's statement index.
 - Loop move analysis is a two-pass approximation, not rustc's dataflow: moves
   are treated conservatively (after a `while`/`for` a variable moved in the body
   counts as moved even if the body may not have run), and borrows created in a
   loop body are dropped at the end of each pass.
-- `?` only works when the error type of the operand is compatible with the
-  function's error type (no `From` conversions). `?` on `Option` inside a
-  `Result` function (and vice versa) is rejected.
+- `?` converts the error with `From` (`impl From<A> for B`) when the operand's
+  error type differs from the function's error type. `?` on `Option` inside a
+  `Result` function (and vice versa) is still rejected.
 - No field-level move tracking; field reads are treated as Copy.
-- `Copy` is derive-only: no manual `impl Copy for T`, no `Drop`/destructors. `#[derive(Copy)]`
-  is rejected (E0204) unless every field is already Copy, and `#[derive(Copy)]` implies
-  `Clone`. Value semantics are implemented by `_rp_cp` at bindings, arguments, returns,
-  struct-literal fields, array/`vec!` elements, pattern bindings and Copy-typed `for`
-  variables; raw references (`&`/`&mut`) and values already inside a Python list/map
-  reached through an alias are not cloned until they cross one of those boundaries.
+- `Copy` is derive-only (no manual `impl Copy for T`); `#[derive(Copy)]` is
+  rejected (E0204) unless every field is already Copy, and `#[derive(Copy)]`
+  implies `Clone`. Value semantics are implemented by `_rp_cp` at bindings,
+  arguments, returns, struct-literal fields, array/`vec!` elements, pattern
+  bindings and Copy-typed `for` variables; raw references (`&`/`&mut`) and
+  values already inside a Python list/map reached through an alias are not
+  cloned until they cross one of those boundaries.
+- `Drop`: `impl Drop for T { fn drop(&mut self) }` runs at scope exit in reverse
+  declaration order (including on `break`/`continue` and early returns),
+  `std::mem::drop` drops eagerly, and `drop()`/use-after-drop are rejected
+  (`E0040`, `E0382`). `Drop` is lowered to explicit runtime calls, not CPython
+  refcounting, so values still alive at process exit are not dropped and panics
+  do not unwind-and-drop.
 - Loops over a `Copy` type copy each iteration variable; loops over `&T`/`Vec<T>` alias
   elements (as in Rust, where iterating `&v` yields references). Closures capturing a Copy
   variable by reference still observe later mutations of the original (no capture-by-copy).
-- Exhaustiveness is syntactic and coarse: variants/bool literals/Option/Result
-  by name; or-patterns contribute each alternative's key; guards do not count;
-  tuples and integer/string literals always need a `_` arm.
+- Exhaustiveness (`E0004`) uses a pattern matrix with witness construction over
+  bools, unit, tuples, `Option`, `Result` and enums (nested constructors and
+  or-patterns included; guards never count). Integers, strings and other
+  unbounded types still require a wildcard arm.
 - Value-position lowering emits a temp + prelude before the enclosing statement:
   a control-flow value inside a short-circuited `&&`/`||` operand (or a
   later `elif` guard) is evaluated eagerly. Don't put `match` inside `&&` and
@@ -333,38 +347,52 @@ Language / checker:
 - Or-pattern codegen binds from the first alternative; alternatives that bind
   the same name at different payload positions are not supported.
 - Closures + iterators are simplified: adapters are lazy pull-based runtime objects, but
-  `rev` materializes its input and there are no infinite iterator constructors; closures
-  capture by Python late-binding reference (reassigning a captured variable is visible to an
-  existing closure; `move` closures and `Fn`/`FnMut`/`FnOnce` traits do not exist), closures
-  cannot be stored in struct fields or returned from functions, and nothing tracks borrows
-  captured by a closure.
-- Generics are simplified: no function turbofish (`id::<i64>(x)`; method turbofish
-  `collect::<Vec<String>>()` is checked against the inferred return type), no generic methods
-  (`impl<T> Pair<T>` only; impls must be written `impl<T> Pair<T>` and inherit
-  bounds from the type declaration), no `where` clauses / associated types /
-  const generics, and type parameters are erased at runtime. A type parameter
-  is opaque: no moves out of `T` without `T: Copy`, no `+ - * / %` on `T`
-  (E0369), comparisons need `T: PartialOrd`. Bounds are checked where concrete
-  types are plugged in, not inside the generic body. Inference only uses
-  arguments, annotations and expected return types; unconstrained parameters
-  are E0282.
-- Traits are static dispatch only: `trait` declarations are signature-only
-  (no default bodies, no supertraits, no associated types/consts, no generic
-  traits/methods), `impl Trait for Type` only targets plain (non-generic)
-  structs/enums, there is one impl per `(trait, type)`, trait methods must take
-  `self`/`&self`/`&mut self`, and there are no trait objects (`dyn Trait`),
-  `Box<dyn Trait>` or UFCS (`Trait::method`) disambiguation — two traits with
-  the same method name on one type is E0034. Inherent methods shadow trait
-  methods. At runtime impl methods become `_rp_t...` class attributes.
-- No lifetime checking and no slice views produced by slicing: arrays exist as
-  `[T; N]` values and `&[T]`/`&mut [T]` alias an array/`Vec` directly (they cannot be
-  sliced into new views; `v[a..b]` copies). `as` only covers the `i64`/`f64`/`bool`/`char` table (E0054/E0605).
-  Mutable scalar references (`&mut i64` etc.) are boxed and write back after calls; they do
-  not alias through struct fields or returned references (`&mut` escaping a function is still
-  only supported for slices/large values passed by shared Python object).
-- Strings and chars: `split` returns a lazy `Iter<str>` like Rust; `parse()` only produces `Result<i64, String>` (no turbofish /
-  generic target type), and `{:?}` on a `char` uses the string debug format
-  (`"a"`, not `'a'`) because both are Python `str` at runtime.
+  `rev` materializes its input and there are no infinite iterator constructors.
+  `move` closures snapshot captured values; non-`move` closures capture by Python
+  late-binding reference (reassigning a captured variable is visible to an existing
+  closure). Bodies infer `Fn`/`FnMut`/`FnOnce` (`e.closure_kind`: mutating captures ->
+  `mut`, value-taking captures -> `once`), `F: Fn(A) -> B` / `FnMut` / `FnOnce` bounds
+  are parsed and drive closure-argument inference, calling a mutating closure through
+  a shared binding is `E0596`, and calling a `move`-out closure twice is `E0382`.
+  Closures still cannot be stored in struct fields or returned from functions, and
+  nothing tracks borrows captured by a closure.
+- Generics are simplified: no function turbofish (`id::<i64>(x)` is a parse error;
+  method turbofish like `collect::<Vec<String>>()` is checked against the inferred
+  return type), no generic methods (the parser says so: put type parameters on the
+  `impl`), no generic traits, no const generics, and type parameters are erased at
+  runtime. `where` clauses, associated types (`type Item = ...` / `Self::Item`) and
+  generic trait impls (`impl<T> Trait for Type<T>`) work. A type parameter is opaque:
+  no moves out of `T` without `T: Copy`, no `+ - * / %` on `T` (E0369), comparisons
+  need `T: PartialOrd`. Bounds are checked where concrete types are plugged in, not
+  inside the generic body. Inference only uses arguments, annotations and expected
+  return types; unconstrained parameters are E0282.
+- Traits: `trait` declarations support signatures, default method bodies (`fn m(&self)
+  { ... }`), supertraits (`trait A: B + C`) and associated types (`type Item;`), but
+  not associated consts, generic traits or generic methods. `impl Trait for Type`
+  targets plain or generic structs/enums, with one impl per `(trait, type)` (E0119);
+  missing required methods are E0046, missing supertrait impls E0277, trait methods
+  must take `self`/`&self`/`&mut self`. Trait objects: `dyn Trait`, `Box<dyn Trait>`
+  and `&dyn Trait` work for method calls (including supertrait methods) and coerce
+  from concrete types; object safety is checked (`E0038` for `Self` in signatures,
+  `E0191` for associated types). There is no `dyn` for traits with associated types,
+  no UFCS (`Trait::method` / `<T as Trait>::m`) and no trait upcasting beyond method
+  lookup; two traits with the same method name on one type is E0034. Inherent methods
+  shadow trait methods. At runtime impl methods become `_rp_t...` class attributes and
+  `dyn` dispatch goes through Python attributes.
+- Slices are views and lifetimes are erased: `v[a..b]` / `&mut v[a..b]` return an
+  `_RpSlice` aliasing the source `Vec` (writes reach it), `to_vec()` clones an owned
+  copy, `split_at_mut` yields two views, and arrays `[T; N]` are values that coerce to
+  `&[T]`/`&mut [T]`. `'a` parameters (`fn first<'a>(x: &'a Vec<i64>) -> &'a i64`,
+  `Holder<'a>`, `impl<'a> Holder<'a>`) are parsed and erased; a block returning a
+  reference to its own local is E0597, but there is no full region inference.
+  `as` covers the numeric/bool/char table (E0054/E0604/E0605). Mutable scalar references
+  (`&mut i64` etc.) are boxed and write back after calls; they do not alias through
+  struct fields or returned references (`&mut` escaping a function is still only
+  supported for slices/large values passed by shared Python object).
+- Strings and chars: `split` returns a lazy `Iter<str>` like Rust and string
+  indices/lengths are UTF-8 **bytes** (slicing at a non-char boundary panics);
+  `parse::<T>()` accepts sized integer/float/bool targets via turbofish or expected
+  type; `{:?}` on a `char` prints `'a'` via `_RpChar`.
 - Format strings: positional `{}`, `{:?}`, `{:.N}`, inline captures `{x}` /
   `{x:?}` / `{x:.N}` (identifier captures only; `{self.x}` and positional index
   arguments like `{0}` are not supported).
@@ -379,13 +407,21 @@ Language / checker:
   `#[deny]`/`#[warn]`/`#[forbid]` are not attributes this compiler recognizes (error). `Debug` output is
   the always-generated `__repr__`. Warnings are only the five built-in lints; `unused_mut`
   is tracked via `Var.mut_used`, `unused_variables` skips `_`-prefixed names and `self`.
-- Mini-std: only `std::cmp::max`, `std::cmp::min` and `std::vec::Vec` can be imported
-  (plus path-called builtins: `std::mem::replace`, `std::env::args_os` →
-  `Option<OsString>` with `.nth(i)`, `OsString::into_string()` → `Result<String, OsString>`,
-  `String::parse()` → `Result<i64, String>`, `Option::and_then`, `Result::ok`, iterator
-  `clone()`). `args_os()` index 0 is the generated script path, like argv[0]; `max`/`min`
-  take two values of the same orderable type (`i64`/`f64`/`char`/`str`/`String`),
-  `Vec::from` only accepts another `Vec` (deep copy). `assert!` / `assert_eq!` / `assert_ne!`
+- Visibility: `pub`, `pub(crate)`, `pub(super)`, `pub(self)` and `pub(in path)` are
+  parsed and enforced for modules, items, struct fields and inherent methods/associated
+  functions (`E0603`, `E0616`, `E0451`, `E0624`); `pub use` re-exports work (re-exporting
+  a private item is `E0364`) and glob imports only bring in visible items. `lib.rs`
+  library crates are still not modelled.
+- Mini-std: imports cover `std::cmp::{max, min}`, `std::vec::Vec`, `std::collections::{HashMap,
+  BTreeMap, HashSet}`, `std::io::{Read, Write, stdin, stdout, stderr}`, `std::fs::File`,
+  `std::env::{args, args_os}`, `std::mem::{replace, drop}`, `std::iter::once`,
+  `std::process::exit` and the `From` trait for `?`. Path-called builtins:
+  `std::mem::replace`/`drop`, `std::env::args_os` → `Option<OsString>` with `.nth(i)`,
+  `OsString::into_string()` → `Result<String, OsString>`, `str::parse::<T>()` →
+  `Result<T, String>` for sized integer/float/bool targets, `Option::and_then`, `Result::ok`, iterator `clone()`. `args_os()`
+  index 0 is the generated script path, like argv[0]; `max`/`min` take two values of the
+  same orderable type (`i64`/`f64`/`char`/`str`/`String`); `Vec::from` only accepts another
+  `Vec` (deep copy); slices copy with `to_vec()`. `assert!` / `assert_eq!` / `assert_ne!`
   take either no message or a string-literal message with format args. The built-in
   `Iterator` trait is always in scope (no `use std::iter::Iterator` needed); `matches!` accepts patterns only (no guards, consistent
   with std); `eprintln!`/`eprint!` write to stderr.
@@ -520,8 +556,9 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   aliases and globs are resolved; every module item is flattened to `_rpmod_<path>__<name>` with
   references, types, struct literals and enum variant paths rewritten. Cargo directory entry
   (`src/main.rs`) names the build from `Cargo.toml`; declared `[dependencies]` are rejected with a
-  clear "external crates are not supported" error. Visibility, re-exports and `lib.rs` crates are
-  not modelled. `Span.file` + source maps give per-file diagnostics.
+  clear "external crates are not supported" error. Visibility (`pub`, `pub(crate/super/self/in)`,
+  private items/fields/methods) and `pub use` re-exports are enforced; `lib.rs` crates are
+  still not modelled. `Span.file` + source maps give per-file diagnostics.
 - Rosetta Code guests (`corpus/rosettacode/`, from `acmeism/RosettaCodeData`):
   `sieve-of-eratosthenes.rs`, `100-doors.rs`, `n-queens-problem.rs` all compile unmodified
   and match `rustc 1.98.1`. Added along the way: pattern references (`&pat`, `|&x|`,
@@ -550,7 +587,7 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   - **Standard I/O & error model**: real `_RpIoError` (`io::Error` with `raw_os_error()`), `io::Result<T>` -> `Result<T, io::Error>`, `Stdout`/`Stderr`/`File` `.flush()`, `File::read_to_string`, `Stdin::read_line`, `write!`/`writeln!`, `try!` desugaring, `env::args()` returning `Iter<String>`, `process::exit(code)` diverging as `!`.
   - **Semantics & fidelity**: `E0601` missing `fn main()` (with `require_main=False` for library snippets), IEEE 754 float div/mod by zero (`_rp_fdiv`/`_rp_fmod`), UTF-8 byte `str::len()`, `for x in &mut v` writeback (`try/finally`), `BTreeMap::get`, `HashMap`/`BTreeMap`/`HashSet` iteration, `str::parse` with sized target types, generic trait impl parsing/collection with `where` clauses, NLL-lite self/cross-shadow borrow fixes.
   - **Declarative macros (`macro_expand.py`)**: pure-stdlib `macro_rules!` parser/expander supporting all 8 fragment specifiers, `*`/`+`/`?` repetitions, multi-arm dispatch, recursion limits, and gensym hygiene (`__rip_m{id}_{name}`) for template-local `let` bindings — wired into `cli.py`.
-  - **Diagnostics & CLI**: aligned multi-line/tab/Unicode/multi-file rendering, `to_dict()`, `--error-format json`, `--explain E0xxx`, and `EXPLANATIONS` covering all 47 emitted `E0xxx` codes.
+  - **Diagnostics & CLI**: aligned multi-line/tab/Unicode/multi-file rendering, `to_dict()`, `--error-format json`, `--explain E0xxx`, and `EXPLANATIONS` covering all 60 emitted `E0xxx` codes.
   - **Real-world parity**: `caesar-cipher.rs` matches `rustc --edition 2015`; `palindrome-detection-1.rs` and `letter-frequency.rs` compile and run end-to-end.
 - **Wave 10–14 highlights** (364+ tests passing):
   - **Wave 10**: `Box::new`/`Box::into_inner` + deref coercion, integer `wrapping_{add,sub,mul}`/`saturating_{add,sub}`, `ref`/`ref mut` binding patterns, and `#[cfg(...)]` attributes.
@@ -563,6 +600,35 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
 - Next corpus guests: more self-contained Rosetta Code tasks, plus multi-file test crates. The remaining Benchmarks Game
   entries need threads/`rayon`/`typed_arena`/`Box`, so they are not single-file guests yet.
 
+### v0.9.0 — Rust-ness, the second pass (P5) — implemented
+
+Direction: every item is "something you know Rust must do even without a reference
+program", verified by differential parity against real `rustc` (`tools/parity.py`,
+43 cases in `tests/parity/*.rs` with `golden.json` recorded from rustc, run by
+`test_parity.py` and CI). Current status: 43/43 parity cases pass.
+
+| # | Item | What landed | Parity cases |
+|---|------|-------------|--------------|
+| 1 | Integer widths & default `i32` | width-suffixed literals, hint propagation through `let`/vec/array/`Some`/match/if-let/assign/chains; unsuffixed ints default to `i32`, containers inferred from `i32` refine to the required integer type | 001–020, 041 |
+| 2 | `Drop` | `impl Drop for T { fn drop(&mut self) }` lowered to explicit `_rp_drop` calls at scope exit (reverse order), `break`/`continue`/early return, `std::mem::drop`, `E0040` explicit call, use-after-drop `E0382` | 039 |
+| 3 | References & lifetimes | `_RpSlice` views for `v[a..b]`/`&mut v[..]`/`split_at_mut`/`to_vec()`, `&mut [T]` arguments, lifetime params parsed & erased (`Holder<'a>`, `impl<'a> ...`), NLL cases, `E0502`/`E0499`, dangling reference `E0597` | 060–066 |
+| 4 | Closures as values | `move` closures, `Fn`/`FnMut`/`FnOnce` bound parsing and inference, closure kind inference (`mut`/`once`), `E0596` mut closure via shared binding, `E0382` calling a once closure twice | 041–044 |
+| 5 | Exhaustiveness | pattern-matrix witness construction over bools/unit/tuples/`Option`/`Result`/enums incl. nested constructors and or-patterns; guards never count; `E0004` names the missing witness | 037–038 |
+| 6 | Traits, full form | default method bodies, supertraits (`trait A: B`), `impl` inherits defaults, missing required methods `E0046`, unimplemented supertrait `E0277`, `dyn Trait`/`Box<dyn Trait>` dispatch with object-safety checks `E0038`/`E0191` | 055–059 |
+| 7 | Visibility | `pub`/`pub(crate/super/self/in path)` on items, fields, modules; `pub use` re-exports (`E0364`); privacy errors `E0603`, `E0616`, `E0451`, `E0624` across `mod` trees | 050–054 |
+| 8 | `?` with `From` | `?` converts the error via `impl From<A> for B` before returning `Err` | 030–031 |
+| 9 | UTF-8 bytes & `char` | byte-based `str::len`/slicing, char-boundary panics, out-of-range panics, `char` scalar methods | 034–036 |
+| 10 | `const` evaluation | arithmetic/string/bool const expressions over literals and other consts, usable as array lengths | 032 |
+
+Diagnostics: 60 `E0xxx` codes in `EXPLANATIONS` (all emitted codes covered by
+`test_diagnostics_cli.test_explanations_cover_all_emitted_codes`).
+
+Explicitly refused (with a clear compile error rather than a Python traceback):
+threads, `async`/`.await`, `extern crate` dependencies, proc macros / custom derives,
+`unsafe fn` and raw-pointer semantics, const generics / `const fn`, generic methods
+and generic traits, `trait` associated consts, UFCS (`Trait::method`), unit structs
+written `struct X;` (use `struct X {}`), uninitialized `let x;`.
+
 ## 7. Testing & benchmarks
 
 - `python -m unittest discover -s tests -v` — covers all examples, every error
@@ -573,6 +639,11 @@ from outside the repo and make them compile and match `rustc` byte-for-byte.
   the borrow checker). `tests/test_checker_units.py` adds fast in-process tests
   for the pure helpers in `checker_types.py` (including array helpers) and the mixin
   layout of `Checker`.
+- `python tools/parity.py` — differential parity against system `rustc` for every
+  `tests/parity/*.rs` case (stdout, exit code, error codes, panic text);
+  `--rp-only` compares against `golden.json` without rustc, `--record` refreshes
+  the golden from rustc. `tests/test_parity.py` wraps the same comparison in
+  unittest so CI without rustc still checks every case.
 - When adding a diagnostic: add an `inline_error(source, "E0xxx")` test.
 - `python benchmarks/bench.py` — prints the real table used in the README.
   Numbers in the README must come from this script; never hand-edit them.

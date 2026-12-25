@@ -778,7 +778,78 @@ error[E0618]: expected function, found another type
 You tried to call a value with `(...)` that is not a function or closure.
 Check the expression before the parentheses.
 """,
+    "E0015": """\
+error[E0015]: cannot call non-const fn in constants
+
+A `const` / `static` initializer may only call functions marked `const fn`
+and evaluate at compile time.
+""",
+    "E0040": """\
+error[E0040]: explicit destructor calls not allowed
+
+`Drop::drop` is called automatically when a value goes out of scope; use
+`std::mem::drop(value)` to drop it early instead of calling `.drop()`.
+""",
+    "E0364": """\
+error[E0364]: private item cannot be re-exported
+
+A `pub use` re-export cannot expose an item that is private in its defining
+module. Mark the item `pub` (or use a wider visibility) first.
+""",
+    "E0393": """\
+error[E0393]: type parameter of trait is not specified
+
+`impl From for T` must name the source type as a type argument:
+`impl From<Src> for Dst { ... }`.
+""",
+    "E0451": """\
+error[E0451]: field of struct is private
+
+A struct literal in another module tried to initialize a field that is not
+visible there. Construct the value through a constructor function instead.
+""",
+    "E0603": """\
+error[E0603]: item or module is private
+
+An item or module was referenced from a module where it is not visible.
+Private items are visible only in their defining module and its descendants;
+use `pub`, `pub(crate)` or `pub(super)` to widen the visibility.
+""",
+    "E0616": """\
+error[E0616]: field of struct is private
+
+A field access `x.field` outside the field's defining module touched a field
+that is not visible there.
+""",
+    "E0624": """\
+error[E0624]: method or associated function is private
+
+An inherent method or associated function was called from outside the module
+where it is defined. Mark it `pub` to make it visible.
+""",
+    "E0038": """\
+error[E0038]: the trait is not dyn compatible
+
+A trait can only be used as `dyn Trait` if its methods are dispatchable:
+no method may mention `Self` in its parameter or return type (other than the
+receiver), and any associated type must be specified on the trait object.
+""",
+    "E0191": """\
+error[E0191]: associated type must be specified for trait object
+
+Writing `dyn Store` requires naming the associated type, because different
+implementations may use different concrete types.
+""",
+    "E0597": """\
+error[E0597]: borrowed value does not live long enough
+
+A reference to a local value escaped the block or scope where that value is
+dropped. Keep the owner alive longer than the reference, or return an owned
+value instead.
+""",
 }
+
+
 
 # Backward-compatible alias used by older callers/tests.
 EXPLAIN = EXPLANATIONS

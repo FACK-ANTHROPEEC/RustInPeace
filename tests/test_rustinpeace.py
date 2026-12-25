@@ -777,7 +777,7 @@ class ErrorsTest(unittest.TestCase):
             ("let v: Vec<i64> = vec![1, 2, 3]; let r = &v[..=3];",
              "range end index 3 out of range for slice of length 3"),
             ('let s = String::from("abc"); let r = &s[1..9];',
-             "char index 9 is out of bounds of `abc`"),
+             "byte index 9 is out of bounds of `abc`"),
         ]
         for body, msg in cases:
             with self.subTest(msg=msg):
@@ -977,8 +977,12 @@ class ErrorsTest(unittest.TestCase):
             'struct Boxed<T> { v: T }\n'
             'impl A for Boxed {}\nfn main() {}', "E0046")
         self.inline_error("trait A { fn go() -> i64; }\nfn main() {}", "without `self`")
-        self.inline_error(
-            "trait A { fn go(&self) -> i64 { 1 } }\nfn main() {}", "default trait method")
+        # default method bodies and supertraits are supported now (see parity 055)
+        _compile(
+            'trait Base { fn go(&self) -> i64 { 1 } }\n'
+            'trait A: Base { fn twice(&self) -> i64 { self.go() * 2 } }\n'
+            'struct S {}\nimpl Base for S {}\nimpl A for S {}\n'
+            'fn main() { let s = S {}; println!("{}", s.twice()); }')
         _compile(
             'trait A { fn go(&self) -> i64; }\nstruct D<T> { v: T }\n'
             'impl<T> A for D<T> { fn go(&self) -> i64 { 1 } }\nfn main() {}')

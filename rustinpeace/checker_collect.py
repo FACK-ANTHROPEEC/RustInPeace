@@ -9,10 +9,27 @@ from . import checker_types as _ct
 from . import types as _ir
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_type_parts, is_float,
+    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_bound_type, fn_type_parts, is_fn_bound, is_float,
     is_fn_type, is_int, is_numeric, is_tuple, mentions_typevar, normalize_type_alias, slice_elem,
     split_args, subst_assoc, subst_type, tuple_elems, type_head, unknown,
 )
+
+
+def _const_wrap(v, bits, signed):
+    m = 1 << bits
+    v &= m - 1
+    if signed and v >= (1 << (bits - 1)):
+        v -= m
+    return v
+
+
+class _ConstReturn(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+class _ConstBreak(Exception):
+    pass
 
 
 class CollectMixin:
@@ -21,7 +38,7 @@ class CollectMixin:
     MINI_STD = {
         ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
         ("std", "vec"), ("std", "vec", "Vec"), ("std", "vec", "IntoIter"),
-        ("std", "mem"), ("std", "mem", "swap"),
+        ("std", "mem"), ("std", "mem", "swap"), ("std", "mem", "drop"),
         ("std", "iter"), ("std", "iter", "once"), ("std", "iter", "Once"),
         ("std", "iter", "IntoIterator"),
         ("std", "fs", "File"),
@@ -96,8 +113,13 @@ class CollectMixin:
             i = j
         return "".join(out)
 
-    def _eval_const(self, e):
-        """Evaluate a const expression. Raises KeyError(name) for an unknown name."""
+    def _eval_const(self, e, env=None, depth=0):
+        """Evaluate a const expression (including calls to `const fn`).
+        Raises KeyError(name) for an unknown const name."""
+        if env is None:
+            env = {}
+        if depth > 64:
+            raise CompileError("evaluation of a constant expression exceeded the recursion limit", span=getattr(e, "span", None))
         if isinstance(e, A.IntLit):
             return e.value
         if isinstance(e, A.FloatLit):
@@ -106,24 +128,32 @@ class CollectMixin:
             return e.value
         if isinstance(e, A.CharLit):
             return e.value
+        if isinstance(e, A.StrLit):
+            return e.value
         if isinstance(e, A.Unary):
-            v = self._eval_const(e.expr)
+            v = self._eval_const(e.expr, env, depth)
             if e.op == "-":
                 return -v
             if e.op == "!":
-                return not v
+                if isinstance(v, bool):
+                    return not v
+                return ~v
             raise CompileError(f"unsupported operator `{e.op}` in a const expression", span=e.span)
         if isinstance(e, A.Cast):
-            v = self._eval_const(e.expr)
+            v = self._eval_const(e.expr, env, depth)
             if is_float(e.ty):
                 return float(v)
             if is_int(e.ty):
                 return int(v)
             return v
         if isinstance(e, A.Binary):
-            a = self._eval_const(e.left)
-            b = self._eval_const(e.right)
             op = e.op
+            if op == "&&":
+                return bool(self._eval_const(e.left, env, depth)) and bool(self._eval_const(e.right, env, depth))
+            if op == "||":
+                return bool(self._eval_const(e.left, env, depth)) or bool(self._eval_const(e.right, env, depth))
+            a = self._eval_const(e.left, env, depth)
+            b = self._eval_const(e.right, env, depth)
             try:
                 if op == "+":
                     return a + b
@@ -133,23 +163,176 @@ class CollectMixin:
                     return a * b
                 if op == "/":
                     if isinstance(a, int) and isinstance(b, int):
-                        return int(a / b)
+                        q = abs(a) // abs(b)
+                        return -q if (a < 0) != (b < 0) else q
                     return a / b
                 if op == "%":
                     if isinstance(a, int) and isinstance(b, int):
-                        return a - int(a / b) * b
+                        q = abs(a) // abs(b)
+                        q = -q if (a < 0) != (b < 0) else q
+                        return a - q * b
                     return a % b
             except ZeroDivisionError:
                 raise CompileError("this const expression divides by zero", span=e.span)
+            if op == "&":
+                return a & b
+            if op == "|":
+                return a | b
+            if op == "^":
+                return a ^ b
+            if op == "<<":
+                return a << b
+            if op == ">>":
+                return a >> b
+            if op == "==":
+                return a == b
+            if op == "!=":
+                return a != b
+            if op == "<":
+                return a < b
+            if op == "<=":
+                return a <= b
+            if op == ">":
+                return a > b
+            if op == ">=":
+                return a >= b
             raise CompileError(f"unsupported operator `{op}` in a const expression", span=e.span)
         if isinstance(e, A.Ident):
+            if e.name in env:
+                return env[e.name]
             if e.name in self.consts:
                 return self.consts[e.name][1]
+            if e.name in ("true", "false"):
+                return e.name == "true"
             raise KeyError(e.name)
+        if isinstance(e, A.Assign):
+            val = self._eval_const(e.value, env, depth)
+            place = e.place
+            if not isinstance(place, A.Ident) or place.name not in env:
+                raise CompileError("unsupported assignment in const evaluation", span=e.span)
+            if e.op is None:
+                env[place.name] = val
+            else:
+                cur = env[place.name]
+                op = e.op
+                new_env = {"__l": cur, "__r": val}
+                expr = A.Binary(op, A.Ident("__l", e.span), A.Ident("__r", e.span), e.span)
+                env[place.name] = self._eval_const(expr, new_env, depth)
+            return None
+        if isinstance(e, A.Break):
+            raise _ConstBreak()
+        if isinstance(e, A.BlockExpr):
+            return self._eval_const_block(e.block, env, depth)
+        if isinstance(e, A.IfExpr):
+            cond = self._eval_const(e.cond, env, depth)
+            if cond:
+                return self._eval_const_block(e.then, env, depth)
+            if e.els is None:
+                return None
+            if isinstance(e.els, A.Block):
+                return self._eval_const_block(e.els, env, depth)
+            return self._eval_const(e.els, env, depth)
+        if isinstance(e, A.Call) and isinstance(e.callee, A.Ident):
+            name = e.callee.name
+            fn = self.fns.get(name)
+            if fn is None:
+                # consts are evaluated before item collection; look up `const fn`
+                # declarations directly in the program items.
+                for it in self.program.items:
+                    if isinstance(it, A.FnDecl) and it.name == name:
+                        fn = it
+                        break
+            if fn is not None and getattr(fn, "is_const", False) and fn.body is not None:
+                vals = [self._eval_const(a, env, depth + 1) for a in e.args]
+                if len(vals) != len(fn.params):
+                    raise CompileError(
+                        f"this function takes {len(fn.params)} argument{'s' if len(fn.params) != 1 else ''} "
+                        f"but {len(vals)} {'were' if len(vals) != 1 else 'was'} supplied", span=e.span)
+                new_env = {p.name: v for p, v in zip(fn.params, vals)}
+                try:
+                    return self._eval_const_block(fn.body, new_env, depth + 1)
+                except _ConstReturn as ret:
+                    return ret.value
+            if fn is not None:
+                raise CompileError(
+                    f"cannot call non-const fn `{name}` in constants", code="E0015", span=e.span,
+                    labels=[Label(e.span, f"calls in constants are limited to constant functions", True)])
+            raise KeyError(name)
+        if isinstance(e, A.MethodCall):
+            recv = self._eval_const(e.recv, env, depth)
+            args = [self._eval_const(a, env, depth) for a in e.args]
+            return self._eval_const_method(recv, e.name, args, e.span)
         raise CompileError(
-            "this const expression is not supported in this compiler "
-            "(only literals, other consts, and arithmetic on them)",
+            "this const expression is not supported in this compiler",
             span=getattr(e, "span", None))
+
+    def _eval_const_method(self, recv, name, args, span):
+        c = _ct.base(recv)
+        if c in ("i32", "i64", "u8", "u16", "u32", "u64", "i8", "i16", "usize", "isize", "u128", "i128"):
+            bits, signed = _ct.int_spec(c)
+            if name == "wrapping_add":
+                return _const_wrap(recv + args[0], bits, signed)
+            if name == "wrapping_sub":
+                return _const_wrap(recv - args[0], bits, signed)
+            if name == "wrapping_mul":
+                return _const_wrap(recv * args[0], bits, signed)
+            if name == "abs":
+                return abs(recv)
+            if name == "pow":
+                return _const_wrap(recv ** args[0], bits, signed)
+            if name == "max":
+                return max(recv, args[0])
+            if name == "min":
+                return min(recv, args[0])
+        if c in ("str", "String"):
+            if name == "len":
+                return len(recv.encode("utf-8")) if isinstance(recv, str) else len(recv)
+        if c == "char":
+            if name == "is_ascii":
+                return ord(recv) < 128
+        raise CompileError(
+            f"cannot call method `{name}` in a const expression in this compiler",
+            code="E0015", span=span)
+
+    def _eval_const_block(self, block, env, depth):
+        for s in block.stmts:
+            if isinstance(s, A.Let):
+                val = self._eval_const(s.value, env, depth)
+                if getattr(s, "pat", None) is not None:
+                    raise CompileError("destructuring let is not supported in const evaluation", span=s.span)
+                env[s.name] = val
+            elif isinstance(s, A.ExprStmt):
+                self._eval_const(s.expr, env, depth)
+            elif isinstance(s, A.Return):
+                val = None if s.expr is None else self._eval_const(s.expr, env, depth)
+                raise _ConstReturn(val)
+            elif isinstance(s, A.While):
+                guard = 0
+                while self._eval_const(s.cond, env, depth):
+                    guard += 1
+                    if guard > 100000:
+                        raise CompileError("const evaluation exceeded the loop iteration limit", span=s.span)
+                    try:
+                        self._eval_const_block(s.body, env, depth)
+                    except _ConstBreak:
+                        break
+            elif isinstance(s, A.Loop):
+                guard = 0
+                while True:
+                    guard += 1
+                    if guard > 100000:
+                        raise CompileError("const evaluation exceeded the loop iteration limit", span=s.span)
+                    try:
+                        self._eval_const_block(s.body, env, depth)
+                    except _ConstBreak:
+                        break
+            else:
+                raise CompileError(
+                    "this statement is not supported in const evaluation in this compiler",
+                    span=getattr(s, "span", None))
+        if block.tail is not None:
+            return self._eval_const(block.tail, env, depth)
+        return None
 
     def _const_type_ok(self, ty, value):
         if is_float(ty):
@@ -287,7 +470,7 @@ class CollectMixin:
             seen.add(tp.name)
             for b in tp.bounds:
                 if (b not in BUILTIN_BOUNDS and b not in self.EXTRA_BUILTIN_BOUNDS
-                        and b not in self.traits and not b.startswith("Fn(")):
+                        and b not in self.traits and not is_fn_bound(b)):
                     known = ", ".join(f"`{x}`" for x in self.traits)
                     extra = f" or a trait declared here ({known})" if known else ""
                     raise CompileError(
@@ -307,6 +490,11 @@ class CollectMixin:
 
     def _collect_traits(self):
         """First pass: trait declarations (so later bounds/impls can refer to them)."""
+        # `Drop` is built in: `trait Drop { fn drop(&mut self); }`
+        if "Drop" not in self.traits:
+            self.traits["Drop"] = {
+                "drop": FnInfo("drop", [], "()", self_kind="mut", body=None, tparams=[]),
+            }
         # `Iterator` is built in: `trait Iterator { type Item; fn next(&mut self) -> Option<Self::Item>; }`
         self.traits.setdefault("Iterator", {
             "next": FnInfo("next", [], "Option<Self::Item>", self_kind="mut", body=None, tparams=[])
@@ -333,10 +521,27 @@ class CollectMixin:
                         span=m.span,
                         labels=[Label(m.span, "trait methods here must take `self`, `&self` or `&mut self`", True)])
                 kind = self._self_kind(m.params[0].ty)
-                sig[m.name] = FnInfo(m.name, list(m.params[1:]), m.ret,
-                                     self_kind=kind, body=None, tparams=[])
+                info = FnInfo(m.name, list(m.params[1:]), m.ret,
+                              self_kind=kind, body=m.body, tparams=[],
+                              target="Self", self_type="Self", span=m.span)
+                sig[m.name] = info
+                if m.body is not None:
+                    info.trait_default_of = item.name
+                    self.trait_default_infos.append(info)
             self.traits[item.name] = sig
             self.trait_assoc[item.name] = list(getattr(item, "assoc", []) or [])
+            self.trait_supertraits[item.name] = list(getattr(item, "supertraits", []) or [])
+        for tname, sups in self.trait_supertraits.items():
+            for sup in sups:
+                if sup not in self.traits and sup not in BUILTIN_BOUNDS and sup not in self.EXTRA_BUILTIN_BOUNDS:
+                    raise CompileError(
+                        f"cannot find trait `{sup}` in this scope", code="E0405",
+                        span=next((it.span for it in self.program.items
+                                   if isinstance(it, A.TraitDecl) and it.name == tname), None),
+                        labels=[])
+        # Supertrait obligations for concrete impls are checked after all impls
+        # are registered (declaration order should not matter).
+        self._pending_supertrait_checks = True
 
     def _collect_use(self, item):
         path = tuple(item.path)
@@ -385,6 +590,17 @@ class CollectMixin:
                     self._validate_derives(item)
                 except CompileError as e:
                     self.errors.append(e)
+        if getattr(self, "_pending_supertrait_checks", False):
+            self._pending_supertrait_checks = False
+            for tname, sups in self.trait_supertraits.items():
+                for target in list(self.trait_impls.get(tname, {}).keys()):
+                    for sup in sups:
+                        if not self.satisfies_bound(target, sup):
+                            self.errors.append(CompileError(
+                                f"the trait bound `{target}: {sup}` is not satisfied",
+                                code="E0277",
+                                labels=[Label(self.trait_impl_spans.get((tname, target)), f"required by the supertrait `{tname}: {sup}`", True)],
+                                note=f"`{tname}` requires `{target}` to implement `{sup}`"))
 
     def _collect_one(self, item):
         if isinstance(item, A.ExternCrate):
@@ -405,13 +621,18 @@ class CollectMixin:
             self.fns[item.name] = FnInfo(
                 item.name, [p for p in item.params], item.ret, body=item.body,
                 tparams=list(item.tparams), span=item.span,
-                allows=list(getattr(item, "allows", []) or []))
+                allows=list(getattr(item, "allows", []) or []),
+                is_const=bool(getattr(item, "is_const", False)),
+                module=getattr(item, "_rp_module", ()) or ())
         elif isinstance(item, A.StructDecl):
             self._validate_tparams(item.tparams)
             self.structs[item.name] = list(item.fields)
             self.tuple_structs[item.name] = bool(getattr(item, "tuple", False))
             self.struct_tparams[item.name] = list(item.tparams)
             self.struct_derives[item.name] = set(getattr(item, "derives", []) or [])
+            self.struct_field_vis[item.name] = dict(getattr(item, "field_vis", {}) or {})
+            self.struct_module[item.name] = getattr(item, "_rp_module", ()) or ()
+            self.struct_display[item.name] = getattr(item, "_rp_orig_name", item.name)
         elif isinstance(item, A.EnumDecl):
             if item.name in self.enums:
                 self.dup_error(item.name, item.span)
@@ -464,20 +685,86 @@ class CollectMixin:
                     info = FnInfo(m.name, list(m.params[1:]), m.ret,
                                   self_kind=kind, target=item.target, body=m.body,
                                   tparams=impl_tps, self_type=self_type, span=m.span,
-                                  allows=list(getattr(m, "allows", []) or []))
+                                  allows=list(getattr(m, "allows", []) or []),
+                                  module=getattr(m, "_rp_module", ()) or (),
+                                  visibility=getattr(m, "visibility", "private"))
                 else:
                     info = FnInfo(m.name, list(m.params), m.ret,
                                   target=item.target, body=m.body,
                                   tparams=impl_tps, self_type=self_type, span=m.span,
-                                  allows=list(getattr(m, "allows", []) or []))
+                                  allows=list(getattr(m, "allows", []) or []),
+                                  module=getattr(m, "_rp_module", ()) or (),
+                                  visibility=getattr(m, "visibility", "private"))
                 key = (item.target, m.name)
                 table = self.methods if has_self else self.assoc
                 if key in table or key in (self.methods if not has_self else self.assoc):
                     self.dup_error(m.name, m.span)
                 table[key] = info
 
+    def _collect_from_impl(self, item):
+        """Register `impl From<Src> for Dst { fn from(v: Src) -> Dst { ... } }`."""
+        target = item.target
+        if target not in self.structs and target not in self.enums and target not in (
+                "String", "i64", "i32", "u64", "u32", "i16", "u16", "i8", "u8",
+                "usize", "isize", "i128", "u128", "f64", "f32", "bool", "char"):
+            raise CompileError(
+                f"cannot find type `{target}` in this scope", code="E0412", span=item.span)
+        targs = list(getattr(item, "trait_args", []) or [])
+        if len(targs) != 1:
+            raise CompileError(
+                "the type parameter `T` of trait `From` is not specified",
+                code="E0393", span=item.span,
+                labels=[Label(item.span, "expected exactly one type argument: `From<Src>`", True)])
+        src = self.norm_type(targs[0])
+        dst = self.norm_type(target)
+        if item.methods and any(m.name != "from" for m in item.methods):
+            bad = next(m for m in item.methods if m.name != "from")
+            raise CompileError(
+                f"method `{bad.name}` is not a member of trait `From`",
+                code="E0407", span=bad.span,
+                labels=[Label(bad.span, "not a member of trait `From`", True)])
+        if not item.methods:
+            raise CompileError(
+                "not all trait items implemented, missing: `from`",
+                code="E0046", span=item.span,
+                labels=[Label(item.span, "missing `from` in implementation of `From`", True)])
+        m = item.methods[0]
+        if len(m.params) != 1 or (m.params and m.params[0].name == "self"):
+            raise CompileError(
+                "method `from` has an incompatible type for trait `From`",
+                code="E0053", span=m.span,
+                labels=[Label(m.span, "expected a single value parameter, no receiver", True)])
+        pty = self.norm_type(m.params[0].ty)
+        if not (compat(src, pty) and compat(pty, src)):
+            raise CompileError(
+                "method `from` has an incompatible type for trait `From`",
+                code="E0053", span=m.params[0].span,
+                labels=[Label(m.params[0].span, f"expected `{src}`, found `{pty}`", True)])
+        ret = self.norm_type(m.ret)
+        if not (compat(dst, ret) and compat(ret, dst)):
+            raise CompileError(
+                "mismatched types", code="E0308", span=m.span,
+                labels=[Label(m.span, f"expected `{dst}`, found `{ret}`", True)])
+        key = (base(src), base(dst))
+        if key in self.from_impls:
+            raise CompileError(
+                f"conflicting implementations of trait `From<{src}>` for type `{dst}`",
+                code="E0119", span=item.span,
+                labels=[Label(item.span, "conflicting implementation in this scope", True)])
+        info = FnInfo("from", [m.params[0]], dst, self_kind=None,
+                      target=base(dst), body=m.body, tparams=list(item.tparams or []),
+                      self_type=dst, trait_name="From", span=m.span,
+                      allows=list(getattr(m, "allows", []) or []),
+                      module=getattr(m, "_rp_module", ()) or ())
+        self.from_impls[key] = info
+        m.ret = dst
+        m.params[0].ty = src
+
     def _collect_trait_impl(self, item):
         trait = item.trait_name
+        if trait == "From":
+            self._collect_from_impl(item)
+            return
         if trait not in self.traits:
             raise CompileError(
                 f"cannot find trait `{trait}` in this scope", code="E0405", span=item.span,
@@ -506,6 +793,9 @@ class CollectMixin:
                 self_type = target
         else:
             self_type = target
+        if not hasattr(self, "trait_impl_spans"):
+            self.trait_impl_spans = {}
+        self.trait_impl_spans[(trait, target)] = item.span
         by_type = self.trait_impls.setdefault(trait, {})
         if target in by_type:
             raise CompileError(
@@ -590,14 +880,19 @@ class CollectMixin:
             methods[m.name] = FnInfo(m.name, rest, m.ret, self_kind=tm.self_kind,
                                      target=target, body=m.body, tparams=impl_tps,
                                      self_type=self_type, trait_name=trait, span=m.span,
-                                     allows=list(getattr(m, "allows", []) or []))
-        missing = [name for name in sig if name not in methods]
+                                     allows=list(getattr(m, "allows", []) or []),
+                                     module=getattr(m, "_rp_module", ()) or ())
+        missing = [name for name in sig
+                   if name not in methods and getattr(sig[name], "body", None) is None]
         if missing:
             names = ", ".join(f"`{x}`" for x in missing)
             raise CompileError(
                 f"not all trait items implemented, missing: {names}",
                 code="E0046", span=item.span,
                 labels=[Label(item.span, f"missing {names} in implementation of `{trait}` for `{target}`", True)])
+        for name, tm in sig.items():
+            if name not in methods and getattr(tm, "body", None) is not None:
+                methods[name] = tm
         by_type[target] = methods
         if resolved_assoc:
             self.trait_impl_assoc[(trait, target)] = dict(resolved_assoc)
@@ -685,6 +980,21 @@ class CollectMixin:
         finally:
             self.cur_tbounds = old
 
+    def _trait_implies(self, sub, sup):
+        """True if implementing `sub` requires implementing `sup`."""
+        seen = set()
+        stack = [sub]
+        while stack:
+            t = stack.pop()
+            if t in seen:
+                continue
+            seen.add(t)
+            for b in self.trait_supertraits.get(t, []):
+                if b == sup:
+                    return True
+                stack.append(b)
+        return False
+
     def satisfies_bound(self, ty, bound):
         ty = base(ty)
         if ty == "?" or unknown(ty):
@@ -692,6 +1002,8 @@ class CollectMixin:
         if ty in self.cur_tbounds:
             bs = self.cur_tbounds[ty]
             if bound in bs:
+                return True
+            if any(self._trait_implies(b, bound) for b in bs if b in self.traits):
                 return True
             if bound == "PartialOrd" and "Ord" in bs:
                 return True
@@ -723,8 +1035,8 @@ class CollectMixin:
             if is_tuple(ty):
                 return all(self.satisfies_bound(el, bound) for el in tuple_elems(ty))
             return False
-        if bound.startswith("Fn("):
-            bf = fn_type_parts("fn" + bound[2:])
+        if is_fn_bound(bound):
+            bf = fn_type_parts(fn_bound_type(bound))
             af = fn_type_parts(ty) if ty.startswith("fn(") else None
             if bf is None or af is None:
                 return False
@@ -751,13 +1063,14 @@ class CollectMixin:
                         note=f"required by type parameter `{tp.name}: {b}`")
 
     def _subst_bound(self, b, tmap):
-        if b.startswith("Fn("):
-            parts = fn_type_parts("fn" + b[2:])
+        if is_fn_bound(b):
+            parts = fn_type_parts(fn_bound_type(b))
             if parts is not None:
                 args, ret = parts
                 args = [subst_type(x, tmap) for x in args]
                 ret = subst_type(ret, tmap)
-                return "Fn(" + ",".join(args) + ")->" + ret
+                head = b[:b.index("(")]
+                return head + "(" + ",".join(args) + ")->" + ret
         return b
 
     def check_type_bounds(self, name, args, span):
@@ -846,6 +1159,14 @@ class CollectMixin:
                 hint_p = subst_type(pat, tmap)
             else:
                 hint_p = pat if not mentions_typevar(pat, tnames) else None
+            if hint_p is None and pat in tnames:
+                for tp in fn.tparams:
+                    if tp.name == pat:
+                        for b in tp.bounds:
+                            if b.startswith("Fn") and "(" in b:
+                                hint_p = "fn" + b[b.index("("):]
+                                break
+                        break
             t = self.check_expr(a, hint=hint_p)
             self.unify(pat, t, tmap, tnames, a.span)
             if not _ir.is_ref(p.ty):

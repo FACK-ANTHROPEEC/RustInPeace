@@ -220,6 +220,7 @@ class Closure:
     params: list                    # list[ClosureParam]
     body: object                    # expression or BlockExpr
     span: Span = field(default_factory=_default_span)
+    move: bool = False              # `move |...| ...`
 
 
 @dataclass
@@ -397,6 +398,8 @@ class FnDecl:
     span: Span = field(default_factory=_default_span)
     tparams: list = field(default_factory=list)     # list[TypeParam]
     allows: list = field(default_factory=list)      # #[allow(...)] lints
+    is_const: bool = False                          # `const fn`
+    visibility: str = "private"                     # `pub`, `pub(crate)`, `pub(super)`, ...
 
 
 @dataclass
@@ -408,6 +411,8 @@ class StructDecl:
     derives: list = field(default_factory=list)   # e.g. ['Debug', 'Clone', 'PartialEq']
     allows: list = field(default_factory=list)
     tuple: bool = False        # `struct Foo(A, B);` positional fields named "0", "1", ...
+    visibility: str = "private"
+    field_vis: dict = field(default_factory=dict)  # field name -> visibility (only non-private)
 
 
 @dataclass
@@ -418,6 +423,7 @@ class EnumDecl:
     tparams: list = field(default_factory=list)
     derives: list = field(default_factory=list)
     allows: list = field(default_factory=list)
+    visibility: str = "private"
 
 
 @dataclass
@@ -435,6 +441,8 @@ class TraitDecl:
     span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
     assoc: list = field(default_factory=list)  # list[str], e.g. ['Item']
+    visibility: str = "private"
+    supertraits: list = field(default_factory=list)  # e.g. ['Display', 'Clone']
 
 
 @dataclass
@@ -447,6 +455,7 @@ class ImplBlock:
     trait_name: Optional[str] = None                # `impl Trait for Type`
     allows: list = field(default_factory=list)
     assoc: dict = field(default_factory=dict)       # `type Item = ...;` -> {"Item": "i64"}
+    trait_args: list = field(default_factory=list)  # `impl From<X> for Y` -> ['X']
 
 
 @dataclass
@@ -455,6 +464,7 @@ class UseDecl:
     span: Span = field(default_factory=_default_span)
     alias: Optional[str] = None
     allows: list = field(default_factory=list)
+    visibility: str = "private"   # `pub use` when not private
 
 
 @dataclass
@@ -480,6 +490,7 @@ class ConstDecl:
     expr: object
     span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
+    visibility: str = "private"
 
 
 @dataclass
@@ -490,6 +501,7 @@ class StaticDecl:
     mutable: bool = False
     span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
+    visibility: str = "private"
 
 
 @dataclass
@@ -497,6 +509,7 @@ class ModDecl:
     name: str
     items: Optional[list] = None   # None -> external `mod name;`
     span: Span = field(default_factory=_default_span)
+    visibility: str = "private"
 
 
 @dataclass

@@ -33,6 +33,8 @@ from .checker_types import (  # re-exported for codegen and callers
     trait_attr, tuple_elems, type_head, unknown,
 )
 from .diagnostics import CompileError, Label, Warning
+import re as _re
+from .types import strip_all_refs, unwrap_generic
 from .checker_borrow import BorrowMixin
 from .checker_call import CallMixin
 from .checker_collect import CollectMixin
@@ -63,7 +65,13 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.enum_tparams = {}     # name -> list[TypeParam]
         self.struct_derives = {}   # name -> set of derives
         self.enum_derives = {}     # name -> set of derives
+        self.struct_field_vis = {} # name -> {field: visibility}
+        self.struct_module = {}    # name -> defining module path tuple
+        self.struct_display = {}   # name -> original (unmangled) name
+        self.cur_module = ()       # module path of the fn being checked
         self.traits = {}           # trait name -> {method name: FnInfo (signature)}
+        self.trait_supertraits = {}  # trait name -> [supertrait names]
+        self.trait_default_infos = []  # FnInfos for trait default method bodies
         self.trait_assoc = {}      # trait name -> [assoc type names]
         self.trait_impl_assoc = {} # (trait name, target type) -> {assoc name: concrete type}
         self.iter_items = {}       # type name -> Item type for `impl Iterator for Type`
@@ -77,6 +85,7 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             ("HashSet", None): "_rp_collect_set",
         }
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
+        self.from_impls = {}       # (src type, dst type) -> FnInfo for `impl From<Src> for Dst`
         self.uses = {}             # local name -> full path tuple (mini-std imports)
         self.consts = {}           # const name -> (type, evaluated value)
         self.statics = {}          # static name -> (type, mutable, expr, span)
@@ -108,6 +117,10 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             for methods in list(by_type.values()):
                 for fn in list(methods.values()):
                     self._check_one(fn)
+        for fn in list(self.from_impls.values()):
+            self._check_one(fn)
+        for fn in list(self.trait_default_infos):
+            self._check_one(fn)
         if self.require_main and "main" not in self.fns and not self.errors:
             self.errors.append(
                 CompileError(
@@ -141,6 +154,89 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
 
     def unify_ty(self, a, b):
         return self.infer.unify(a, b)
+
+    def _dyn_of(self, t):
+        """Return the trait name if `t` is (behind refs/Box) `dyn Trait`."""
+        t = strip_all_refs(t or "")
+        while t.startswith("Box<") and t.endswith(">"):
+            inner = unwrap_generic(t, "Box")
+            if not inner:
+                break
+            t = strip_all_refs(inner)
+        if t.startswith("dyn "):
+            return t[4:].split("+")[0].strip()
+        return None
+
+    def _validate_dyn_name(self, name, span=None):
+        if name not in self.traits:
+            raise CompileError(
+                f"cannot find trait `{name}` in this scope", code="E0405", span=span,
+                labels=[Label(span, "not found in this scope", True)] if span is not None else None)
+        assoc = self.trait_assoc.get(name) or []
+        if assoc:
+            raise CompileError(
+                f"the value of the associated type `{assoc[0]}` in `{name}` must be specified",
+                code="E0191", span=span,
+                labels=[Label(span, f"the value of the associated type `{assoc[0]}` in `{name}` must be specified", True)] if span is not None else None)
+        for mname, tm in self.traits[name].items():
+            if "Self" in (tm.ret or "") or any("Self" in p.ty for p in tm.params):
+                raise CompileError(
+                    f"the trait `{name}` is not dyn compatible",
+                    code="E0038", span=span,
+                    labels=[Label(span, f"the trait `{name}` is not dyn compatible", True)] if span is not None else None,
+                    note=f"method `{mname}` mentions `Self` in its signature; dyn dispatch needs a fixed return/parameter type")
+
+    def _validate_dyn_in_type(self, t, span=None):
+        if not t or "dyn " not in str(t):
+            return
+        for name in _re.findall(r"\bdyn\s+([A-Za-z_][A-Za-z0-9_:]*)", str(t)):
+            self._validate_dyn_name(name.rstrip(":"), span)
+
+    def _dyn_coerce(self, expected, actual, span=None):
+        """Can `actual` coerce to the dyn-trait type `expected`?"""
+        ename = self._dyn_of(expected)
+        if ename is not None:
+            self._validate_dyn_name(ename, span)
+            aname = self._dyn_of(actual)
+            if aname is not None:
+                if aname == ename or self._trait_implies(aname, ename):
+                    return True
+                self._validate_dyn_name(aname, span)
+                return False
+            # concrete type behind refs/Box converts to dyn Trait if it implements it
+            a = strip_all_refs(actual or "")
+            while a.startswith("Box<") and a.endswith(">"):
+                inner = unwrap_generic(a, "Box")
+                if not inner:
+                    break
+                a = strip_all_refs(inner)
+            if a.startswith("dyn "):
+                aname = a[4:].split("+")[0].strip()
+                return aname == ename or self._trait_implies(aname, ename)
+            if not a or a == "?":
+                return False
+            return self.satisfies_bound(a, ename)
+        # recursive structural coercion (Vec<Box<dyn T>> etc.)
+        eh, eargs = type_head(expected or "")
+        ah, aargs = type_head(actual or "")
+        if eh and eh == ah and eargs is not None and aargs is not None and len(eargs) == len(aargs):
+            if eh in ("Vec", "Box", "Option", "Result", "HashSet", "BTreeMap", "HashMap", "Iter"):
+                return all((compat(ea, aa) or self._dyn_coerce(ea, aa, span))
+                           for ea, aa in zip(eargs, aargs))
+        return False
+
+    def _dyn_method_lookup(self, trait_name, method_name):
+        seen = set()
+        stack = [trait_name]
+        while stack:
+            t = stack.pop()
+            if t in seen:
+                continue
+            seen.add(t)
+            if t in self.traits and method_name in self.traits[t]:
+                return t, self.traits[t][method_name]
+            stack.extend(self.trait_supertraits.get(t, []))
+        return None
 
     def resolve_from_iter(self, target_ty, elem_ty):
         """Look up a `FromIterator<elem_ty>` implementation for `target_ty`."""

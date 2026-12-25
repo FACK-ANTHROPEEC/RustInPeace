@@ -215,6 +215,16 @@ def is_fn_type(t):
     return t.startswith("fn(")
 
 
+def is_fn_bound(b: str) -> bool:
+    """True for the closure trait bounds `Fn(..)`, `FnMut(..)`, `FnOnce(..)`."""
+    return b.startswith(("Fn(", "FnMut(", "FnOnce("))
+
+
+def fn_bound_type(b: str) -> str:
+    """Convert a closure bound string to a `fn(args)->ret` type string."""
+    return "fn" + b[b.index("("):]
+
+
 def fn_type_parts(t):
     """Split `fn(A,B)->R` into ([A, B], R); None if `t` is not a fn type."""
     if not t.startswith("fn("):
@@ -563,6 +573,9 @@ class FnInfo:
     trait_name: Optional[str] = None  # set for methods of `impl Trait for Type`
     span: object = None
     allows: list = None
+    is_const: bool = False
+    module: tuple = ()
+    visibility: str = "pub"
 
 
 @dataclass

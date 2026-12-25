@@ -31,35 +31,35 @@
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (55112) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\013_overflow_add.rs:2:31:\nattempt to add with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stderr": "\nthread 'main' (37876) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\013_overflow_add.rs:2:31:\nattempt to add with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": "before\n"
  },
  "014_overflow_div.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (45508) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\014_overflow_div.rs:2:31:\nattempt to divide with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stderr": "\nthread 'main' (45816) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\014_overflow_div.rs:2:31:\nattempt to divide with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "015_overflow_rem.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (36012) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\015_overflow_rem.rs:2:31:\nattempt to calculate the remainder with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stderr": "\nthread 'main' (30404) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\015_overflow_rem.rs:2:31:\nattempt to calculate the remainder with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "016_overflow_neg.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (53332) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\016_overflow_neg.rs:2:24:\nattempt to negate with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stderr": "\nthread 'main' (33252) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\016_overflow_neg.rs:2:24:\nattempt to negate with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "017_overflow_shift.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (32728) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\017_overflow_shift.rs:2:32:\nattempt to shift left with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stderr": "\nthread 'main' (32740) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\017_overflow_shift.rs:2:32:\nattempt to shift left with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "018_release_wrap.rs": {
@@ -101,5 +101,247 @@
   "mode": "compile-fail",
   "stderr_head": "error[E0604]: only `u8` can be cast as `char`, not `u32`",
   "stdout": ""
+ },
+ "030_try_from.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "err High { code: 42 }\nok 1\nErr(3)\n"
+ },
+ "031_try_from_err.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0277]: `?` couldn't convert the error to `String`",
+  "stdout": ""
+ },
+ "032_const_eval.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "3 15 1099511627776 -3 -2 true\n6 55 [1, 2, 3]\n"
+ },
+ "034_utf8_char.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "len=13 chars=11\nb0=104 b1=195 b2=169\ne_len=2 first=é second=\nmid=hé rest=llo wörld\nfind=Some(3) rfind=Some(5)\n0 a\n1 é\n223 2 true false\nA None\n中 3\né! !é\n"
+ },
+ "035_utf8_boundary.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "stderr": "\nthread 'main' (33360) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\035_utf8_boundary.rs:5:18:\nend byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2 of string)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "036_utf8_oob.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "stderr": "\nthread 'main' (35640) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\036_utf8_oob.rs:4:18:\nend byte index 5 is out of bounds for string of length 3\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "037_exhaustive_err.rs": {
+  "codes": [
+   "E0004"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0004]: non-exhaustive patterns: `Some(false)` not covered",
+  "stdout": ""
+ },
+ "038_exhaustive_ok.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "dot\nline\nleft\nright-bottom\nt\nf\n"
+ },
+ "039_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "main start\nin block\ndrop 3\ndrop 4\nend 5 0\ndrop 5\ndrop 6\ndrop 2\ndrop 1\n"
+ },
+ "041_closures.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "1 100\n21\n9\n1 2 2\n5\n4 [1, 2, 3, 4]\n"
+ },
+ "042_closure_mut_err.rs": {
+  "codes": [
+   "E0596"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0596]: cannot borrow `inc` as mutable, as it is not declared as mutable",
+  "stdout": ""
+ },
+ "043_closure_move_after.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0382]: borrow of moved value: `s`",
+  "stdout": ""
+ },
+ "044_fn_once_twice.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0382]: use of moved value: `f`",
+  "stdout": ""
+ },
+ "050_visibility.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "4 7 6\n2 3 7 11\n"
+ },
+ "051_private_fn.rs": {
+  "codes": [
+   "E0603"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0603]: function `secret` is private",
+  "stdout": ""
+ },
+ "052_private_field.rs": {
+  "codes": [
+   "E0616"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0616]: field `x` of struct `P` is private",
+  "stdout": ""
+ },
+ "053_private_field_lit.rs": {
+  "codes": [
+   "E0451"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "warning: field `x` is never read",
+  "stdout": ""
+ },
+ "054_private_method.rs": {
+  "codes": [
+   "E0624"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0624]: method `hidden` is private",
+  "stdout": ""
+ },
+ "055_traits.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "hi ada\nhi ada! :)\nwoof rex :)\nhi bob!\nwoof fido\n"
+ },
+ "056_trait_supertrait_err.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0277]: the trait bound `S: A` is not satisfied",
+  "stdout": ""
+ },
+ "057_trait_missing_err.rs": {
+  "codes": [
+   "E0046"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0046]: not all trait items implemented, missing: `a`",
+  "stdout": ""
+ },
+ "058_dyn_self_err.rs": {
+  "codes": [
+   "E0038"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0038]: the trait `Dup` is not dyn compatible",
+  "stdout": ""
+ },
+ "059_dyn_assoc_err.rs": {
+  "codes": [
+   "E0191"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0191]: the value of the associated type `Item` in `Store` must be specified",
+  "stdout": ""
+ },
+ "060_lifetimes.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "hel\nworld 5\n"
+ },
+ "061_slices.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "3\n[1, 20, 3, 4, 5]\n[1, 30, 13, 14, 5]\n[100, 30] [200, 14, 5]\n[100, 30, 200, 14, 5]\n"
+ },
+ "062_nll.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "4\n1\n[1, 2, 3, 4, 5, 6]\n"
+ },
+ "063_borrow_conflict.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "064_borrow_double_mut.rs": {
+  "codes": [
+   "E0499"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0499]: cannot borrow `v` as mutable more than once at a time",
+  "stdout": ""
+ },
+ "065_dangling_ref.rs": {
+  "codes": [
+   "E0597"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "stderr_head": "error[E0597]: `x` does not live long enough",
+  "stdout": ""
+ },
+ "066_slice_to_vec.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "stderr": "",
+  "stdout": "[1, 2, 3, 4, 5] [-7, 3, 4, 99]\n[1, 20, 3, 40, 5]\n[3, 40, 5] 3 [1, 20] 2\n"
  }
 }

@@ -2,12 +2,13 @@
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    array_parts, base, compat, fn_type_parts, is_float, is_fn_type, is_infer_var, is_int,
+    array_parts, base, compat, fn_bound_type, fn_type_parts, is_fn_bound, is_float, is_fn_type, is_infer_var, is_int,
     is_numeric, mentions_typevar, slice_elem, split_args, subst_assoc, subst_type, type_head,
 )
 from .trait_resolve import ResolvedMethod, TraitResolver
 from .types import (
     is_mut_ref, is_ref, strip_all_refs, strip_ref_once, unwrap_generic, unwrap_generic_args,
+    visible_from,
 )
 
 _PARSE_TARGETS = frozenset({
@@ -77,8 +78,21 @@ class CallMixin:
 
     def _check_closure_var_call(self, cvar, name, callee, args, e, ptys, rty, check_moved=False):
         cvar.used = True
-        if check_moved and cvar.moved and not self.unsafe_depth:
-            self.moved_use_error(name, cvar, callee.span)
+        ckind = getattr(cvar, "closure_kind", None)
+        if ckind == "mut" and not cvar.mutable:
+            raise CompileError(
+                f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
+                code="E0596", span=callee.span,
+                labels=[Label(callee.span, f"cannot borrow `{name}` as mutable", True)],
+                help=f"consider changing this to be mutable: `let mut {name} = ...`")
+        if ckind is not None:
+            cvar.mut_used = True
+        if check_moved and (cvar.moved or ckind == "once") and not self.unsafe_depth:
+            if cvar.moved:
+                self.moved_use_error(name, cvar, callee.span)
+        if ckind == "once" and check_moved:
+            cvar.moved = True
+            cvar.moved_at = e.span
         if len(args) != len(ptys):
             self._arity(len(ptys), args, e, f"closure `{name}`")
         for pt, a in zip(ptys, args):
@@ -95,7 +109,13 @@ class CallMixin:
         if cvar is not None and not is_fn_type(cvar.type):
             bound_fn = self._fn_bound_of(cvar.type)
             if bound_fn is not None:
-                ptys, rty = bound_fn
+                ptys, rty, bkind = bound_fn
+                if bkind == "mut" and not cvar.mutable:
+                    raise CompileError(
+                        f"cannot borrow `{name}` as mutable, as it is not declared as mutable",
+                        code="E0596", span=callee.span,
+                        labels=[Label(callee.span, f"cannot borrow `{name}` as mutable", True)],
+                        help=f"consider changing this to be mutable: `let mut {name} = ...`")
                 return self._check_closure_var_call(cvar, name, callee, args, e, ptys, rty)
         if cvar is not None and is_fn_type(cvar.type):
             ptys, rty = fn_type_parts(cvar.type)
@@ -172,6 +192,22 @@ class CallMixin:
             code="E0425", span=callee.span)
 
     def _check_std_path_call(self, full, parts, args, e, hint=None):
+        if parts == ["char", "from_u32"]:
+            self._arity(1, args, e, "function `char::from_u32`")
+            t = base(self.check_expr(args[0], hint="u32"))
+            if not is_int(t):
+                self.type_mismatch("u32", t, args[0].span)
+            e.call_kind = "char_from_u32"
+            return "Option<char>"
+        if parts == ["char", "from_digit"]:
+            self._arity(2, args, e, "function `char::from_digit`")
+            t0 = base(self.check_expr(args[0], hint="u32"))
+            t1 = base(self.check_expr(args[1], hint="u32"))
+            if not is_int(t0) or not is_int(t1):
+                self.type_mismatch("u32", t0 if not is_int(t0) else t1,
+                                   args[0].span if not is_int(t0) else args[1].span)
+            e.call_kind = "char_from_digit"
+            return "Option<char>"
         if full == ("std", "fs", "File", "open"):
             self._arity(1, args, e, "function `File::open`")
             t = base(self.check_expr(args[0]))
@@ -238,6 +274,12 @@ class CallMixin:
             return "ArgsOs"
         if full in (("mem", "swap"), ("std", "mem", "swap")):
             return self._check_mem_swap_call(args, e)
+        if full in (("mem", "drop"), ("std", "mem", "drop")):
+            self._arity(1, args, e, "function `std::mem::drop`")
+            self.check_expr(args[0])
+            self.move_if_needed(args[0])
+            e.call_kind = "mem_drop"
+            return "()"
         if parts == ["std", "mem", "replace"]:
             return self._check_mem_replace_call(args, e)
         if parts == ["Vec", "from"]:
@@ -281,7 +323,7 @@ class CallMixin:
         if parts == ["String", "from"]:
             self._arity(1, args, e, "function `String::from`")
             t = base(self.check_expr(args[0]))
-            if t not in ("str", "String"):
+            if t not in ("str", "String", "char"):
                 self.type_mismatch("&str", t, args[0].span)
             e.call_kind = "string_from"
             return "String"
@@ -407,8 +449,17 @@ class CallMixin:
         e.call_kind = "enum_variant"
         return en
 
+    def _check_method_visible(self, fn, name, span, kind="method"):
+        vis = getattr(fn, "visibility", "pub")
+        if not visible_from(getattr(fn, "module", ()) or (), vis, getattr(self, "cur_module", ()) or ()):
+            raise CompileError(
+                f"{kind} `{name}` is private", code="E0624", span=span,
+                labels=[Label(span, f"private {kind}", True)],
+                note=f"the {kind} `{name}` is defined in another module and is not visible here")
+
     def _check_assoc_call(self, target, method, args, e, hint=None):
         fn = self.assoc[(target, method)]
+        self._check_method_visible(fn, method, e.span, kind="associated function")
         e.call_kind = "assoc"
         if fn.tparams:
             selfmap = {"Self": fn.self_type} if fn.self_type else {}
@@ -418,8 +469,12 @@ class CallMixin:
 
     def _fn_bound_of(self, ty):
         for b in getattr(self, "cur_tbounds", {}).get(ty, []):
-            if b.startswith("Fn("):
-                return fn_type_parts("fn" + b[2:])
+            if is_fn_bound(b):
+                kind = "mut" if b.startswith("FnMut(") else ("once" if b.startswith("FnOnce(") else "fn")
+                parts = fn_type_parts(fn_bound_type(b))
+                if parts is None:
+                    continue
+                return parts[0], parts[1], kind
         return None
 
     def _check_mini_std_call(self, path, args, e):
@@ -445,6 +500,12 @@ class CallMixin:
             self._arity(0, args, e, "function `std::io::stdout`")
             e.call_kind = "stdout"
             return "Stdout"
+        if path in (("std", "mem", "drop"), ("mem", "drop")):
+            self._arity(1, args, e, "function `std::mem::drop`")
+            self.check_expr(args[0])
+            self.move_if_needed(args[0])
+            e.call_kind = "mem_drop"
+            return "()"
         if path == ("std", "process", "exit"):
             self._arity(1, args, e, "function `std::process::exit`")
             t = base(self.check_expr(args[0]))
@@ -516,6 +577,8 @@ class CallMixin:
                     self._int_lit_vecs.discard(a.expr.name)
                 elif (bx := unwrap_generic(bt, "Box")) is not None and compat(pty, bx):
                     pass
+                elif self._dyn_coerce(pty, t, a.span):
+                    pass
                 else:
                     self.type_mismatch(pty, bt, a.span)
             if not is_ref(p.ty):
@@ -526,9 +589,16 @@ class CallMixin:
         (a type variable with bounds, or a concrete type with trait impls)."""
         hits = []
         if head in self.cur_tbounds:
-            for t in self.cur_tbounds[head]:
+            seen = set()
+            stack = list(self.cur_tbounds[head])
+            while stack:
+                t = stack.pop()
+                if t in seen:
+                    continue
+                seen.add(t)
                 if t in self.traits and name in self.traits[t]:
                     hits.append((t, self.traits[t][name]))
+                stack.extend(getattr(self, "trait_supertraits", {}).get(t, []))
             return hits
         for t, by_type in self.trait_impls.items():
             if t in self.traits and head in by_type and name in self.traits[t]:
@@ -644,6 +714,14 @@ class CallMixin:
         rt = strip_all_refs(base(self.check_expr(recv, hint=recv_hint)))
         head, rargs = type_head(rt)
 
+        dyn_name = self._dyn_of(rt)
+        if dyn_name is not None:
+            return self._check_dyn_method(e, recv, dyn_name, name, args, rt)
+        if name == "drop" and not args and rt in self.trait_impls.get("Drop", {}):
+            raise CompileError(
+                "explicit destructor calls not allowed", code="E0040", span=e.span,
+                labels=[Label(e.span, "explicit destructor calls not allowed", True)],
+                note="consider using `std::mem::drop` if you need to drop a value earlier")
         user_res = self._check_user_method(e, recv, name, args, rt, head, rargs, hint=hint)
         if user_res is not None:
             return user_res
@@ -690,6 +768,20 @@ class CallMixin:
 
         self.no_method(name, rt, e.span)
 
+    def _check_dyn_method(self, e, recv, dyn_name, name, args, rt):
+        self._validate_dyn_name(dyn_name, e.span)
+        hit = self._dyn_method_lookup(dyn_name, name)
+        if hit is None:
+            self.no_method(name, rt, e.span)
+        trait_name, tm = hit
+        if tm.self_kind == "mut":
+            self.require_mut_borrow(recv)
+        subst = {"Self": f"dyn {dyn_name}"}
+        self._check_call_args(tm, args, e, subst=subst)
+        e.call_kind = "trait_method"
+        e.trait_name = trait_name
+        return subst_type(tm.ret, subst)
+
     def _check_user_method(self, e, recv, name, args, rt, head, rargs, hint=None):
         """Resolve inherent impls, custom Iterator items, and trait methods."""
         resolver = self._trait_resolver()
@@ -697,6 +789,7 @@ class CallMixin:
 
         if isinstance(resolved, ResolvedMethod) and resolved.trait_name is None:
             fn = resolved.fn_info
+            self._check_method_visible(fn, name, e.span)
             if fn.self_kind == "mut":
                 self.require_mut_borrow(recv)
             subst = dict(resolved.subst)
@@ -803,10 +896,22 @@ class CallMixin:
     def _check_vec_method(self, e, recv, name, args, rt, elem=None):
         if elem is None:
             elem = unwrap_generic(rt, "Vec")
+        if name == "to_vec":
+            self._arity(0, args, e, "method `to_vec`")
+            e.call_kind = "builtin"
+            return rt
         if name == "into_iter":
             self._arity(0, args, e, "method `into_iter`")
             e.call_kind = "builtin"
             return f"Iter<{elem}>"
+        if name == "split_at_mut":
+            self._arity(1, args, e, "method `split_at_mut`")
+            it = base(self.check_expr(args[0]))
+            if not is_int(it):
+                self.type_mismatch("usize", it, args[0].span)
+            self.require_mut_borrow(recv)
+            e.call_kind = "builtin"
+            return f"(&mut [{elem}],&mut [{elem}])"
         if name == "push":
             self._arity(1, args, e, "method `push`")
             self.require_mut_borrow(recv)
@@ -907,6 +1012,10 @@ class CallMixin:
 
     def _check_array_method(self, e, recv, name, args, rt, ap):
         arr_elem, _arr_n = ap
+        if name == "to_vec":
+            self._arity(0, args, e, "method `to_vec`")
+            e.call_kind = "builtin"
+            return f"Vec<{arr_elem}>"
         if name == "len":
             self._arity(0, args, e, "method `len`")
             e.call_kind = "builtin"
@@ -931,6 +1040,10 @@ class CallMixin:
         self.no_method(name, rt, e.span)
 
     def _check_slice_method(self, e, recv, name, args, rt, sl):
+        if name == "to_vec":
+            self._arity(0, args, e, "method `to_vec`")
+            e.call_kind = "builtin"
+            return f"Vec<{sl}>"
         if name == "len":
             self._arity(0, args, e, "method `len`")
             e.call_kind = "builtin"
@@ -1098,6 +1211,17 @@ class CallMixin:
             self._arity(0, args, e, "method `bytes`")
             e.call_kind = "builtin"
             return "Iter<u8>"
+        if name == "char_indices":
+            self._arity(0, args, e, "method `char_indices`")
+            e.call_kind = "builtin"
+            return "Iter<(usize,char)>"
+        if name in ("find", "rfind"):
+            self._arity(1, args, e, f"method `{name}`")
+            t = base(self.check_expr(args[0]))
+            if t not in ("str", "String", "char"):
+                self.type_mismatch("&str", t, args[0].span)
+            e.call_kind = "builtin"
+            return "Option<usize>"
         self.no_method(name, rt, e.span)
 
     def _check_char_method(self, e, name, args, rt):
@@ -1106,19 +1230,26 @@ class CallMixin:
             e.call_kind = "builtin"
             return "String"
         if name in (
-            "is_ascii_digit", "is_alphabetic", "is_alphanumeric",
-            "is_numeric", "is_uppercase", "is_lowercase",
+            "is_ascii", "is_ascii_digit", "is_ascii_alphabetic",
+            "is_ascii_alphanumeric", "is_ascii_uppercase", "is_ascii_lowercase",
+            "is_ascii_hexdigit", "is_ascii_whitespace", "is_ascii_punctuation",
+            "is_alphabetic", "is_alphanumeric", "is_numeric", "is_uppercase",
+            "is_lowercase", "is_whitespace", "is_control",
         ):
             self._arity(0, args, e, f"method `{name}`")
             e.call_kind = "builtin"
             return "bool"
+        if name in ("len_utf8", "len_utf16"):
+            self._arity(0, args, e, f"method `{name}`")
+            e.call_kind = "builtin"
+            return "usize"
         if name == "to_digit":
             self._arity(1, args, e, "method `to_digit`")
             t = base(self.check_expr(args[0]))
             if not is_int(t):
                 self.type_mismatch("u32", t, args[0].span)
             e.call_kind = "builtin"
-            return "Option<i64>"
+            return "Option<u32>"
         if name == "clone":
             self._arity(0, args, e, "method `clone`")
             e.call_kind = "builtin"

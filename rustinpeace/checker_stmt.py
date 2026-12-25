@@ -11,6 +11,7 @@ from .checker_types import (
 class StmtMixin:
     def check_fn(self, fn):
         self.fn_info = fn
+        self.cur_module = getattr(fn, "module", ()) or ()
         self.scopes = [{}]
         self.borrows = []
         self.unsafe_depth = 0
@@ -18,6 +19,10 @@ class StmtMixin:
         self.borrow_target = None
         self.closure_outer = []
         self.cur_tbounds = {tp.name: list(tp.bounds) for tp in (fn.tparams or [])}
+        td = getattr(fn, "trait_default_of", None)
+        if td:
+            sup = list(getattr(self, "trait_supertraits", {}).get(td, []))
+            self.cur_tbounds["Self"] = [td] + sup
         self.fn_vars = {}
         self.int_lit_vars = {}
         self.infer = InferCtx()
@@ -28,8 +33,10 @@ class StmtMixin:
                 self_type or fn.target, mutable=fn.self_kind in ("mut", "value"))
         selfmap = {"Self": self_type} if self_type else {}
         for p in fn.params:
+            self._validate_dyn_in_type(p.ty, p.span)
             self.scopes[0][p.name] = self.bind_var(
                 p.name, subst_type(p.ty, selfmap), p.mutable, p.span)
+        self._validate_dyn_in_type(fn.ret, getattr(fn, "span", None))
         ret_ty = subst_type(fn.ret, selfmap)
         self.cur_ret = ret_ty
         err_before = len(self.errors)
@@ -147,7 +154,39 @@ class StmtMixin:
                 return True
         return False
 
-    def check_block(self, block, tail_hint=None):
+    def _borrow_of_local(self, node, locals_):
+        import dataclasses as _dc
+        if isinstance(node, A.Unary) and node.op in ("&", "&mut") and isinstance(node.expr, A.Ident):
+            if node.expr.name in locals_:
+                return node.expr.name
+        if isinstance(node, A.Unary) and node.op in ("&", "&mut"):
+            return None
+        if isinstance(node, A.Ident) and node.name in locals_:
+            return None
+        if isinstance(node, (list, tuple)):
+            for x in node:
+                hit = self._borrow_of_local(x, locals_)
+                if hit is not None:
+                    return hit
+            return None
+        if isinstance(node, dict):
+            for x in node.values():
+                hit = self._borrow_of_local(x, locals_)
+                if hit is not None:
+                    return hit
+            return None
+        if _dc.is_dataclass(node) and not isinstance(node, type):
+            for f in _dc.fields(node):
+                if f.name in ("span", "ty"):
+                    continue
+                v = getattr(node, f.name, None)
+                if isinstance(v, (list, tuple, dict)) or _dc.is_dataclass(v):
+                    hit = self._borrow_of_local(v, locals_)
+                    if hit is not None:
+                        return hit
+        return None
+
+    def check_block(self, block, tail_hint=None, as_expr=False):
         self.scopes.append({})
         depth = len(self.scopes)
         uses = self._block_uses(block)
@@ -173,8 +212,19 @@ class StmtMixin:
                               block.tail.span,
                               label="any code following this expression is unreachable")
                 try:
-                    return self.check_expr(block.tail, hint=tail_hint)
+                    tail_t = self.check_expr(block.tail, hint=tail_hint)
+                    if as_expr and _ir.is_ref(tail_t):
+                        hit = self._borrow_of_local(block.tail, set(self.scopes[-1].keys()))
+                        if hit is not None:
+                            raise CompileError(
+                                f"`{hit}` does not live long enough",
+                                code="E0597", span=block.tail.span,
+                                labels=[Label(block.tail.span, "borrowed value does not live long enough", True)],
+                                note=f"`{hit}` is dropped at the end of this block")
+                    return tail_t
                 except CompileError as err:
+                    if as_expr and getattr(err, "code", None) == "E0597":
+                        raise
                     self.errors.append(err)
                     return "?"
             if block.stmts and self.stmt_diverges(block.stmts[-1]):
@@ -279,6 +329,8 @@ class StmtMixin:
         )
 
     def check_let(self, s):
+        if s.ty:
+            self._validate_dyn_in_type(s.ty, s.span)
         hint = self._replace_wildcards(self.norm_type(s.ty)) if s.ty else None
         prev_target = self.borrow_target
         self.borrow_target = s.name if (s.pat is None and s.name and s.name != "_") else None
@@ -305,7 +357,10 @@ class StmtMixin:
                     hint = hint.replace("[_]", f"[{elem_src}]")
         if hint is not None:
             if not compat(hint, t):
-                self.type_mismatch(hint, base(t), s.value.span)
+                if self._dyn_coerce(hint, t, s.value.span):
+                    t = hint
+                else:
+                    self.type_mismatch(hint, base(t), s.value.span)
             self.unify_ty(hint, t)
             t = self.resolve_ty(hint)
         else:
@@ -334,6 +389,20 @@ class StmtMixin:
                         Borrow(b.name, b.kind, len(self.scopes), b.span, holder=s.name))
         self.move_if_needed(s.value)
         var = self.bind_var(s.name, t, s.mutable, s.span)
+        # Untyped collection literals / `.collect()` chains whose element type
+        # fell back to the default `i32` stay flexible until a later use pins
+        # the concrete integer type (Rust's integer inference).
+        if "i32" in t:
+            hv = s.value
+            is_vec_lit = isinstance(hv, A.Macro) and getattr(hv, "name", "") == "vec" and all(
+                isinstance(a, A.IntLit) and not getattr(a, "suffix", "") for a in hv.args
+            ) and not getattr(hv, "repeat", False)
+            is_chain = isinstance(hv, A.MethodCall) and hv.name in ("collect", "into_iter", "iter")
+            if (is_vec_lit or is_chain) and (hint is None or "_" in (s.ty or "")):
+                var.flex_default_int = True
+        ckind = getattr(s.value, "closure_kind", None)
+        if ckind is not None:
+            var.closure_kind = ckind
         self.scopes[-1][s.name] = var
         iv = getattr(self, "int_lit_vars", None)
         if iv is not None:
@@ -376,7 +445,10 @@ class StmtMixin:
             if self.refine_int_lit_var(s.expr.name, ret):
                 t = ret
         if not compat(ret, t):
-            self.type_mismatch(ret, base(t), s.expr.span)
+            if self._dyn_coerce(ret, t, s.expr.span):
+                t = ret
+            else:
+                self.type_mismatch(ret, base(t), s.expr.span)
         self.move_if_needed(s.expr)
 
     def check_while(self, s):

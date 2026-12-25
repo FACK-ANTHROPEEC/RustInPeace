@@ -12,6 +12,7 @@ from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .lexer import lex
 from .parser import Parser
+from .types import visible_from
 
 DEF_ITEMS = (A.FnDecl, A.StructDecl, A.EnumDecl, A.TraitDecl, A.ConstDecl, A.StaticDecl)
 BUILTIN_TYPES = {
@@ -129,6 +130,8 @@ class _Module:
         self.keep_uses = []      # mini-std uses left for the checker
         self.declared = {}       # local name -> flat mangled name
         self.visible = {}        # local lookup name -> flat target
+        self.item_vis = {}       # local item name -> visibility string
+        self.item_kind = {}      # local item name -> rustc-style kind
 
 
 class _Flattener:
@@ -136,6 +139,8 @@ class _Flattener:
         self.program = program
         self.mods = {}
         self.declared = {}
+        self.mod_vis = {}        # (parent_path, child_name) -> visibility
+        self.reexports = {}      # (module_path, bind_name) -> flat target
         self.locals = []
         self.cur = ()
 
@@ -145,6 +150,7 @@ class _Flattener:
         self.mods[path] = m
         for it in items:
             if isinstance(it, A.ModDecl):
+                self.mod_vis[(path, it.name)] = getattr(it, "visibility", "private")
                 child = self.build(it.items or [], path + (it.name,), m)
                 m.children[it.name] = child
             elif isinstance(it, A.UseDecl):
@@ -153,6 +159,21 @@ class _Flattener:
                 m.items.append(it)
                 if isinstance(it, DEF_ITEMS):
                     m.declared[it.name] = None
+                    m.item_vis[it.name] = getattr(it, "visibility", "private")
+                    kind = "item"
+                    if isinstance(it, A.FnDecl):
+                        kind = "function"
+                    elif isinstance(it, A.StructDecl):
+                        kind = "struct"
+                    elif isinstance(it, A.EnumDecl):
+                        kind = "enum"
+                    elif isinstance(it, A.TraitDecl):
+                        kind = "trait"
+                    elif isinstance(it, A.ConstDecl):
+                        kind = "constant"
+                    elif isinstance(it, A.StaticDecl):
+                        kind = "static"
+                    m.item_kind[it.name] = kind
         return m
 
     def assign_names(self):
@@ -195,7 +216,15 @@ class _Flattener:
                 return None
         return m
 
-    def resolve_parts(self, cur, parts):
+    def _check_mod_visible(self, parent, seg, cur, span):
+        vis = self.mod_vis.get((parent, seg), "private")
+        if not visible_from(parent, vis, cur):
+            raise CompileError(
+                f"module `{seg}` is private", code="E0603", span=span,
+                labels=[Label(span, f"private module", True)],
+                note=f"the module `{seg}` is defined here and is not visible from this module")
+
+    def resolve_parts(self, cur, parts, span=None):
         """Rewrite an item path like `crate::math::add` -> flat name list."""
         p = list(parts)
         if not p:
@@ -224,14 +253,24 @@ class _Flattener:
             return None
         m = base
         while p and p[0] in self.mods[m].children:
+            self._check_mod_visible(m, p[0], cur, span)
             m = m + (p[0],)
             p = p[1:]
         if not p:
             return None
         tgt = self.declared.get((m, p[0]))
         if tgt is not None:
+            iv = self.mods[m].item_vis.get(p[0], "private")
+            if not visible_from(m, iv, cur):
+                kind = self.mods[m].item_kind.get(p[0], "item")
+                raise CompileError(
+                    f"{kind} `{p[0]}` is private", code="E0603", span=span,
+                    labels=[Label(span, f"private {kind}", True)] if span is not None else None,
+                    note=f"the {kind} `{p[0]}` is defined here and is not visible from this module")
             return [tgt] + p[1:]
-        # mutable lookup through a module's own imports is not tracked; rare
+        re_tgt = self.reexports.get((m, p[0]))
+        if re_tgt is not None:
+            return [re_tgt] + p[1:]
         return None
 
     def _is_std_path(self, parts):
@@ -256,7 +295,7 @@ class _Flattener:
                     if target is None:
                         # Local enum glob (`use List::*;` or `use mod_a::List::*;`):
                         # rewrite the enum prefix to its flattened name for the checker.
-                        enum_res = self.resolve_parts(path, parts[:-1])
+                        enum_res = self.resolve_parts(path, parts[:-1], u.span)
                         if enum_res is not None and len(enum_res) == 1:
                             m.keep_uses.append(
                                 A.UseDecl([enum_res[0], "*"], span=u.span, allows=u.allows)
@@ -266,14 +305,44 @@ class _Flattener:
                         continue
                     for nm, tgt in self.declared.items():
                         if nm[0] == target:
-                            m.visible.setdefault(nm[1], tgt)
+                            iv = self.mods[target].item_vis.get(nm[1], "private")
+                            if visible_from(target, iv, path):
+                                m.visible.setdefault(nm[1], tgt)
                     continue
-                res = self.resolve_parts(path, parts)
+                res = self.resolve_parts(path, parts, u.span)
                 if res is None or len(res) != 1:
                     # leave it for the checker (std-like or unsupported path)
                     m.keep_uses.append(u)
                     continue
                 bind = u.alias or parts[-1]
+                if getattr(u, "visibility", "private") != "private":
+                    # re-exporting a private item is rejected (E0364)
+                    last_m = path
+                    rest = list(parts)
+                    if rest and rest[0] in ("crate", "self", "super") or (
+                            rest and rest[0] in self.mods[path].children):
+                        if rest and rest[0] == "self":
+                            last_m, rest = path, rest[1:]
+                        elif rest and rest[0] == "super":
+                            last_m = path
+                            while rest and rest[0] == "super":
+                                last_m = last_m[:-1]
+                                rest = rest[1:]
+                        elif rest and rest[0] == "crate":
+                            last_m, rest = (), rest[1:]
+                    while rest and rest[0] in self.mods.get(last_m, _Module(())).children:
+                        last_m = last_m + (rest[0],)
+                        rest = rest[1:]
+                    if rest and (last_m, rest[0]) in self.declared:
+                        iv = self.mods[last_m].item_vis.get(rest[0], "private")
+                        kind_dir = self.mods[last_m].item_kind.get(rest[0], "item")
+                        if iv in ("private", "self"):
+                            raise CompileError(
+                                f"`{rest[0]}` is private, and cannot be re-exported",
+                                code="E0364", span=u.span,
+                                labels=[Label(u.span, "private item cannot be re-exported", True)],
+                                note=f"consider marking `{rest[0]}` as `pub` in the imported module")
+                    self.reexports[(path, bind)] = res[0]
                 m.visible[bind] = res[0]
 
     # ---------------------------------------------------------- type strings
@@ -413,7 +482,7 @@ class _Flattener:
                     return A.Ident(self.mods[self.cur].declared[e.name], span=e.span)
             return e
         if isinstance(e, A.Path):
-            res = self.resolve_parts(self.cur, e.parts)
+            res = self.resolve_parts(self.cur, e.parts, e.span)
             if res is not None:
                 if len(res) == 1:
                     return A.Ident(res[0], span=e.span)
@@ -444,7 +513,7 @@ class _Flattener:
             e.args = [self.rx_expr(a) for a in e.args]
         elif isinstance(e, A.StructLit):
             segs = e.name.split("::")
-            res = self.resolve_parts(self.cur, segs)
+            res = self.resolve_parts(self.cur, segs, e.span)
             if res is not None:
                 e.name = "::".join(res)
             else:
@@ -574,6 +643,7 @@ class _Flattener:
 
     # --------------------------------------------------------------- items
     def rx_fn(self, fn, rename=True, extra_tparams=()):
+        fn._rp_module = self.cur
         if rename:
             fn.name = self.mods[self.cur].declared.get(fn.name, fn.name)
         tparams = tuple(tp.name for tp in fn.tparams) + tuple(extra_tparams)
@@ -594,6 +664,9 @@ class _Flattener:
             tp.bounds = [self.mods[self.cur].visible.get(b, b) for b in tp.bounds]
 
     def rx_item(self, it):
+        it._rp_module = self.cur
+        if hasattr(it, "name"):
+            it._rp_orig_name = it.name
         if isinstance(it, A.FnDecl):
             return self.rx_fn(it, rename=True)
         if isinstance(it, A.StructDecl):
@@ -611,10 +684,19 @@ class _Flattener:
             ]
         elif isinstance(it, A.TraitDecl):
             it.name = self.mods[self.cur].declared.get(it.name, it.name)
+            for sup in getattr(it, "supertraits", []) or []:
+                pass
+            it.supertraits = [
+                self.mods[self.cur].visible.get(b, b) for b in (getattr(it, "supertraits", []) or [])
+            ]
             for meth in it.methods:
                 for p in meth.params:
                     p.ty = self.rewrite_type(p.ty)
                 meth.ret = self.rewrite_type(meth.ret)
+                if meth.body is not None:
+                    self.push([p.name for p in meth.params])
+                    meth.body = self.rx_block(meth.body)
+                    self.pop()
         elif isinstance(it, A.ImplBlock):
             tps = tuple(tp.name for tp in it.tparams)
             self.rx_tparams(it.tparams)

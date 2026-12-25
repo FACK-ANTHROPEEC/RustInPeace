@@ -323,6 +323,9 @@ class _TypeParser:
             ident = self._read_ident()
             if ident == "fn" and self._peek() == "(":
                 return self._parse_fn_rest()
+            if ident == "dyn":
+                inner = self._parse_path_or_named()
+                return NamedType(f"dyn {format_type(inner)}")
             if ident == "_" and not self._peek_path_sep() and self._peek() != "<":
                 return WILDCARD
             self.pos = save
@@ -887,3 +890,39 @@ class InferCtx:
             return True, FnType(tuple(unified_params), ret)
 
         return False, ra
+
+
+def visible_from(def_path, visibility, from_path):
+    """Return True if an item defined in `def_path` with `visibility` is
+    accessible from module `from_path`.
+
+    Module paths are tuples of names; the crate root is `()`.
+    Visibility scopes mirror Rust: private/`self` items are visible in the
+    defining module and its descendants, `pub(super)` in the parent module and
+    its descendants, `pub(crate)`/`pub` everywhere, and `pub(in path)` in the
+    given module and its descendants.
+    """
+    def_path = tuple(def_path)
+    from_path = tuple(from_path)
+    if visibility in ("pub", "crate"):
+        return True
+    if not visibility or visibility == "private" or visibility == "self":
+        base = def_path
+    elif visibility == "super":
+        base = def_path[:-1]
+    elif visibility.startswith("in:"):
+        spec = visibility[3:].strip()
+        parts = [p for p in spec.split("::") if p and p not in ("crate", "")]
+        if spec.startswith("super"):
+            base = def_path
+            for _ in range(spec.count("super")):
+                base = base[:-1]
+            rest = [p for p in spec.split("::") if p not in ("super", "")]
+            base = base + tuple(rest)
+        else:
+            base = tuple(parts)
+    else:
+        base = def_path
+    if len(from_path) < len(base):
+        return False
+    return from_path[:len(base)] == base
