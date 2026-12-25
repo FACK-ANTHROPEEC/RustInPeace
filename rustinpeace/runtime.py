@@ -2,6 +2,7 @@
 # rustinpeace runtime (embedded; this is what "blazingly slow" looks like)
 # ═══════════════════════════════════════════════════════════════════════
 import sys as _rp_sys
+import struct as _rp_struct
 import copy as _rp_copy
 import os as _rp_os
 import math as _rp_math
@@ -319,6 +320,203 @@ def _rp_sat_int(v, bits=64, signed=True):
     return iv
 
 
+_RP_INT_LAYOUT = {
+    "i8": (8, True), "i16": (16, True), "i32": (32, True),
+    "i64": (64, True), "i128": (128, True), "isize": (64, True),
+    "u8": (8, False), "u16": (16, False), "u32": (32, False),
+    "u64": (64, False), "u128": (128, False), "usize": (64, False),
+}
+_RP_INT_LIMS = {}
+
+
+def _rp_int_bits_signed(spec):
+    return _RP_INT_LAYOUT.get(spec, (64, True))
+
+
+def _rp_int_lims(bits, signed):
+    key = (bits, signed)
+    lims = _RP_INT_LIMS.get(key)
+    if lims is None:
+        if signed:
+            lims = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+        else:
+            lims = (0, (1 << bits) - 1)
+        _RP_INT_LIMS[key] = lims
+    return lims
+
+
+def _rp_iadd_w(a, b, bits, signed, loc=None):
+    r = a + b
+    if not _RP_OVERFLOW:
+        return _rp_wrap_int(r, bits, signed)
+    lo, hi = _rp_int_lims(bits, signed)
+    if r < lo or r > hi:
+        _rp_panic("attempt to add with overflow", loc)
+    return r
+
+
+def _rp_isub_w(a, b, bits, signed, loc=None):
+    r = a - b
+    if not _RP_OVERFLOW:
+        return _rp_wrap_int(r, bits, signed)
+    lo, hi = _rp_int_lims(bits, signed)
+    if r < lo or r > hi:
+        _rp_panic("attempt to subtract with overflow", loc)
+    return r
+
+
+def _rp_imul_w(a, b, bits, signed, loc=None):
+    r = a * b
+    if not _RP_OVERFLOW:
+        return _rp_wrap_int(r, bits, signed)
+    lo, hi = _rp_int_lims(bits, signed)
+    if r < lo or r > hi:
+        _rp_panic("attempt to multiply with overflow", loc)
+    return r
+
+
+def _rp_ineg_w(a, bits, signed, loc=None):
+    r = -a
+    if not _RP_OVERFLOW:
+        return _rp_wrap_int(r, bits, signed)
+    lo, hi = _rp_int_lims(bits, signed)
+    if r < lo or r > hi:
+        _rp_panic("attempt to negate with overflow", loc)
+    return r
+
+
+def _rp_inot_w(a, bits, signed):
+    return _rp_wrap_int(~a, bits, signed)
+
+
+def _rp_shl(a, b, bits, signed, loc=None):
+    if b < 0 or b >= bits:
+        if _RP_OVERFLOW:
+            _rp_panic("attempt to shift left with overflow", loc)
+        b &= bits - 1
+    return _rp_wrap_int(a << b, bits, signed)
+
+
+def _rp_shr(a, b, bits, signed, loc=None):
+    if b < 0 or b >= bits:
+        if _RP_OVERFLOW:
+            _rp_panic("attempt to shift right with overflow", loc)
+        b &= bits - 1
+    if signed:
+        return a >> b
+    return (a & ((1 << bits) - 1)) >> b
+
+
+def _rp_idiv_w(a, b, bits, signed, loc=None):
+    if b == 0:
+        _rp_panic("attempt to divide by zero", loc)
+    lo, _hi = _rp_int_lims(bits, signed)
+    if signed and a == lo and b == -1:
+        _rp_panic("attempt to divide with overflow", loc)
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+
+def _rp_imod_w(a, b, bits, signed, loc=None):
+    if b == 0:
+        _rp_panic("attempt to calculate the remainder with a divisor of zero", loc)
+    lo, _hi = _rp_int_lims(bits, signed)
+    if signed and a == lo and b == -1:
+        _rp_panic("attempt to calculate the remainder with overflow", loc)
+    return a - _rp_idiv_w(a, b, bits, signed, loc) * b
+
+
+def _rp_checked_int(a, b, bits, signed, op):
+    lo, hi = _rp_int_lims(bits, signed)
+    if op == "add":
+        r = a + b
+    elif op == "sub":
+        r = a - b
+    elif op == "mul":
+        r = a * b
+    elif op == "div":
+        if b == 0:
+            return None
+        if signed and a == lo and b == -1:
+            return None
+        q = abs(a) // abs(b)
+        r = -q if (a < 0) != (b < 0) else q
+    elif op == "rem":
+        if b == 0:
+            return None
+        if signed and a == lo and b == -1:
+            return None
+        q = abs(a) // abs(b)
+        q = -q if (a < 0) != (b < 0) else q
+        r = a - q * b
+    elif op == "neg":
+        r = -a
+    else:
+        r = 0
+    if r < lo or r > hi:
+        return None
+    return _RpSome(r)
+
+
+def _rp_overflowing_int(a, b, bits, signed, op):
+    lo, hi = _rp_int_lims(bits, signed)
+    if op == "add":
+        r = a + b
+    elif op == "sub":
+        r = a - b
+    elif op == "mul":
+        r = a * b
+    elif op == "div":
+        if b == 0:
+            _rp_panic("attempt to divide by zero", None)
+        if signed and a == lo and b == -1:
+            return (lo, True)
+        q = abs(a) // abs(b)
+        r = -q if (a < 0) != (b < 0) else q
+        return (r, False)
+    elif op == "rem":
+        if b == 0:
+            _rp_panic("attempt to calculate the remainder with a divisor of zero", None)
+        if signed and a == lo and b == -1:
+            return (0, True)
+        q = abs(a) // abs(b)
+        q = -q if (a < 0) != (b < 0) else q
+        return (a - q * b, False)
+    elif op == "neg":
+        r = -a
+    else:
+        r = 0
+    return (_rp_wrap_int(r, bits, signed), r < lo or r > hi)
+
+
+def _rp_saturating_int(a, b, bits, signed, op):
+    if op == "add":
+        r = a + b
+    elif op == "sub":
+        r = a - b
+    elif op == "mul":
+        r = a * b
+    elif op == "neg":
+        r = -a
+    else:
+        r = 0
+    return _rp_sat_int(r, bits, signed)
+
+
+def _rp_f32(x):
+    # Round a Python float (f64) to IEEE-754 single precision.
+    try:
+        return _rp_struct.unpack("f", _rp_struct.pack("f", float(x)))[0]
+    except (OverflowError, ValueError):
+        return float("inf") if x > 0 else float("-inf")
+
+
+def _rp_u32_to_char(v):
+    if v < 0 or v > 0x10FFFF or (0xD800 <= v <= 0xDFFF):
+        _rp_panic("invalid unicode scalar value", None)
+    return _RpChar(chr(v))
+
+
 def _rp_iadd(a, b, loc=None):
     r = a + b
     if not _RP_OVERFLOW:
@@ -355,14 +553,16 @@ def _rp_ineg(a, loc=None):
     return r
 
 
-def _rp_f2i(x):
+def _rp_f2i(x, bits=64, signed=True):
     # Rust's float-to-int `as` cast: truncate toward zero, saturating, NaN -> 0.
     if x != x:
         return 0
-    if x >= float(1 << 63):
-        return (1 << 63) - 1
-    if x <= -float(1 << 63):
-        return -(1 << 63)
+    lo, hi = _rp_int_lims(bits, signed)
+    upper = float(1 << bits) if not signed else float(1 << (bits - 1))
+    if x >= upper:
+        return hi
+    if x <= float(lo):
+        return lo
     return int(x)
 
 

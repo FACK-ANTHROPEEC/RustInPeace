@@ -639,7 +639,7 @@ class TestWave13NumericHelpers(unittest.TestCase):
 
     def test_cast_i64_as_char_rejected_u8_allowed(self):
         errs_bad = self._check("fn main() { let x: i64 = 65; let _c = x as char; }")
-        self.assertTrue(any(c == "E0605" for c, _ in errs_bad), errs_bad)
+        self.assertTrue(any(c == "E0604" for c, _ in errs_bad), errs_bad)
         errs_ok = self._check("fn main() { let x: u8 = 65; let _c: char = x as char; }")
         self.assertEqual(errs_ok, [])
 

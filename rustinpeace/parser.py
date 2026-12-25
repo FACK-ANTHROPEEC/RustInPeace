@@ -939,7 +939,13 @@ class Parser:
     def parse_expr(self, allow_struct=True):
         return self.parse_assign(allow_struct)
 
-    COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%"}
+    COMPOUND_OPS = {"+=": "+", "-=": "-", "*=": "*", "/=": "/", "%=": "%",
+                    "&=": "&", "|=": "|", "^=": "^", "<<=": "<<"}
+
+    def _adjacent(self, k=0):
+        """True if token i+k and token i+k+1 touch with no gap (for `>>` / `>>=`)."""
+        a, b = self.peek(k), self.peek(k + 1)
+        return (a.file == b.file and a.end_line == b.line and a.end_col == b.col)
 
     def parse_assign(self, allow_struct):
         left = self.parse_range(allow_struct)
@@ -947,6 +953,11 @@ class Parser:
             op = self.COMPOUND_OPS[self.eat().kind]
             right = self.parse_assign(allow_struct)
             return A.Assign(left, right, span=left.span, op=op)
+        if self.at(">") and self.peek(1).kind == ">=" and self._adjacent():
+            self.eat(">")
+            self.eat(">=")
+            right = self.parse_assign(allow_struct)
+            return A.Assign(left, right, span=left.span, op=">>")
         if self.at("="):
             self.eat("=")
             right = self.parse_assign(allow_struct)
@@ -1001,12 +1012,51 @@ class Parser:
         return e
 
     def parse_cmp(self, allow_struct):
-        e = self.parse_add(allow_struct)
+        e = self.parse_bitor(allow_struct)
         if self.peek().kind in ("==", "!=", "<", ">", "<=", ">="):
             op = self.eat().kind
-            r = self.parse_add(allow_struct)
+            r = self.parse_bitor(allow_struct)
             e = A.Binary(op, e, r, span=e.span)
         return e
+
+    def parse_bitor(self, allow_struct):
+        e = self.parse_bitxor(allow_struct)
+        while self.at("|"):
+            self.eat("|")
+            r = self.parse_bitxor(allow_struct)
+            e = A.Binary("|", e, r, span=e.span)
+        return e
+
+    def parse_bitxor(self, allow_struct):
+        e = self.parse_bitand(allow_struct)
+        while self.at("^"):
+            self.eat("^")
+            r = self.parse_bitand(allow_struct)
+            e = A.Binary("^", e, r, span=e.span)
+        return e
+
+    def parse_bitand(self, allow_struct):
+        e = self.parse_shift(allow_struct)
+        while self.at("&") and not self.at("&&"):
+            self.eat("&")
+            r = self.parse_shift(allow_struct)
+            e = A.Binary("&", e, r, span=e.span)
+        return e
+
+    def parse_shift(self, allow_struct):
+        e = self.parse_add(allow_struct)
+        while True:
+            if self.at("<<"):
+                self.eat("<<")
+                r = self.parse_add(allow_struct)
+                e = A.Binary("<<", e, r, span=e.span)
+            elif self.at(">") and self.peek(1).kind == ">" and self._adjacent():
+                self.eat(">")
+                self.eat(">")
+                r = self.parse_add(allow_struct)
+                e = A.Binary(">>", e, r, span=e.span)
+            else:
+                return e
 
     def parse_add(self, allow_struct):
         e = self.parse_mul(allow_struct)

@@ -747,6 +747,13 @@ Good:
         println!("{}", helper());
     }
 """,
+    "E0604": """\
+error[E0604]: only `u8` can be cast as `char`
+
+Integer-to-character `as` casts are only defined for `u8`, which maps the byte
+value to the Unicode scalar value with the same code point. Use
+`char::from_u32` for a checked conversion from a wider integer.
+""",
     "E0605": """\
 error[E0605]: non-primitive cast
 

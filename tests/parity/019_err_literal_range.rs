@@ -1,0 +1,5 @@
+//@ error: *
+fn main() {
+    let x: u8 = 300;
+    println!("{}", x);
+}

@@ -3,9 +3,9 @@ adapters, macros, match/if/try and assignment."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    Var, array_parts, base, compat, fn_type_parts, is_float, is_fn_type, is_infer_var, is_int,
-    is_numeric, is_tuple, mentions_typevar, parse_format, slice_elem, split_args, subst_type,
-    tuple_elems, type_head, unknown,
+    Var, array_parts, base, compat, fn_type_parts, int_spec, is_float, is_fn_type, is_infer_var,
+    is_int, is_numeric, is_tuple, mentions_typevar, parse_format, slice_elem, split_args,
+    subst_type, tuple_elems, type_head, unknown,
 )
 from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic
 
@@ -25,20 +25,9 @@ class ExprMixin:
                 self.check_return_borrow(e.expr, e.span)
             return "!"
         if isinstance(e, A.IntLit):
-            suf = getattr(e, "suffix", "")
-            if suf and is_int(suf):
-                return suf
-            if hint is not None:
-                hb = base(hint)
-                if is_int(hb):
-                    return hb
-            if not (-(1 << 63) <= e.value <= (1 << 63) - 1):
-                raise CompileError(
-                    "literal out of range for `i64`", span=e.span,
-                    labels=[Label(e.span, "this integer literal is too large for `i64`", True)],
-                    note="the `i64` range is -9223372036854775808..=9223372036854775807",
-                    help="this compiler defaults unsuffixed integer literals to `i64`; pick a smaller number")
-            return "i64"
+            ty = self._int_lit_type(e, hint)
+            self._check_int_range(e.value, ty, e.span)
+            return ty
         if isinstance(e, A.FloatLit):
             suf = getattr(e, "suffix", "")
             if suf and is_float(suf):
@@ -113,6 +102,34 @@ class ExprMixin:
             rng_elem = st if (st and is_int(st) and (not isinstance(e.start, A.IntLit) or et is None)) else (et or "i64")
             return f"Iter<{rng_elem}>"
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
+
+    DEFAULT_INT = "i64"
+
+    def _int_lit_type(self, e, hint):
+        suf = getattr(e, "suffix", "")
+        if suf and is_int(suf):
+            return suf
+        if hint is not None:
+            hb = base(hint)
+            if is_int(hb):
+                return hb
+        return self.DEFAULT_INT
+
+    def _check_int_range(self, value, ty, span):
+        spec = int_spec(ty)
+        if spec is None:
+            return
+        bits, signed = spec
+        if signed:
+            lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+        else:
+            lo, hi = 0, (1 << bits) - 1
+        if value < lo or value > hi:
+            raise CompileError(
+                f"literal out of range for `{ty}`", span=span,
+                labels=[Label(span, f"this integer literal is too large for `{ty}`", True)],
+                note=f"the `{ty}` range is {lo}..={hi}",
+                help=f"consider using a wider integer type or a suffix such as `{value}{ty}`")
 
     def _check_ident(self, e, hint=None):
         var = self.lookup(e.name)
@@ -190,15 +207,29 @@ class ExprMixin:
     def _check_unary(self, e, hint=None):
         op = e.op
         if op == "-":
+            if isinstance(e.expr, A.IntLit) and (
+                    not getattr(e.expr, "suffix", "") or is_int(e.expr.suffix)):
+                ty = self._int_lit_type(e.expr, hint)
+                self._check_int_range(-e.expr.value, ty, e.span)
+                e.expr.ty = ty
+                return ty
             t = base(self.check_expr(e.expr, hint=hint))
             if not is_numeric(t):
                 self.type_mismatch("i64", t, e.expr.span)
+            if is_int(t):
+                bits, signed = int_spec(t)
+                lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+                v = getattr(e.expr, "value", None) if isinstance(e.expr, A.IntLit) else None
+                if v is not None and not (lo <= -v <= hi):
+                    raise CompileError(
+                        f"literal out of range for `{t}`", span=e.span,
+                        labels=[Label(e.span, f"this integer literal is too large for `{t}`", True)])
             return t
         if op == "!":
             t = base(self.check_expr(e.expr))
-            if t != "bool":
+            if t != "bool" and not is_int(t):
                 self.type_mismatch("bool", t, e.expr.span)
-            return "bool"
+            return t
         if op == "*":
             t = self.check_expr(e.expr)
             if is_ref(t):
@@ -263,6 +294,11 @@ class ExprMixin:
             ok = is_numeric(src) or src in ("bool", "char")
         elif dst == "char":
             ok = src in ("char", "u8")
+            if not ok:
+                raise CompileError(
+                    f"only `u8` can be cast as `char`, not `{src}`", code="E0604", span=e.span,
+                    labels=[Label(e.span, "invalid cast", True)],
+                    help="consider using `char::from_u32` instead")
         if not ok:
             raise CompileError(
                 f"cannot cast `{src}` as `{dst}`", code="E0605", span=e.span,
@@ -273,6 +309,22 @@ class ExprMixin:
 
     def _check_binary(self, e):
         op = e.op
+        if op in ("<<", ">>"):
+            lt = base(self.check_expr(e.left))
+            rt = base(self.check_expr(e.right))
+            if not (is_int(lt) and is_int(rt)):
+                raise CompileError(
+                    f"no implementation for `{lt} {op} {rt}`", code="E0369", span=e.span,
+                    labels=[Label(e.span, "cannot shift this type", True)])
+            if isinstance(e.right, A.IntLit):
+                bits, _signed = int_spec(lt)
+                amt = e.right.value
+                if amt < 0 or amt >= bits:
+                    raise CompileError(
+                        "this arithmetic operation will overflow", span=e.right.span,
+                        labels=[Label(e.span, f"attempt to shift {'left' if op == '<<' else 'right'} "
+                                             f"by `{amt}_{rt}`, which would overflow", True)])
+            return lt
         lt = base(self.check_expr(e.left))
         r_hint = lt if is_numeric(lt) else None
         rt = base(self.check_expr(e.right, hint=r_hint))
@@ -305,6 +357,25 @@ class ExprMixin:
                     labels=[Label(e.left.span, f"`{lt}` is an unconstrained type parameter here", True)],
                     note="this compiler only knows the builtin bounds `Copy`, `Clone`, `PartialOrd`, `Ord` and `Eq`")
             if lt == rt and is_numeric(lt):
+                if (is_int(lt) and isinstance(e.left, A.IntLit)
+                        and isinstance(e.right, A.IntLit)):
+                    bits, signed = int_spec(lt)
+                    if signed:
+                        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+                    else:
+                        lo, hi = 0, (1 << bits) - 1
+                    a, b = e.left.value, e.right.value
+                    val = None
+                    if op == "+":
+                        val = a + b
+                    elif op == "-":
+                        val = a - b
+                    elif op == "*":
+                        val = a * b
+                    if val is not None and not (lo <= val <= hi):
+                        raise CompileError(
+                            "this arithmetic operation will overflow", span=e.span,
+                            labels=[Label(e.span, f"this arithmetic operation on `{lt}` will overflow", True)])
                 return lt
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("==", "!="):
@@ -323,6 +394,10 @@ class ExprMixin:
                     code="E0369", span=e.span,
                     labels=[Label(e.left.span, f"`{lt}` is not known to be ordered here", True)],
                     help=f"consider adding a bound: `{lt}: PartialOrd`")
+            self.type_mismatch(lt, rt, e.right.span)
+        if op in ("&", "|", "^"):
+            if lt == rt and (lt == "bool" or is_int(lt)):
+                return lt
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("&&", "||"):
             if lt != "bool":
@@ -1178,6 +1253,17 @@ class ExprMixin:
         ):
             lt = rt
             e.place.ty = rt
+        if e.op in ("<<", ">>"):
+            if not (is_int(lt) and is_int(rt)):
+                raise CompileError(
+                    f"no implementation for `{lt} {e.op}= {rt}`", code="E0369", span=value.span)
+            self.move_if_needed(value)
+            return vt
+        if e.op in ("&", "|", "^"):
+            if not (lt == rt and (lt == "bool" or is_int(lt))):
+                self.type_mismatch(lt, rt, value.span)
+            self.move_if_needed(value)
+            return vt
         if not ((e.op == "+" and lt in ("String", "str") and rt in ("String", "str"))
                 or (lt == rt and is_numeric(lt))):
             self.type_mismatch(lt, rt, value.span)

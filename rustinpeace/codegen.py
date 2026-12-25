@@ -60,6 +60,31 @@ def is_scalar_mut_ref(t):
     return is_mut_ref(t) and base(t) in _SCALAR_PRIMS
 
 
+def _int_code(ty):
+    bits, signed = _INT_SPEC.get(ty, (64, True))
+    return bits, ("True" if signed else "False")
+
+
+def _int_op_expr(op, old, rhs, ty, loc):
+    """Width-aware integer arithmetic expression for `old <op> rhs`."""
+    bits, sg = _int_code(ty)
+    if op == "+":
+        return f"_rp_iadd_w({old}, {rhs}, {bits}, {sg}, {loc})"
+    if op == "-":
+        return f"_rp_isub_w({old}, {rhs}, {bits}, {sg}, {loc})"
+    if op == "*":
+        return f"_rp_imul_w({old}, {rhs}, {bits}, {sg}, {loc})"
+    if op == "/":
+        return f"_rp_idiv_w({old}, {rhs}, {bits}, {sg}, {loc})"
+    if op == "%":
+        return f"_rp_imod_w({old}, {rhs}, {bits}, {sg}, {loc})"
+    if op == "<<":
+        return f"_rp_shl({old}, {rhs}, {bits}, {sg}, {loc})"
+    if op == ">>":
+        return f"_rp_shr({old}, {rhs}, {bits}, {sg}, {loc})"
+    return f"({old} {op} {rhs})"
+
+
 class CodeGen:
     def __init__(self, program, filename="<source>", hir=None):
         self.program = program
@@ -566,9 +591,7 @@ class CodeGen:
                 rhs = self.gen_expr(e.value)
                 lt = base(getattr(e.place, "ty", ""))
                 if lt in _INT_SPEC:
-                    helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
-                              "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
-                    val = f"{helper}({old}, {rhs}, {self.loc(e)})"
+                    val = _int_op_expr(e.op, old, rhs, lt, self.loc(e))
                 elif lt in _FLOAT_PRIMS and e.op in ("/", "%"):
                     helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
                     val = f"{helper}({old}, {rhs})"
@@ -580,9 +603,7 @@ class CodeGen:
             rhs = self.gen_expr(e.value)
             lt = base(getattr(e.place, "ty", ""))
             if lt in _INT_SPEC:
-                helper = {"+": "_rp_iadd", "-": "_rp_isub", "*": "_rp_imul",
-                          "/": "_rp_idiv", "%": "_rp_imod"}[e.op]
-                val = f"{helper}({old}, {rhs}, {self.loc(e)})"
+                val = _int_op_expr(e.op, old, rhs, lt, self.loc(e))
             elif lt in _FLOAT_PRIMS and e.op in ("/", "%"):
                 helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
                 val = f"{helper}({old}, {rhs})"
@@ -935,11 +956,16 @@ class CodeGen:
         if isinstance(e, A.Unary):
             inner = self.gen_expr(e.expr)
             if e.op == "-":
-                if (base(getattr(e.expr, "ty", "")) in _INT_SPEC
-                        and not isinstance(e.expr, A.IntLit)):
-                    return f"_rp_ineg({inner}, {self.loc(e)})"
+                ety = base(getattr(e.expr, "ty", ""))
+                if ety in _INT_SPEC and not isinstance(e.expr, A.IntLit):
+                    bits, sg = _int_code(ety)
+                    return f"_rp_ineg_w({inner}, {bits}, {sg}, {self.loc(e)})"
                 return f"(-{inner})"
             if e.op == "!":
+                ety = base(getattr(e.expr, "ty", ""))
+                if ety in _INT_SPEC:
+                    bits, sg = _int_code(ety)
+                    return f"_rp_inot_w({inner}, {bits}, {sg})"
                 return f"(not {inner})"
             if e.op == "&mut":
                 if isinstance(e.expr, A.Ident):
@@ -1087,24 +1113,25 @@ class CodeGen:
         inner = self.gen_expr(e.expr)
         if dst in _INT_SPEC:
             bits, signed = _INT_SPEC[dst]
+            sg = "True" if signed else "False"
             if src in _FLOAT_PRIMS:
-                val = f"_rp_f2i({inner})"
-            elif src == "bool":
+                return f"_rp_f2i({inner}, {bits}, {sg})"
+            if src == "bool":
                 val = f"(1 if {inner} else 0)"
             elif src == "char":
                 val = f"ord({inner})"
             else:
                 val = inner
-            if (bits, signed) != (64, True):
-                return f"_rp_wrap_int({val}, {bits}, {'True' if signed else 'False'})"
-            return val
-        if dst in _FLOAT_PRIMS:
+            return f"_rp_wrap_int({val}, {bits}, {sg})"
+        if dst == "f32":
+            return f"_rp_f32(float({inner}))"
+        if dst == "f64":
             if src in _INT_SPEC:
                 return f"float({inner})"
             return inner
         if dst == "char":
             if src in _INT_SPEC:
-                return f"_RpChar(chr(int({inner})))"
+                return f"_rp_u32_to_char(int({inner}))"
             return inner
         return inner
 
@@ -1118,17 +1145,8 @@ class CodeGen:
             return f"({left} or {right})"
         lt = base(getattr(e.left, "ty", ""))
         if lt in _INT_SPEC:
-            loc = self.loc(e)
-            if op == "+":
-                return f"_rp_iadd({left}, {right}, {loc})"
-            if op == "-":
-                return f"_rp_isub({left}, {right}, {loc})"
-            if op == "*":
-                return f"_rp_imul({left}, {right}, {loc})"
-            if op == "/":
-                return f"_rp_idiv({left}, {right}, {loc})"
-            if op == "%":
-                return f"_rp_imod({left}, {right}, {loc})"
+            if op in ("+", "-", "*", "/", "%", "<<", ">>"):
+                return _int_op_expr(op, left, right, lt, self.loc(e))
         if lt in _FLOAT_PRIMS:
             if op == "/":
                 return f"_rp_fdiv({left}, {right})"
@@ -1390,10 +1408,30 @@ class CodeGen:
             op = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}[name]
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
             return f"_rp_wrap_int(({rcv()}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
-        if name in ("saturating_add", "saturating_sub"):
-            op = "+" if name == "saturating_add" else "-"
+        if name in ("saturating_add", "saturating_sub", "saturating_mul", "saturating_neg"):
+            fam = name.split("_", 1)[1]
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
-            return f"_rp_sat_int(({rcv()}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
+            sg = "True" if signed else "False"
+            if fam == "neg":
+                return f"_rp_saturating_int({rcv()}, 0, {bits}, {sg}, 'neg')"
+            return f"_rp_saturating_int({rcv()}, {args}, {bits}, {sg}, '{fam}')"
+        if name.startswith("checked_") and name.split("_", 1)[1] in ("add", "sub", "mul", "div", "rem", "neg"):
+            fam = name.split("_", 1)[1]
+            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            sg = "True" if signed else "False"
+            if fam == "neg":
+                return f"_rp_checked_int({rcv()}, 0, {bits}, {sg}, 'neg')"
+            return f"_rp_checked_int({rcv()}, {args}, {bits}, {sg}, '{fam}')"
+        if name.startswith("overflowing_") and name.split("_", 1)[1] in ("add", "sub", "mul", "div", "rem", "neg"):
+            fam = name.split("_", 1)[1]
+            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            sg = "True" if signed else "False"
+            if fam == "neg":
+                return f"_rp_overflowing_int({rcv()}, 0, {bits}, {sg}, 'neg')"
+            return f"_rp_overflowing_int({rcv()}, {args}, {bits}, {sg}, '{fam}')"
+        if name == "wrapping_neg":
+            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            return f"_rp_wrap_int(-({rcv()}), {bits}, {'True' if signed else 'False'})"
         if name == "nth":
             return f"_rp_nth({rcv()}, {args}, {self.loc(e)})"
         if name == "next":

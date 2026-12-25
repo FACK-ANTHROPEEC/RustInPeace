@@ -1220,13 +1220,38 @@ class CallMixin:
                 e.call_kind = "builtin"
                 return rt
             if name in ("min", "max", "wrapping_add", "wrapping_sub",
-                        "wrapping_mul", "saturating_add", "saturating_sub"):
+                        "wrapping_mul", "saturating_add", "saturating_sub",
+                        "saturating_mul"):
                 self._arity(1, args, e, f"method `{name}`")
                 it = base(self.check_expr(args[0], hint=rt))
                 if it != rt:
                     self.type_mismatch(rt, it, args[0].span)
                 e.call_kind = "builtin"
                 return rt
+            if name in ("checked_add", "checked_sub", "checked_mul", "checked_div",
+                        "checked_rem"):
+                self._arity(1, args, e, f"method `{name}`")
+                it = base(self.check_expr(args[0], hint=rt))
+                if it != rt:
+                    self.type_mismatch(rt, it, args[0].span)
+                e.call_kind = "builtin"
+                return f"Option<{rt}>"
+            if name in ("overflowing_add", "overflowing_sub", "overflowing_mul",
+                        "overflowing_div", "overflowing_rem"):
+                self._arity(1, args, e, f"method `{name}`")
+                it = base(self.check_expr(args[0], hint=rt))
+                if it != rt:
+                    self.type_mismatch(rt, it, args[0].span)
+                e.call_kind = "builtin"
+                return f"({rt},bool)"
+            if name in ("checked_neg", "wrapping_neg", "saturating_neg"):
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return f"Option<{rt}>" if name == "checked_neg" else rt
+            if name == "overflowing_neg":
+                self._arity(0, args, e, f"method `{name}`")
+                e.call_kind = "builtin"
+                return f"({rt},bool)"
             if name == "pow":
                 self._arity(1, args, e, "method `pow`")
                 it = base(self.check_expr(args[0]))

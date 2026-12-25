@@ -43,8 +43,8 @@ KEYWORDS = {
 
 # longest first
 MULTI = ["..=", "->", "=>", "::", "..", "==", "!=", "<=", ">=", "&&", "||",
-         "+=", "-=", "*=", "/=", "%="]
-SINGLE = set("(){}[],;:+-*/%=<>!&.|?@#")
+         "+=", "-=", "*=", "/=", "%=", "<<=", "<<", "&=", "|=", "^="]
+SINGLE = set("(){}[],;:+-*/%=<>!&.|?@#^")
 
 _ESCAPES = {
     "n": "\n", "t": "\t", "r": "\r", "\\": "\\",
@@ -197,6 +197,29 @@ class _Scanner:
 
     def _lex_number(self, sl, sc):
         src, n, j = self.src, self.n, self.i
+        if (j + 1 < n and src[j] == "0" and src[j + 1] in "xXoObB"):
+            base = {"x": 16, "o": 8, "b": 2, "X": 16, "O": 8, "B": 2}[src[j + 1]]
+            digits = "0123456789abcdefABCDEF" if base == 16 else (
+                "01234567" if base == 8 else "01")
+            k = j + 2
+            while k < n and (src[k] in digits or src[k] == "_"):
+                k += 1
+            end = k
+            if k < n and src[k].isalpha():
+                while k < n and (src[k].isalnum() or src[k] == "_"):
+                    k += 1
+                suf = src[end:k]
+                if suf in _INT_SUFFIXES or suf in _FLOAT_SUFFIXES:
+                    end = k
+            text = src[j:end]
+            clean = text.replace("_", "")
+            for suf in _ALL_SUFFIXES:
+                if clean.endswith(suf):
+                    clean = clean[:-len(suf)]
+                    break
+            self._advance(end - j)
+            self._emit("INT", text, int(clean[2:], base), sl, sc)
+            return
         while j < n and (src[j].isdigit() or src[j] == "_"):
             j += 1
         is_float = False
