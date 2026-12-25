@@ -103,12 +103,25 @@ class CallMixin:
                 cvar, name, callee, args, e, ptys, rty, check_moved=True)
         if name in ("Some", "Ok", "Err"):
             self._arity(1, args, e, "this function")
-            t = self.check_expr(args[0])
+            arg_hint = None
+            if hint is not None:
+                hb = base(hint)
+                if name == "Some":
+                    cand = unwrap_generic(hb, "Option")
+                    if cand is not None and cand != "?":
+                        arg_hint = cand
+                else:
+                    hparts = unwrap_generic_args(hb, "Result")
+                    if hparts and len(hparts) == 2:
+                        cand = hparts[0] if name == "Ok" else hparts[1]
+                        if cand and cand != "?":
+                            arg_hint = cand
+            t = self.check_expr(args[0], hint=arg_hint)
             self.move_if_needed(args[0])
             e.call_kind = name.lower()
             if name == "Some":
-                return f"Option<{t}>"
-            return f"Result<{t},?>" if name == "Ok" else f"Result<?,{t}>"
+                return f"Option<{base(t)}>"
+            return f"Result<{base(t)},?>" if name == "Ok" else f"Result<?,{base(t)}>"
         if name in self.structs and getattr(self, "tuple_structs", {}).get(name):
             fields = self.structs[name]
             self._arity(len(fields), args, e, f"tuple struct `{name}`")
@@ -143,7 +156,7 @@ class CallMixin:
         if parts and parts[0] in self.uses:
             self.used_imports.add(parts[0])
             full = tuple(self.uses[parts[0]]) + tuple(parts[1:])
-        std_res = self._check_std_path_call(full, parts, args, e)
+        std_res = self._check_std_path_call(full, parts, args, e, hint=hint)
         if std_res is not None:
             return std_res
         if len(parts) == 2 and parts[0] in self.enums and parts[1] in self.enums[parts[0]]:
@@ -158,7 +171,7 @@ class CallMixin:
             f"cannot find function `{'::'.join(parts)}` in this scope",
             code="E0425", span=callee.span)
 
-    def _check_std_path_call(self, full, parts, args, e):
+    def _check_std_path_call(self, full, parts, args, e, hint=None):
         if full == ("std", "fs", "File", "open"):
             self._arity(1, args, e, "function `File::open`")
             t = base(self.check_expr(args[0]))
@@ -228,10 +241,15 @@ class CallMixin:
         if parts == ["std", "mem", "replace"]:
             return self._check_mem_replace_call(args, e)
         if parts == ["Vec", "from"]:
-            return self._check_vec_from_call(args, e)
+            return self._check_vec_from_call(args, e, hint=hint)
         if full in (("Box", "new"), ("std", "boxed", "Box", "new")):
             self._arity(1, args, e, "function `Box::new`")
-            t = self.check_expr(args[0])
+            if isinstance(args[0], A.IntLit) and not getattr(args[0], "suffix", ""):
+                iv = self.fresh_infer()
+                args[0].ty = iv
+                t = iv
+            else:
+                t = self.check_expr(args[0])
             self.move_if_needed(args[0])
             e.call_kind = "box_new"
             return f"Box<{base(t)}>"
@@ -251,7 +269,12 @@ class CallMixin:
             return "String"
         if full in (("iter", "once"), ("std", "iter", "once")):
             self._arity(1, args, e, "function `std::iter::once`")
-            t = self.check_expr(args[0])
+            if isinstance(args[0], A.IntLit) and not getattr(args[0], "suffix", ""):
+                iv = self.fresh_infer()
+                args[0].ty = iv
+                t = iv
+            else:
+                t = self.check_expr(args[0])
             self.move_if_needed(args[0])
             e.call_kind = "iter_once"
             return f"Once<{base(t)}>"
@@ -314,9 +337,10 @@ class CallMixin:
         e.call_kind = "mem_replace"
         return dst
 
-    def _check_vec_from_call(self, args, e):
+    def _check_vec_from_call(self, args, e, hint=None):
         self._arity(1, args, e, "function `Vec::from`")
-        t = self.resolve_ty(base(self.check_expr(args[0])))
+        arg_hint = base(hint) if (hint is not None and unwrap_generic(base(hint), "Vec") is not None) else None
+        t = self.resolve_ty(base(self.check_expr(args[0], hint=arg_hint)))
         ap = array_parts(t)
         se = slice_elem(t)
         if unwrap_generic(t, "Vec") is not None:
@@ -344,17 +368,20 @@ class CallMixin:
         decl_tps = self.enum_tparams.get(en) or []
         tnames = [tp.name for tp in decl_tps]
         tmap = {}
+        if tnames and hint is not None:
+            hh, hargs = type_head(base(hint))
+            if hh == en and hargs is not None and len(hargs) == len(tnames):
+                self.unify(en + "<" + ",".join(tnames) + ">", base(hint),
+                           tmap, tnames, e.span)
         for ft, a in zip(fts, args):
-            hint_f = ft if not mentions_typevar(ft, tnames) else None
+            if mentions_typevar(ft, tnames) and all(n in tmap for n in tnames):
+                hint_f = subst_type(ft, tmap)
+            else:
+                hint_f = ft if not mentions_typevar(ft, tnames) else None
             t = self.check_expr(a, hint=hint_f)
             self.unify(ft, t, tmap, tnames, a.span)
             self.move_if_needed(a)
         if tnames:
-            if hint is not None and any(n not in tmap for n in tnames):
-                hh, hargs = type_head(base(hint))
-                if hh == en and hargs is not None and len(hargs) == len(tnames):
-                    self.unify(en + "<" + ",".join(tnames) + ">", base(hint),
-                               tmap, tnames, e.span)
             missing = [n for n in tnames if n not in tmap]
             if missing:
                 if any(
@@ -537,9 +564,83 @@ class CallMixin:
         finally:
             del self.borrows[marker:]
 
+    def _collect_elem_hint(self, hint):
+        """Element type an iterator must yield to `collect()` into `hint`."""
+        hb = base(hint)
+        head, args = type_head(hb)
+        if head in ("Vec", "HashSet") and args is not None and len(args) == 1:
+            return args[0]
+        if head in ("HashMap", "BTreeMap") and args is not None and len(args) == 2:
+            return f"({args[0]},{args[1]})"
+        if hb in ("String", "str"):
+            return "char"
+        return None
+
+    def _peek_map_input(self, arg, out_ty):
+        """Static guess of the element type flowing into `.map(arg)` when the
+        map's result element type `out_ty` is already known."""
+        if isinstance(arg, A.Closure):
+            if len(arg.params) != 1:
+                return None
+            p = arg.params[0]
+            if p.ty is not None:
+                return self.norm_type(p.ty)
+            body = arg.body
+            if isinstance(body, A.BlockExpr) and len(body.block.stmts) == 0 and body.block.tail is not None:
+                body = body.block.tail
+            if isinstance(body, A.Ident):
+                if p.pat is None and body.name == p.name:
+                    return out_ty
+                # |&x| x : the reference pattern binds `x` to the element itself
+                # in this checker's iterator model, so the input element is out_ty.
+                pat = p.pat
+                if getattr(pat, "sub", None) is not None:
+                    sub = pat.sub
+                    if getattr(sub, "name", None) == body.name:
+                        return out_ty
+            return None
+        if isinstance(arg, A.Ident):
+            nm = arg.name
+            if nm == "Some":
+                inner = unwrap_generic(base(out_ty), "Option")
+                return inner if inner not in (None, "?") else None
+            if nm in self.fns:
+                fn = self.fns[nm]
+                if len(fn.params) == 1 and not fn.tparams:
+                    return fn.params[0].ty
+            if nm in getattr(self, "tuple_structs", {}) and nm in self.structs:
+                fields = self.structs[nm]
+                if len(fields) == 1:
+                    return fields[0][1]
+        if isinstance(arg, A.Path) and len(arg.parts) == 2 and arg.parts[0] in self.enums:
+            en, vn = arg.parts
+            variants = self.enums.get(en) or {}
+            payload = variants.get(vn)
+            decl_tps = self.enum_tparams.get(en) or []
+            if payload is not None and len(payload) == 1 and not decl_tps:
+                return payload[0]
+            if payload is not None and len(payload) == 1 and decl_tps and len(decl_tps) == 1:
+                inner = unwrap_generic(base(out_ty), en)
+                if inner not in (None, "?"):
+                    return subst_type(payload[0], {decl_tps[0].name: inner})
+        return None
+
     def _check_method_inner(self, e, hint=None):
         recv, name, args = e.recv, e.name, e.args
         recv_hint = hint if (hint is not None and name in ("unwrap_or", "unwrap_or_else", "unwrap", "expect")) else None
+        if hint is not None:
+            hb = base(hint)
+            he = _iter_elem_type(hb)
+            if name == "collect":
+                ce = self._collect_elem_hint(hb)
+                if ce is not None and ce != "?":
+                    recv_hint = f"Iter<{ce}>"
+            elif name == "map" and he is not None and len(args) == 1:
+                in_hint = self._peek_map_input(args[0], he)
+                if in_hint is not None and in_hint != "?":
+                    recv_hint = f"Iter<{in_hint}>"
+            elif name in ("iter", "iter_mut", "into_iter") and he is not None:
+                recv_hint = f"Vec<{he}>"
         rt = strip_all_refs(base(self.check_expr(recv, hint=recv_hint)))
         head, rargs = type_head(rt)
 
@@ -709,7 +810,7 @@ class CallMixin:
         if name == "push":
             self._arity(1, args, e, "method `push`")
             self.require_mut_borrow(recv)
-            t = self.resolve_ty(self.check_expr(args[0]))
+            t = self.resolve_ty(self.check_expr(args[0], hint=elem))
             rel = self.resolve_ty(elem)
             int_lit_vars = getattr(self, "int_lit_vars", None) or set()
             if (

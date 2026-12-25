@@ -311,7 +311,7 @@ class StmtMixin:
         else:
             t = self.resolve_ty(norm_unknown(t, hint))
             thead, targs = type_head(t)
-            defer_infer = targs is not None and thead in ("Vec", "HashMap", "BTreeMap", "HashSet")
+            defer_infer = targs is not None and thead in ("Vec", "HashMap", "BTreeMap", "HashSet", "Iter", "Once", "Box")
             if unknown(t) and not defer_infer:
                 shown = s.name if s.pat is None else "(..)"
                 raise CompileError(

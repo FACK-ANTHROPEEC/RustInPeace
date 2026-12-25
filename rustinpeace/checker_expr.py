@@ -62,7 +62,7 @@ class ExprMixin:
         if isinstance(e, A.Index):
             return self._check_index(e)
         if isinstance(e, A.Macro):
-            return self._check_macro(e)
+            return self._check_macro(e, hint=hint)
         if isinstance(e, A.WriteMacro):
             return self._check_write_macro(e)
         if isinstance(e, A.StructLit):
@@ -70,7 +70,7 @@ class ExprMixin:
         if isinstance(e, A.IfExpr):
             return self._check_if(e, hint=hint)
         if isinstance(e, A.IfLetExpr):
-            return self._check_if_let(e)
+            return self._check_if_let(e, hint=hint)
         if isinstance(e, A.BlockExpr):
             return self.check_block(e.block, tail_hint=hint)
         if isinstance(e, A.TryExpr):
@@ -80,7 +80,7 @@ class ExprMixin:
         if isinstance(e, A.ArrayLit):
             return self._check_array(e, hint)
         if isinstance(e, A.MatchExpr):
-            return self._check_match(e)
+            return self._check_match(e, hint=hint)
         if isinstance(e, A.Closure):
             return self._check_closure(e, hint=hint)
         if isinstance(e, A.Assign):
@@ -99,11 +99,11 @@ class ExprMixin:
             end_unsuffixed = e.end is None or (isinstance(e.end, A.IntLit) and not getattr(e.end, "suffix", ""))
             if start_unsuffixed and end_unsuffixed and e.end is None:
                 return f"Iter<{self.fresh_infer()}>"
-            rng_elem = st if (st and is_int(st) and (not isinstance(e.start, A.IntLit) or et is None)) else (et or "i64")
+            rng_elem = st if (st and is_int(st) and (not isinstance(e.start, A.IntLit) or et is None)) else (et or self.DEFAULT_INT)
             return f"Iter<{rng_elem}>"
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
 
-    DEFAULT_INT = "i64"
+    DEFAULT_INT = "i32"
 
     def _int_lit_type(self, e, hint):
         suf = getattr(e, "suffix", "")
@@ -131,9 +131,21 @@ class ExprMixin:
                 note=f"the `{ty}` range is {lo}..={hi}",
                 help=f"consider using a wider integer type or a suffix such as `{value}{ty}`")
 
+    def _refine_lit_var_hint(self, name, hb):
+        """If `name` is an unconstrained int-literal variable and `hb` is a concrete
+        integer type, give the variable that type (Rust's integer inference)."""
+        iv = getattr(self, "int_lit_vars", None)
+        var = self.lookup(name)
+        if (iv and name in iv and var is not None and is_int(hb) and is_int(var.type)
+                and var.type != hb):
+            return self.refine_int_lit_var(name, hb)
+        return False
+
     def _check_ident(self, e, hint=None):
         var = self.lookup(e.name)
         if var is not None:
+            if hint is not None and self._refine_lit_var_hint(e.name, base(hint)):
+                var = self.lookup(e.name)
             var.used = True
             if var.moved and not self.unsafe_depth:
                 self.moved_use_error(e.name, var, e.span)
@@ -253,6 +265,9 @@ class ExprMixin:
                 if var is None:
                     raise CompileError(f"cannot find value `{inner.name}` in this scope",
                                        code="E0425", span=inner.span)
+                if hint is not None and is_ref(hint):
+                    self._refine_lit_var_hint(inner.name, base(hint))
+                    var = self.lookup(inner.name)
                 var.used = True
                 self.borrow_shared(inner.name, e.span, holder=self.borrow_target)
                 inner.ty = var.type
@@ -265,6 +280,9 @@ class ExprMixin:
                 if var is None:
                     raise CompileError(f"cannot find value `{inner.name}` in this scope",
                                        code="E0425", span=inner.span)
+                if hint is not None and is_ref(hint):
+                    self._refine_lit_var_hint(inner.name, base(hint))
+                    var = self.lookup(inner.name)
                 var.used = True
                 self.borrow_mut(inner.name, e.span, holder=self.borrow_target)
                 inner.ty = var.type
@@ -328,7 +346,7 @@ class ExprMixin:
         lt = base(self.check_expr(e.left))
         r_hint = lt if is_numeric(lt) else None
         rt = base(self.check_expr(e.right, hint=r_hint))
-        if isinstance(e.left, A.IntLit) and not getattr(e.left, "suffix", "") and is_int(rt) and lt == "i64" and rt != "i64":
+        if isinstance(e.left, A.IntLit) and not getattr(e.left, "suffix", "") and is_int(rt) and lt == "i32" and rt != "i32":
             lt = rt
             e.left.ty = rt
         elif isinstance(e.left, A.FloatLit) and not getattr(e.left, "suffix", "") and is_float(rt) and lt == "f64" and rt != "f64":
@@ -833,14 +851,14 @@ class ExprMixin:
         finally:
             del self.borrows[marker:]
 
-    def _check_macro(self, e):
+    def _check_macro(self, e, hint=None):
         marker = len(self.borrows)
         try:
-            return self._check_macro_inner(e)
+            return self._check_macro_inner(e, hint=hint)
         finally:
             del self.borrows[marker:]
 
-    def _check_macro_inner(self, e):
+    def _check_macro_inner(self, e, hint=None):
         name = e.name
         if name == "matches":
             t = base(self.check_expr(e.args[0]))
@@ -918,10 +936,13 @@ class ExprMixin:
                 return "!"
             return "()"
         if name == "vec":
+            elem_hint = unwrap_generic(base(hint), "Vec") if hint is not None else None
+            if elem_hint == "?":
+                elem_hint = None
             if e.repeat:
                 if len(e.args) != 2:
                     raise CompileError("malformed `vec![value; count]`", span=e.span)
-                vt = self.check_expr(e.args[0])
+                vt = self.check_expr(e.args[0], hint=elem_hint)
                 self.move_if_needed(e.args[0])
                 nt = base(self.check_expr(e.args[1]))
                 if not is_int(nt):
@@ -929,7 +950,7 @@ class ExprMixin:
                 return f"Vec<{vt}>"
             if not e.args:
                 return f"Vec<{self.fresh_infer()}>"
-            ts = [self.check_expr(a) for a in e.args]
+            ts = [self.check_expr(a, hint=elem_hint) for a in e.args]
             first = ts[0]
             for a, t in zip(e.args[1:], ts[1:]):
                 if not compat(first, t):
@@ -1041,9 +1062,14 @@ class ExprMixin:
         els_t = self.check_block(e.els, tail_hint=els_hint)
         els_snap = self.snapshot_moved()
         self.merge_moved(snap, then_snap, els_snap)
+        if hint is None:
+            if base(els_t) == self.DEFAULT_INT and is_int(then_t) and base(then_t) != self.DEFAULT_INT:
+                els_t = self._coerce_block_default_int(e.els, els_t, then_t)
+            elif base(then_t) == self.DEFAULT_INT and is_int(els_t) and base(els_t) != self.DEFAULT_INT:
+                then_t = self._coerce_block_default_int(e.then, then_t, els_t)
         return self._join_branches("if", then_t, e.then.span, els_t, e.els.span, e)
 
-    def _check_if_let(self, e):
+    def _check_if_let(self, e, hint=None):
         vt = base(self.check_expr(e.value))
         if self._pat_moves(e.pattern):
             self.move_if_needed(e.value)
@@ -1051,7 +1077,7 @@ class ExprMixin:
         self.scopes.append({})
         try:
             self._check_pattern(e.pattern, vt)
-            then_t = self.check_block(e.then)
+            then_t = self.check_block(e.then, tail_hint=hint)
         finally:
             self.scopes.pop()
         then_snap = self.snapshot_moved()
@@ -1065,9 +1091,15 @@ class ExprMixin:
                             Label(e.span, "`if let` expressions without `else` evaluate to `()`", False)],
                     help="add an `else` clause, or turn the tail expression into a statement with `;`")
             return "()"
-        els_t = self.check_block(e.els)
+        els_hint = hint if hint is not None else (then_t if then_t != "!" else None)
+        els_t = self.check_block(e.els, tail_hint=els_hint)
         els_snap = self.snapshot_moved()
         self.merge_moved(snap, then_snap, els_snap)
+        if hint is None:
+            if base(els_t) == self.DEFAULT_INT and is_int(then_t) and base(then_t) != self.DEFAULT_INT:
+                els_t = self._coerce_block_default_int(e.els, els_t, then_t)
+            elif base(then_t) == self.DEFAULT_INT and is_int(els_t) and base(els_t) != self.DEFAULT_INT:
+                then_t = self._coerce_block_default_int(e.then, then_t, els_t)
         return self._join_branches("if let", then_t, e.then.span, els_t, e.els.span, e)
 
     def _check_try(self, e):
@@ -1127,8 +1159,20 @@ class ExprMixin:
         return "(" + ",".join(ts) + ")"
 
     def _check_array(self, e, hint=None):
+        elem_hint = None
+        if hint is not None:
+            hb = base(hint)
+            hap = array_parts(hb)
+            if hap is not None:
+                elem_hint = hap[0]
+            elif slice_elem(hb) is not None:
+                elem_hint = slice_elem(hb)
+            elif unwrap_generic(hb, "Vec") is not None:
+                elem_hint = unwrap_generic(hb, "Vec")
+            if elem_hint == "?":
+                elem_hint = None
         if e.repeat:
-            vt = self.check_expr(e.items[0])
+            vt = self.check_expr(e.items[0], hint=elem_hint)
             nt = base(self.check_expr(e.items[1]))
             if not is_int(nt):
                 self.type_mismatch("usize", nt, e.items[1].span)
@@ -1171,7 +1215,7 @@ class ExprMixin:
                 help="annotate the binding, e.g. `let a: [i64; 0] = [];` (or use `Vec` for an empty list)")
         ts = []
         for a in e.items:
-            ts.append(self.check_expr(a))
+            ts.append(self.check_expr(a, hint=elem_hint))
         first = base(ts[0])
         for a, t in zip(e.items[1:], ts[1:]):
             if not compat(first, t):
@@ -1180,8 +1224,39 @@ class ExprMixin:
             self.move_if_needed(a)
         return f"[{first};{len(e.items)}]"
 
-    def _check_match(self, e):
+    def _coerce_arm_default_int(self, arm, t, target):
+        """Re-type a match-arm tail that is a default-integer literal to `target`."""
+        if base(t) != self.DEFAULT_INT or arm.body.tail is None:
+            return t
+        return self._retype_default_int_tail(arm.body.tail, t, target)
+
+    def _coerce_block_default_int(self, block, t, target):
+        if base(t) != self.DEFAULT_INT or block.tail is None:
+            return t
+        return self._retype_default_int_tail(block.tail, t, target)
+
+    def _retype_default_int_tail(self, tail, t, target):
+        node = tail
+        neg = False
+        if isinstance(node, A.Unary) and node.op == "-" and isinstance(node.expr, A.IntLit):
+            node = node.expr
+            neg = True
+        if isinstance(node, A.IntLit) and not getattr(node, "suffix", ""):
+            bits, signed = int_spec(target)
+            lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+            v = -node.value if neg else node.value
+            self._check_int_range(v, target, tail.span)
+            node.ty = target
+            tail.ty = target
+            return target
+        if isinstance(node, A.Ident) and self._refine_lit_var_hint(node.name, target):
+            tail.ty = target
+            return target
+        return t
+
+    def _check_match(self, e, hint=None):
         st = base(self.check_expr(e.scrut))
+        arm_hint = base(hint) if (hint is not None and is_int(base(hint))) else None
         st_head = type_head(st)[0]
         if st_head in self.enums:
             expected = set(self.enums[st_head].keys())
@@ -1211,10 +1286,15 @@ class ExprMixin:
                     has_wild = True
                 else:
                     covered.update(keys)
-                t = self.check_block(arm.body)
-                arm_types.append((t, arm.body.span))
+                t = self.check_block(arm.body, tail_hint=arm_hint)
+                arm_types.append([t, arm.body.span, arm])
+                if arm_hint is None and is_int(base(t)) and base(t) != self.DEFAULT_INT:
+                    arm_hint = base(t)
             finally:
                 self.scopes.pop()
+        if arm_hint is not None:
+            for entry in arm_types:
+                entry[0] = self._coerce_arm_default_int(entry[2], entry[0], arm_hint)
         if not has_wild:
             if expected is None:
                 raise CompileError(
@@ -1228,7 +1308,7 @@ class ExprMixin:
                     f"non-exhaustive patterns: {names} not covered", code="E0004",
                     span=e.span,
                     labels=[Label(e.span, f"`{missing[0]}` not covered", True)])
-        live = [(t, sp) for t, sp in arm_types if t != "!"]
+        live = [(t, sp) for t, sp, _arm in arm_types if t != "!"]
         if not live:
             return "!" if arm_types else "()"
         first = live[0][0]
@@ -1358,7 +1438,7 @@ class ExprMixin:
             if e.op is not None:
                 self._check_compound_rhs(e, fty, value)
                 return "()"
-            vt = self.check_expr(value)
+            vt = self.check_expr(value, hint=fty)
             if not compat(fty, vt):
                 self.type_mismatch(fty, base(vt), value.span)
             self.move_if_needed(value)
@@ -1392,7 +1472,7 @@ class ExprMixin:
             if e.op is not None:
                 self._check_compound_rhs(e, elem, value)
                 return "()"
-            vt = self.check_expr(value)
+            vt = self.check_expr(value, hint=elem)
             if not compat(elem, vt):
                 self.type_mismatch(elem, base(vt), value.span)
             self.move_if_needed(value)

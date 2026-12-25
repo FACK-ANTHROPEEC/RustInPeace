@@ -1088,8 +1088,10 @@ class Parser:
             self.eat("-")
             nxt = self.peek()
             if nxt.kind == "INT" and nxt.value == 1 << 63:
-                self.eat("INT")
-                return A.IntLit(-(1 << 63), span=_span(t))
+                suf = _num_suffix(nxt.text)
+                if not suf or suf == "i64":
+                    self.eat("INT")
+                    return A.IntLit(-(1 << 63), span=_span(t), suffix=suf)
             return A.Unary("-", self.parse_unary(allow_struct), span=_span(t))
         if t.kind == "!":
             self.eat("!")

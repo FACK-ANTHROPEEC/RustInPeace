@@ -832,19 +832,24 @@ class CollectMixin:
         tmap = {}
         if len(args) != len(fn.params):
             self._arity(len(fn.params), args, e, f"function `{fn.name}`")
-        for p, a in zip(fn.params, args):
-            pat = subst_type(p.ty, selfmap)
-            hint_p = pat if not mentions_typevar(pat, tnames) else None
-            t = self.check_expr(a, hint=hint_p)
-            self.unify(pat, t, tmap, tnames, a.span)
-            if not _ir.is_ref(p.ty):
-                self.move_if_needed(a)
         ret_raw = subst_type(fn.ret, selfmap)
+        # Use the expected return type to bind type parameters before checking
+        # arguments, so argument expressions receive concrete hints.
         if hint is not None and any(n not in tmap for n in tnames):
             hh, hargs = type_head(base(hint))
             rh, rargs = type_head(ret_raw)
             if hh == rh and hargs is not None and rargs is not None and len(hargs) == len(rargs):
                 self.unify(ret_raw, base(hint), tmap, tnames, e.span)
+        for p, a in zip(fn.params, args):
+            pat = subst_type(p.ty, selfmap)
+            if mentions_typevar(pat, tnames) and all(n in tmap for n in tnames):
+                hint_p = subst_type(pat, tmap)
+            else:
+                hint_p = pat if not mentions_typevar(pat, tnames) else None
+            t = self.check_expr(a, hint=hint_p)
+            self.unify(pat, t, tmap, tnames, a.span)
+            if not _ir.is_ref(p.ty):
+                self.move_if_needed(a)
         self.check_tp_bounds(fn.tparams, tmap, e.span)
         missing = [n for n in tnames if n not in tmap]
         if missing:

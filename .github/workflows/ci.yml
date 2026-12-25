@@ -19,5 +19,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run test suite
         run: python -m unittest discover -s tests -v
+      - name: Differential parity against system rustc
+        run: python tools/parity.py
       - name: Smoke-run an example
         run: python -m rustinpeace run examples/fib.rs

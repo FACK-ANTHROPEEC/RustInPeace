@@ -1138,9 +1138,14 @@ class ErrorsTest(unittest.TestCase):
         self.assertNotIn("environment variable to display a backtrace", r.stderr)
 
     def test_i64_literal_range_and_overflow(self):
+        # unsuffixed integer literals default to i32, exactly like rustc
         self.inline_error("fn main() { let x = 9223372036854775808; }",
+                          "literal out of range for `i32`")
+        self.inline_error("fn main() { let x = 2147483648; }",
+                          "literal out of range for `i32`")
+        self.inline_error("fn main() { let x = 9223372036854775808i64; }",
                           "literal out of range for `i64`")
-        src = 'fn main() { let x = 9223372036854775807; println!("{}", x + 1); }'
+        src = 'fn main() { let x = 9223372036854775807i64; println!("{}", x + 1); }'
         r = self.run_source(src)
         self.assertEqual(r.returncode, 101, msg=r.stdout + r.stderr)
         self.assertIn("attempt to add with overflow", r.stderr)
@@ -1148,10 +1153,10 @@ class ErrorsTest(unittest.TestCase):
         r = self.run_source(src, "-O")
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.strip(), "-9223372036854775808")
-        r = self.run_source("fn main() { let x = -9223372036854775808; println!(\"{}\", x); }")
+        r = self.run_source("fn main() { let x = -9223372036854775808i64; println!(\"{}\", x); }")
         self.assertEqual(r.returncode, 0, msg=r.stderr)
         self.assertEqual(r.stdout.strip(), "-9223372036854775808")
-        r = self.run_source("fn main() { let x = 10000000000; println!(\"{}\", x * x); }")
+        r = self.run_source("fn main() { let x = 10000000000i64; println!(\"{}\", x * x); }")
         self.assertEqual(r.returncode, 101)
         self.assertIn("attempt to multiply with overflow", r.stderr)
 
