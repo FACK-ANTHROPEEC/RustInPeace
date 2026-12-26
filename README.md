@@ -10,6 +10,7 @@
 ```
 
 > **Rust, rewritten in Python.** 
+> **RustInPython.** 
 
 ![blazingly slow](https://img.shields.io/badge/blazingly%20slow-%F0%9F%90%A2-yellow)
 ![written in](https://img.shields.io/badge/written%20in-100%25%20Python-ffd43b)
