@@ -85,6 +85,15 @@ class HarnessContracts(unittest.TestCase):
             self.assertFalse(parity.compare(first, same, snapshot))
             self.assertIn("source changed", parity.compare(changed, same, snapshot)[0])
 
+    def test_parallel_reference_results_keep_source_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = [Path(td) / f"case{i}.rs" for i in range(5)]
+            for path in paths:
+                path.write_text("fn main() {}", encoding="utf-8")
+            with patch.object(parity, "run_rustc", side_effect=lambda p, m, w: p.name):
+                results = list(parity.references(paths, Path(td), jobs=3))
+            self.assertEqual([result for _, _, result in results], [p.name for p in paths])
+
     def test_snapshot_is_replaced_only_after_a_complete_write(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "snapshot.json"

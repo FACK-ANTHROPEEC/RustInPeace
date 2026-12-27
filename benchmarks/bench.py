@@ -25,6 +25,7 @@ CASES = [
     ("hello world", "bench_hello", b"Hello, world!\n"),
     ("loop 2M", "bench_loop", b"1999999000000\n"),
     ("string 20k", "bench_string", b"80000\n"),
+    ("wrapping 1M", "bench_wrapping", b"533359905\n"),
 ]
 
 

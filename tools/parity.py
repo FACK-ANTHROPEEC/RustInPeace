@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -241,14 +242,30 @@ def save_golden(data: dict) -> None:
             pending.unlink(missing_ok=True)
 
 
+def references(selected, workdir, jobs):
+    """Compile isolated native cases concurrently, report in source order."""
+    def run(case):
+        meta = parse_meta(case)
+        return case, meta, run_rustc(case, meta, workdir)
+    if jobs == 1:
+        yield from map(run, selected)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            yield from pool.map(run, selected)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("substring", nargs="?", default="")
+    parser.add_argument("-j", "--jobs", type=int, default=1,
+                        help="parallel native builds, default 1 (results stay in order)")
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument("--record", action="store_true")
     choice.add_argument("--rp-only", "--no-rustc", action="store_true")
     choice.add_argument("--require-rustc", action="store_true")
     options = parser.parse_args(argv)
+    if options.jobs < 1:
+        parser.error("--jobs must be positive")
     have_rustc = not options.rp_only and _which_rustc()
     if not have_rustc and (options.record or options.require_rustc):
         parser.error("rustc is required for this operation")
@@ -259,9 +276,11 @@ def main(argv: list[str]) -> int:
     workdir = ROOT / "target" / "parity"
     workdir.mkdir(parents=True, exist_ok=True)
     failures = 0
-    for case in selected:
-        meta = parse_meta(case)
-        want = run_rustc(case, meta, workdir) if have_rustc else golden.get(case.name)
+    if have_rustc:
+        results = references(selected, workdir, options.jobs)
+    else:
+        results = ((case, parse_meta(case), golden.get(case.name)) for case in selected)
+    for case, meta, want in results:
         if want is None:
             problems = ["missing golden entry (run with --record)"]
         elif options.record:

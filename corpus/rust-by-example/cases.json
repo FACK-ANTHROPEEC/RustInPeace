@@ -1,0 +1,512 @@
+{
+  "conversion_string_1.rs": {
+    "page": "conversion/string.html",
+    "block": 1,
+    "sha256": "6d7915555730c03c8b8bd9af7a7880fe0ee36edb474b7e0392862cbb298744cf",
+    "stdout": "Circle of radius 6\n"
+  },
+  "conversion_string_2.rs": {
+    "page": "conversion/string.html",
+    "block": 2,
+    "sha256": "c3c58cd0fbabcb6e0d11d9a48d878baae86528e4add36e4a5b9951a1d237f43c",
+    "stdout": "Sum: 15\n"
+  },
+  "custom_types_enum_2.rs": {
+    "page": "custom_types/enum.html",
+    "block": 2,
+    "sha256": "0e16820c4136e86a7af5e5f715e39decfa8c08efebe1e6057b2bf0b69bcf903d",
+    "stdout": ""
+  },
+  "error_iter_result_1.rs": {
+    "page": "error/iter_result.html",
+    "block": 1,
+    "sha256": "71d6079aa47d81e1d6b3c4e2070859597d9330cf499cf589e3c91fdc90fd94ca",
+    "stdout": "Results: [Err(ParseIntError { kind: InvalidDigit }), Ok(93), Ok(18)]\n"
+  },
+  "error_iter_result_2.rs": {
+    "page": "error/iter_result.html",
+    "block": 2,
+    "sha256": "a44805977ed9ef40feb7899cf76352a3b9a1b4b67e9375e3f1187a6993ef2780",
+    "stdout": "Results: [93, 18]\n"
+  },
+  "error_iter_result_3.rs": {
+    "page": "error/iter_result.html",
+    "block": 3,
+    "sha256": "27bc8d041de0e827b4b9c2ebcab8c8c275ed3670d9a2d39d8ae0cfacf5ffa166",
+    "stdout": "Numbers: [42, 93, 18]\nErrors: [ParseIntError { kind: InvalidDigit }, ParseIntError { kind: PosOverflow }]\n"
+  },
+  "error_iter_result_4.rs": {
+    "page": "error/iter_result.html",
+    "block": 4,
+    "sha256": "d2d71a6c05949e6e3bc6fae44379ffa437cc3a50dcdafdc3b7807dd3caa504eb",
+    "stdout": "Results: Err(ParseIntError { kind: InvalidDigit })\n"
+  },
+  "error_multiple_error_types_define_error_type_1.rs": {
+    "page": "error/multiple_error_types/define_error_type.html",
+    "block": 1,
+    "sha256": "b212993ee83d674b1cc0285a2c007d4960233d26a61bb84838a6bf798c8873b7",
+    "stdout": "The first doubled is 84\nError: invalid first item to double\nError: invalid first item to double\n"
+  },
+  "error_option_unwrap_defaults_2.rs": {
+    "page": "error/option_unwrap/defaults.html",
+    "block": 2,
+    "sha256": "8336ededcde68b7fcd4bf6fd887b434115cb7c6ff3f5d30290ebcc0db0874332",
+    "stdout": "Providing kiwi as fallback\nfirst_available_fruit: Some(Kiwi)\n"
+  },
+  "error_option_unwrap_defaults_3.rs": {
+    "page": "error/option_unwrap/defaults.html",
+    "block": 3,
+    "sha256": "4b3cad8b5b32f6e36d46f4c9557340c543362c4588700227b3f4162ea74ced22",
+    "stdout": "first_available_fruit is: Apple\nmy_fruit is: Some(Apple)\n"
+  },
+  "error_option_unwrap_defaults_4.rs": {
+    "page": "error/option_unwrap/defaults.html",
+    "block": 4,
+    "sha256": "a38af026580042fcecb7023b05a5f67ee62f217ad21e00936d3b6a843e66bc70",
+    "stdout": "Providing lemon as fallback\nfirst_available_fruit is: Lemon\nmy_fruit is: Some(Lemon)\nshould_be_apple is: Apple\nmy_apple is unchanged: Some(Apple)\n"
+  },
+  "error_option_unwrap_question_mark_1.rs": {
+    "page": "error/option_unwrap/question_mark.html",
+    "block": 1,
+    "sha256": "6ee7f71f59060977e78823340fb258435cf00ba4eb55205913adb2dae75acc2c",
+    "stdout": ""
+  },
+  "expression_3.rs": {
+    "page": "expression.html",
+    "block": 3,
+    "sha256": "693c54832985fcbba763adf9fc8fcda9607f69b7d0a4bae007ed807f40656dc9",
+    "stdout": "x is 5\ny is 155\nz is ()\n"
+  },
+  "flow_control_for_1.rs": {
+    "page": "flow_control/for.html",
+    "block": 1,
+    "sha256": "001400a7297ae0fd30cd9952ce0e8300530e3832639b95e5261859a165b78b4f",
+    "stdout": "1\n2\nfizz\n4\nbuzz\nfizz\n7\n8\nfizz\nbuzz\n11\nfizz\n13\n14\nfizzbuzz\n16\n17\nfizz\n19\nbuzz\nfizz\n22\n23\nfizz\nbuzz\n26\nfizz\n28\n29\nfizzbuzz\n31\n32\nfizz\n34\nbuzz\nfizz\n37\n38\nfizz\nbuzz\n41\nfizz\n43\n44\nfizzbuzz\n46\n47\nfizz\n49\nbuzz\nfizz\n52\n53\nfizz\nbuzz\n56\nfizz\n58\n59\nfizzbuzz\n61\n62\nfizz\n64\nbuzz\nfizz\n67\n68\nfizz\nbuzz\n71\nfizz\n73\n74\nfizzbuzz\n76\n77\nfizz\n79\nbuzz\nfizz\n82\n83\nfizz\nbuzz\n86\nfizz\n88\n89\nfizzbuzz\n91\n92\nfizz\n94\nbuzz\nfizz\n97\n98\nfizz\nbuzz\n"
+  },
+  "flow_control_for_5.rs": {
+    "page": "flow_control/for.html",
+    "block": 5,
+    "sha256": "27eb0f8a68bfa05a6ba9994f46bd8d9b9d9a63334e7b37eaa6e1c02ea21f8ccc",
+    "stdout": "Hello Bob\nHello Frank\nThere is a rustacean among us!\nnames: [\"Bob\", \"Frank\", \"Ferris\"]\n"
+  },
+  "flow_control_for_6.rs": {
+    "page": "flow_control/for.html",
+    "block": 6,
+    "sha256": "f8dcab98b4f8ec723d80661cd96776f072d1e824964782eab0fd6e7129ec3cc6",
+    "stdout": "Hello Bob\nHello Frank\nThere is a rustacean among us!\n"
+  },
+  "flow_control_for_7.rs": {
+    "page": "flow_control/for.html",
+    "block": 7,
+    "sha256": "842f2fd7ed6f3c5a1cdfb9dc13aecd89ffbede3cdb408a49d820e93c37f2f6ec",
+    "stdout": "names: [\"Hello\", \"Hello\", \"There is a rustacean among us!\"]\n"
+  },
+  "flow_control_if_else_1.rs": {
+    "page": "flow_control/if_else.html",
+    "block": 1,
+    "sha256": "4f9dc5cc04c0f04d479bf2eab6dfa520b9d4d5e0cb92d95da6de8e9eab32f96b",
+    "stdout": "5 is positive, and is a small number, increase ten-fold\n5 -> 50\n"
+  },
+  "flow_control_if_let_2.rs": {
+    "page": "flow_control/if_let.html",
+    "block": 2,
+    "sha256": "a78b4c12075275f3e561a2d98df1798973293106d4b753c81b5be41f30932e17",
+    "stdout": "Matched 7!\nDidn't match a number. Let's go with a letter!\nI don't like letters. Let's go with an emoticon :)!\n"
+  },
+  "flow_control_if_let_3.rs": {
+    "page": "flow_control/if_let.html",
+    "block": 3,
+    "sha256": "03c5baaf8fdc0055c0773cc50200774267f7af397e191a3e7c772d7e39fee620",
+    "stdout": "a is foobar\nc is 100\nc is one hundred\n"
+  },
+  "flow_control_loop_1.rs": {
+    "page": "flow_control/loop.html",
+    "block": 1,
+    "sha256": "f22e4744c627eb9df62baa5942d19696a51ff22674443fed80ee97ffe2a81589",
+    "stdout": "Let's count until infinity!\n1\n2\nthree\n4\n5\nOK, that's enough\n"
+  },
+  "flow_control_loop_return_1.rs": {
+    "page": "flow_control/loop/return.html",
+    "block": 1,
+    "sha256": "b46afd3e8dbbf390c77fb4d19bbb945f68ac6c9d88fcd7d73682ee4c4b69e4b3",
+    "stdout": ""
+  },
+  "flow_control_match_binding_2.rs": {
+    "page": "flow_control/match/binding.html",
+    "block": 2,
+    "sha256": "b8932a56a4cb51f29b5fc0768faa0fd408298b3ee6903535f1429d9d139091eb",
+    "stdout": "The Answer: 42!\n"
+  },
+  "flow_control_match_destructuring_destructure_enum_1.rs": {
+    "page": "flow_control/match/destructuring/destructure_enum.html",
+    "block": 1,
+    "sha256": "1f7bd19b215d4609972fd80fafea7039af52b11099b5bc258778375ad40ac495",
+    "stdout": "What color is it?\nRed: 122, green: 17, and blue: 40!\n"
+  },
+  "flow_control_match_destructuring_destructure_pointers_1.rs": {
+    "page": "flow_control/match/destructuring/destructure_pointers.html",
+    "block": 1,
+    "sha256": "d4b1191ecef00c30fae96b60d0205bf9c300d13393f7b1b519fcec683b85b541",
+    "stdout": "Got a value via destructuring: 4\nGot a value via dereferencing: 4\nGot a reference to a value: 5\nWe added 10. `mut_value`: 16\n"
+  },
+  "flow_control_match_guard_1.rs": {
+    "page": "flow_control/match/guard.html",
+    "block": 1,
+    "sha256": "4058ed6d3774d7000584f67d44f5d458d59c79c3320a99c70921b5c4169742cf",
+    "stdout": "35C is above 30 Celsius\n"
+  },
+  "flow_control_while_1.rs": {
+    "page": "flow_control/while.html",
+    "block": 1,
+    "sha256": "4925878f4e2e8617413a3869c96f82c8d6328cf8320df920d99dd4705c21ad11",
+    "stdout": "1\n2\nfizz\n4\nbuzz\nfizz\n7\n8\nfizz\nbuzz\n11\nfizz\n13\n14\nfizzbuzz\n16\n17\nfizz\n19\nbuzz\nfizz\n22\n23\nfizz\nbuzz\n26\nfizz\n28\n29\nfizzbuzz\n31\n32\nfizz\n34\nbuzz\nfizz\n37\n38\nfizz\nbuzz\n41\nfizz\n43\n44\nfizzbuzz\n46\n47\nfizz\n49\nbuzz\nfizz\n52\n53\nfizz\nbuzz\n56\nfizz\n58\n59\nfizzbuzz\n61\n62\nfizz\n64\nbuzz\nfizz\n67\n68\nfizz\nbuzz\n71\nfizz\n73\n74\nfizzbuzz\n76\n77\nfizz\n79\nbuzz\nfizz\n82\n83\nfizz\nbuzz\n86\nfizz\n88\n89\nfizzbuzz\n91\n92\nfizz\n94\nbuzz\nfizz\n97\n98\nfizz\nbuzz\n"
+  },
+  "flow_control_while_let_2.rs": {
+    "page": "flow_control/while_let.html",
+    "block": 2,
+    "sha256": "45ffa925cc9f1d86b1b4b66804a73c1c49ffccff77d3853e72c84c5308c83491",
+    "stdout": "`i` is `0`. Try again.\n`i` is `1`. Try again.\n`i` is `2`. Try again.\n`i` is `3`. Try again.\n`i` is `4`. Try again.\n`i` is `5`. Try again.\n`i` is `6`. Try again.\n`i` is `7`. Try again.\n`i` is `8`. Try again.\n`i` is `9`. Try again.\nGreater than 9, quit!\n"
+  },
+  "fn_1.rs": {
+    "page": "fn.html",
+    "block": 1,
+    "sha256": "041e201132c4c7c1f539d3d0d20d04fc1a07454234cfb7ced41a035abfa6bb3f",
+    "stdout": "1\n2\nfizz\n4\nbuzz\nfizz\n7\n8\nfizz\nbuzz\n11\nfizz\n13\n14\nfizzbuzz\n16\n17\nfizz\n19\nbuzz\nfizz\n22\n23\nfizz\nbuzz\n26\nfizz\n28\n29\nfizzbuzz\n31\n32\nfizz\n34\nbuzz\nfizz\n37\n38\nfizz\nbuzz\n41\nfizz\n43\n44\nfizzbuzz\n46\n47\nfizz\n49\nbuzz\nfizz\n52\n53\nfizz\nbuzz\n56\nfizz\n58\n59\nfizzbuzz\n61\n62\nfizz\n64\nbuzz\nfizz\n67\n68\nfizz\nbuzz\n71\nfizz\n73\n74\nfizzbuzz\n76\n77\nfizz\n79\nbuzz\nfizz\n82\n83\nfizz\nbuzz\n86\nfizz\n88\n89\nfizzbuzz\n91\n92\nfizz\n94\nbuzz\nfizz\n97\n98\nfizz\nbuzz\n"
+  },
+  "fn_closures_1.rs": {
+    "page": "fn/closures.html",
+    "block": 1,
+    "sha256": "34d49a29e136dec0ec66a4132baf760aa27f63e663a1f345980af793dde55f91",
+    "stdout": "closure_annotated: 43\nclosure_inferred: 43\nclosure returning one: 1\n"
+  },
+  "fn_closures_anonymity_2.rs": {
+    "page": "fn/closures/anonymity.html",
+    "block": 2,
+    "sha256": "022dadefe9d7a488251b4f25b3b955e5fd72637fce00bd3987eb70e8a48c9457",
+    "stdout": "7\n"
+  },
+  "fn_closures_capture_2.rs": {
+    "page": "fn/closures/capture.html",
+    "block": 2,
+    "sha256": "7de6c9b6ad8f303cf85d09a03f6867c53a3c9d140dc53b603d3c496f893dae33",
+    "stdout": "true\nfalse\n"
+  },
+  "fn_closures_closure_examples_iter_any_1.rs": {
+    "page": "fn/closures/closure_examples/iter_any.html",
+    "block": 1,
+    "sha256": "86b981fd62731013e83c064704f0b771acb95179f0999cb6685684e6a2df5bcb",
+    "stdout": "2 in vec1: true\n2 in vec2: false\nvec1 len: 3\nFirst element of vec1 is: 1\n2 in array1: true\n2 in array2: false\n"
+  },
+  "fn_closures_closure_examples_iter_find_1.rs": {
+    "page": "fn/closures/closure_examples/iter_find.html",
+    "block": 1,
+    "sha256": "f33e909a8014a37117860f47a015326237b54be4799ce049ca285846ee234c34",
+    "stdout": "Find 2 in vec1: Some(2)\nFind 2 in vec2: None\nFind 2 in array1: Some(2)\nFind 2 in array2: None\n"
+  },
+  "fn_closures_closure_examples_iter_find_2.rs": {
+    "page": "fn/closures/closure_examples/iter_find.html",
+    "block": 2,
+    "sha256": "35f3e856962d79a7ed70d26bda1e66b6130f012bcacf3399cea7edd00505fe94",
+    "stdout": ""
+  },
+  "fn_closures_input_functions_1.rs": {
+    "page": "fn/closures/input_functions.html",
+    "block": 1,
+    "sha256": "cb2b4ce91911408c971283cc88058f93db15e58cad3df9a3c2650d8dde63fdeb",
+    "stdout": "I'm a closure!\nI'm a function!\n"
+  },
+  "fn_diverging_2.rs": {
+    "page": "fn/diverging.html",
+    "block": 2,
+    "sha256": "75527b55c1fc42cac4c25633f02c1f88655acf016683133ca626259a5eaf2d03",
+    "stdout": "This function returns and you can see this line.\n"
+  },
+  "fn_methods_1.rs": {
+    "page": "fn/methods.html",
+    "block": 1,
+    "sha256": "858bbb184e6edab330296f8b1c12e144847158021ca588db828664c4744ceb8d",
+    "stdout": "Rectangle perimeter: 14\nRectangle area: 12\nDestroying Pair(1, 2)\n"
+  },
+  "generics_1.rs": {
+    "page": "generics.html",
+    "block": 1,
+    "sha256": "01cf4a39e27b6830d2d8d944e85abfcf34b236727943cc0567312cd27616e00b",
+    "stdout": ""
+  },
+  "generics_assoc_items_types_2.rs": {
+    "page": "generics/assoc_items/types.html",
+    "block": 2,
+    "sha256": "aac739f0d5e1ca88377e77a305f1d80d1fbddc29d1f8f60758a104339ffe424b",
+    "stdout": "Does container contain 3 and 10: true\nFirst number: 3\nLast number: 10\nThe difference is: 7\n"
+  },
+  "generics_bounds_testcase_empty_1.rs": {
+    "page": "generics/bounds/testcase_empty.html",
+    "block": 1,
+    "sha256": "130b3d19d583f5c9db5b26d1e95ef14daa62613acb258f0eb4c57780e5a23c8e",
+    "stdout": "A cardinal is red\nA blue jay is blue\n"
+  },
+  "generics_gen_fn_1.rs": {
+    "page": "generics/gen_fn.html",
+    "block": 1,
+    "sha256": "4f3544c4dfd5e632f1c926725c889d6e2afa49ad52b4e5ebba4a728d048869ad",
+    "stdout": ""
+  },
+  "generics_impl_2.rs": {
+    "page": "generics/impl.html",
+    "block": 2,
+    "sha256": "e584dcc0c763a3a42013f6fc5b075f030ca08cf3a20d8b69241b3b6af8745039",
+    "stdout": "3, 3\n"
+  },
+  "generics_multi_bounds_1.rs": {
+    "page": "generics/multi_bounds.html",
+    "block": 1,
+    "sha256": "73686b1be4c2bc83142907989fa0bb2793aff9c565f3d6b02973d6d28b91b349",
+    "stdout": "Debug: `\"words\"`\nDisplay: `words`\nt: `[1, 2, 3]`\nu: `[1, 2, 3]`\n"
+  },
+  "generics_new_types_1.rs": {
+    "page": "generics/new_types.html",
+    "block": 1,
+    "sha256": "7ccc6645133bb873af821eb8fa0607b110bf80a69d174c399f3a3861a96f6ff5",
+    "stdout": "Is a marathon? true\nIs a marathon? true\n"
+  },
+  "hello_comment_1.rs": {
+    "page": "hello/comment.html",
+    "block": 1,
+    "sha256": "95821df439ff5ccc6988435455766820d8df1fae982cfb62c16579a7c4918278",
+    "stdout": "Is `x` 10 or 100? x = 10\n"
+  },
+  "hello_print_fmt_1.rs": {
+    "page": "hello/print/fmt.html",
+    "block": 1,
+    "sha256": "a4c328505ec9ee7ff87e5d630b0360a5765b25a5f67be2ff302dfd5184a43d57",
+    "stdout": "Dublin: 53.348°N 6.260°W\nOslo: 59.950°N 10.750°E\nVancouver: 49.250°N 123.100°W\nColor { red: 128, green: 255, blue: 90 }\nColor { red: 0, green: 3, blue: 254 }\nColor { red: 0, green: 0, blue: 0 }\n"
+  },
+  "hello_print_print_debug_2.rs": {
+    "page": "hello/print/print_debug.html",
+    "block": 2,
+    "sha256": "54dabfd39f8857ceff560eb38ea82104894a6af7534cd625049522d0e5cf550b",
+    "stdout": "12 months in a year.\n\"Christian\" \"Slater\" is the \"actor's\" name.\nNow Structure(3) will print!\nNow Deep(Structure(7)) will print!\n"
+  },
+  "hello_print_print_debug_3.rs": {
+    "page": "hello/print/print_debug.html",
+    "block": 3,
+    "sha256": "f00a35aac325893ec5fb6cdd64a10d7336fd1a7a2b477674e18bc57313de69df",
+    "stdout": "Person {\n    name: \"Peter\",\n    age: 27,\n}\n"
+  },
+  "hello_print_print_display_2.rs": {
+    "page": "hello/print/print_display.html",
+    "block": 2,
+    "sha256": "2d7c3cd836696aae81dcabd7283e01caeb6a91e28421908a5b1aa15760f24a35",
+    "stdout": "Compare structures:\nDisplay: (0, 14)\nDebug: MinMax(0, 14)\nThe big range is (-300, 300) and the small is (-3, 3)\nCompare points:\nDisplay: x: 3.3, y: 7.2\nDebug: Point2D { x: 3.3, y: 7.2 }\n"
+  },
+  "hello_print_print_display_testcase_list_1.rs": {
+    "page": "hello/print/print_display/testcase_list.html",
+    "block": 1,
+    "sha256": "cfdada3352d1a73c8ddde3b6e645177dca7562161d269fb4af0bad679087929f",
+    "stdout": "[1, 2, 3]\n"
+  },
+  "macros_1.rs": {
+    "page": "macros.html",
+    "block": 1,
+    "sha256": "89e31d786817628e4427b3c88b8ad819506e29b6bd6178df5762209bf888153f",
+    "stdout": "Hello!\n"
+  },
+  "macros_dsl_1.rs": {
+    "page": "macros/dsl.html",
+    "block": 1,
+    "sha256": "48a903acfd5f1b51f9c916a1eceb2bf807f135a7bb91cb638f0dcaa6296d7e56",
+    "stdout": "1 + 2 = 3\n(1 + 2) * (3 / 4) = 0\n"
+  },
+  "macros_overload_1.rs": {
+    "page": "macros/overload.html",
+    "block": 1,
+    "sha256": "1b3a678d3a69c217cd3f0893bc465d6d7d9b05144deedb3abb67b9caa54f65b1",
+    "stdout": "\"1i32 + 1 == 2i32\" and \"2i32 * 2 == 4i32\" is true\n\"true\" or \"false\" is true\n"
+  },
+  "macros_repeat_1.rs": {
+    "page": "macros/repeat.html",
+    "block": 1,
+    "sha256": "a4cff951f76fea85f70eb612e344bad79afa3f889eaf087d62ed751959ab10d4",
+    "stdout": "1\n2\n4\n"
+  },
+  "macros_variadics_1.rs": {
+    "page": "macros/variadics.html",
+    "block": 1,
+    "sha256": "db3d367ef57acbe2edecd310fd9071f59bf993f02d56d5f3ecb285749b5d6863",
+    "stdout": "1 + 2 = 3\n3 + 4 = 7\n(2 * 3) + 1 = 7\n"
+  },
+  "mod_struct_visibility_1.rs": {
+    "page": "mod/struct_visibility.html",
+    "block": 1,
+    "sha256": "1130fa940cbcaceed1ec6c20cfa218f7e93d116b3c146d3b8cea39badf7caace",
+    "stdout": "The open box contains: public information\n"
+  },
+  "mod_use_2.rs": {
+    "page": "mod/use.html",
+    "block": 2,
+    "sha256": "63a100c9f7194b567451a9e79b4100055fc37864ed2e58f7024c760a79265266",
+    "stdout": "called `deeply::nested::function()`\n"
+  },
+  "mod_visibility_1.rs": {
+    "page": "mod/visibility.html",
+    "block": 1,
+    "sha256": "4c36fe942363ef89b30e0b2011b1c715acee1896c9141938f663a8bb7a4e44b1",
+    "stdout": "called `function()`\ncalled `my_mod::function()`\ncalled `my_mod::indirect_access()`, that\n> called `my_mod::private_function()`\ncalled `my_mod::nested::function()`\ncalled `my_mod::call_public_function_in_my_mod()`, that\n> called `my_mod::nested::public_function_in_my_mod()`, that\n> called `my_mod::nested::public_function_in_nested()`\n> called `my_mod::nested::public_function_in_super_mod()`\ncalled `my_mod::public_function_in_crate()`\n"
+  },
+  "primitives_literals_1.rs": {
+    "page": "primitives/literals.html",
+    "block": 1,
+    "sha256": "14ebec61146854032a0308c8503e5a5b82030a5d54d5b5d1f6ad80c813ca045d",
+    "stdout": "1 + 2 = 3\n1 - 2 = -1\n1e4 is 10000, -2.5e-3 is -0.0025\ntrue AND false is false\ntrue OR false is true\nNOT true is false\n0011 AND 0101 is 0001\n0011 OR 0101 is 0111\n0011 XOR 0101 is 0110\n1 << 5 is 32\n0x80 >> 2 is 0x20\nOne million is written as 1000000\n"
+  },
+  "primitives_tuples_1.rs": {
+    "page": "primitives/tuples.html",
+    "block": 1,
+    "sha256": "c2f3dd4620a5fd936fc36509137ee1a88453ee12e4a10ce7caffa8cde12e8f24",
+    "stdout": "Long tuple first value: 1\nLong tuple second value: 2\ntuple of tuples: ((1, 2, 2), (4, -1), -2)\nPair is (1, true)\nThe reversed pair is (true, 1)\nOne element tuple: (5,)\nJust an integer: 5\n1, \"hello\", 4.5, true\nMatrix(1.1, 1.2, 2.1, 2.2)\n"
+  },
+  "scope_borrow_alias_1.rs": {
+    "page": "scope/borrow/alias.html",
+    "block": 1,
+    "sha256": "390376a170b82b720b74269696e59f8b572ac90f962b8bcdca1614b2cc15fad5",
+    "stdout": "Point has coordinates: (0, 0, 0)\nPoint has coordinates: (0, 0, 0)\nPoint has coordinates: (5, 2, 1)\nPoint now has coordinates: (5, 2, 1)\n"
+  },
+  "scope_borrow_ref_1.rs": {
+    "page": "scope/borrow/ref.html",
+    "block": 1,
+    "sha256": "1943fef48ec4e1f6897abe26cbded89800572c55de7cb8bbcc6f3853bdb03cba",
+    "stdout": "ref_c1 equals ref_c2: true\npoint is (0, 0)\nmutable_point is (0, 1)\ntuple is (5, 2)\n"
+  },
+  "scope_lifetime_1.rs": {
+    "page": "scope/lifetime.html",
+    "block": 1,
+    "sha256": "7732658524e20c519a3a468ecb823761f695ddc5a4020f07ae4393a15923bd9d",
+    "stdout": "borrow1: 3\nborrow2: 3\n"
+  },
+  "scope_lifetime_elision_1.rs": {
+    "page": "scope/lifetime/elision.html",
+    "block": 1,
+    "sha256": "929d7ab8981e10d6c52327691f71ab03c868c7e302327654573cd6152f0c8f2a",
+    "stdout": "`elided_input`: 3\n`annotated_input`: 3\n`elided_pass`: 3\n`annotated_pass`: 3\n"
+  },
+  "scope_lifetime_fn_1.rs": {
+    "page": "scope/lifetime/fn.html",
+    "block": 1,
+    "sha256": "5e12c0cf79863d4465749bc737cba92c26a024300af17ffff1f8c672006625c7",
+    "stdout": "`print_one`: x is 7\n`print_multi`: x is 7, y is 9\n`print_one`: x is 7\n`print_one`: x is 4\n"
+  },
+  "scope_lifetime_lifetime_coercion_1.rs": {
+    "page": "scope/lifetime/lifetime_coercion.html",
+    "block": 1,
+    "sha256": "2c962f3f8d362e1696846f351498b167e091519aa633937cb36c70b93c920ca9",
+    "stdout": "The product is 6\n2 is the first\n"
+  },
+  "scope_lifetime_methods_1.rs": {
+    "page": "scope/lifetime/methods.html",
+    "block": 1,
+    "sha256": "a11e0460b4f675a7cd3f729477ebe1208fbab0600641c44068a74c9049a01d7d",
+    "stdout": "`print`: 19\n"
+  },
+  "scope_lifetime_static_lifetime_1.rs": {
+    "page": "scope/lifetime/static_lifetime.html",
+    "block": 1,
+    "sha256": "c830d8d4378c1543d6eed394198b10459e8e1252e85e512f9a333565011129df",
+    "stdout": "static_string: I'm in read-only memory\ncoerced_static: 18\nNUM: 18 stays accessible!\n"
+  },
+  "scope_lifetime_struct_1.rs": {
+    "page": "scope/lifetime/struct.html",
+    "block": 1,
+    "sha256": "6a0b3e385d2ac0d5bea54763f416efe57b5e8ac7e2f236aee50fbf4abece9a42",
+    "stdout": "x is borrowed in Borrowed(18)\nx and y are borrowed in NamedBorrowed { x: 18, y: 15 }\nx is borrowed in Ref(18)\ny is *not* borrowed in Num(15)\n"
+  },
+  "scope_lifetime_trait_1.rs": {
+    "page": "scope/lifetime/trait.html",
+    "block": 1,
+    "sha256": "3fdbd5fb82aa288dbf52a4688b76132068ec8d925a3e87ec6d942c033af5eefe",
+    "stdout": "b is Borrowed { x: 10 }\n"
+  },
+  "scope_move_1.rs": {
+    "page": "scope/move.html",
+    "block": 1,
+    "sha256": "b191265042533cf1ea53eafd1dcc6f2a413f8cdd9e659d1256f97e80d9c0825c",
+    "stdout": "x is 5, and y is 5\na contains: 5\nDestroying a box that contains 5\n"
+  },
+  "scope_raii_1.rs": {
+    "page": "scope/raii.html",
+    "block": 1,
+    "sha256": "6022573148ded549fddd7a4a9ca656b960f3d76db5a0e6102ccbd2bf98c76118",
+    "stdout": ""
+  },
+  "scope_raii_2.rs": {
+    "page": "scope/raii.html",
+    "block": 2,
+    "sha256": "bf034d7e2fccff7040702e4707aa6783d2292c08e6631186c39ec261f6687727",
+    "stdout": "Made a ToDrop!\nToDrop is being dropped\n"
+  },
+  "std_hash_alt_key_types_1.rs": {
+    "page": "std/hash/alt_key_types.html",
+    "block": 1,
+    "sha256": "9c5e908f2b19f70f3849eee705173838a041163fddc17e9deacbda3d161cbf00",
+    "stdout": "Username: j.everyman\nPassword: psasword123\nAttempting logon...\nLogin failed!\nUsername: j.everyman\nPassword: password123\nAttempting logon...\nSuccessful logon!\nName: John Everyman\nEmail: j.everyman@email.com\n"
+  },
+  "std_str_2.rs": {
+    "page": "std/str.html",
+    "block": 2,
+    "sha256": "923f59c8d89fc52aaf85ad4123ec8b89ebdf0a8fd3c5987f6bd29013cce17696",
+    "stdout": "What are you doing? (\\x3F means ?) I'm writing Rust!\nUnicode character ℝ (U+211D) is called \"DOUBLE-STRUCK CAPITAL R\"\nString literals\n                        can span multiple lines.\n                        The linebreak and indentation here -><- can be escaped too!\n"
+  },
+  "std_str_3.rs": {
+    "page": "std/str.html",
+    "block": 3,
+    "sha256": "19db48d8f412841020cd0d1892e783057e6c30792a563aa4b5a349f7f311ef06",
+    "stdout": "Escapes don't work here: \\x3F \\u{211D}\nAnd then I said: \"There is no escape!\"\nA string with \"# in it. And even \"##!\n"
+  },
+  "trait_clone_1.rs": {
+    "page": "trait/clone.html",
+    "block": 1,
+    "sha256": "d92b3c00b1cd0c2a89937be3422e525338a620a2e8c6fb289a949cd979e44cb4",
+    "stdout": "original: Unit\ncopy: Unit\noriginal: Pair(1, 2)\nmoved: Pair(1, 2)\nclone: Pair(1, 2)\n"
+  },
+  "trait_drop_1.rs": {
+    "page": "trait/drop.html",
+    "block": 1,
+    "sha256": "c76c341aea0a7495044372270c6895ff1db65477ca9fabdfd4f41ab4f641241b",
+    "stdout": "Exiting block B\n> Dropping d\n> Dropping c\nJust exited block B\nExiting block A\n> Dropping b\nJust exited block A\n> Dropping a\nend of the main function\n"
+  },
+  "trait_iter_1.rs": {
+    "page": "trait/iter.html",
+    "block": 1,
+    "sha256": "72da0de990e90a233ca9738e80508673ea046f291944ddf6f69447cccb1e588f",
+    "stdout": "Four consecutive `next` calls on 0..3\n> Some(0)\n> Some(1)\n> Some(2)\n> None\nIterate through 0..3 using `for`\n> 0\n> 1\n> 2\nThe first four terms of the Fibonacci sequence are: \n> 0\n> 1\n> 1\n> 2\nThe next four terms of the Fibonacci sequence are: \n> 3\n> 5\n> 8\n> 13\nIterate the following array [1, 3, 3, 7]\n> 1\n> 3\n> 3\n> 7\n"
+  },
+  "trait_supertraits_1.rs": {
+    "page": "trait/supertraits.html",
+    "block": 1,
+    "sha256": "33cb43b4f148b77846ea564fdfba5ffe0dd07230a956ea63f36bf1e93b0cc260",
+    "stdout": "My name is Alice and I attend MIT. My favorite language is Rust. My Git username is alice_codes\n"
+  },
+  "types_alias_1.rs": {
+    "page": "types/alias.html",
+    "block": 1,
+    "sha256": "2da94ae5d40137434c8c3326ddb969e77279716bfdbae0c49639e8a59fb5885c",
+    "stdout": "5 nanoseconds + 2 inches = 7 unit?\n"
+  },
+  "types_inference_1.rs": {
+    "page": "types/inference.html",
+    "block": 1,
+    "sha256": "a343bcdc2044dd10ea954d69ab4f9d8cca34315acacc44660e35e5f2b7faeb29",
+    "stdout": "[5]\n"
+  },
+  "variable_bindings_1.rs": {
+    "page": "variable_bindings.html",
+    "block": 1,
+    "sha256": "cf5e3e8ab8b77c245cb8bec07146ed57d4ad0a281b836c7ef634530ee60b55e1",
+    "stdout": "An integer: 1\nA boolean: true\nMeet the unit value: ()\n"
+  },
+  "variable_bindings_scope_2.rs": {
+    "page": "variable_bindings/scope.html",
+    "block": 2,
+    "sha256": "26062d25b62d7686fd78acadc812908c1ae1deda4ccf8d734f8b511592c23019",
+    "stdout": "before being shadowed: 1\nshadowed in inner block: abc\noutside inner block: 1\nshadowed in outer block: 2\n"
+  }
+}

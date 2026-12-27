@@ -52,8 +52,12 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           rustc --version
+      - name: Verify the original Rust By Example programs
+        run: |
+          rustup component add rust-docs --toolchain "$RUSTUP_TOOLCHAIN"
+          python tools/verify_examples.py
       - name: Compare every parity case to a live compiler
-        run: python tools/parity.py --require-rustc
+        run: python tools/parity.py --require-rustc -j 2
       - name: Compare generated programs, examples and third-party corpus
         run: python tools/differential.py --count 32 --examples --corpus
       - name: Compare local packages with offline Cargo

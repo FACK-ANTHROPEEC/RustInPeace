@@ -1,6 +1,6 @@
-# Real-world Rust corpus
+# Third-party Rust regression corpus
 
-These 15 third-party Rust programs are kept **unmodified**. The Python suite
+These 100 third-party Rust programs are kept **unmodified**. The Python suite
 exercises the corpus against expected results. To compile and run both
 implementations on your machine, use the following command from the repository root.
 
@@ -13,6 +13,41 @@ a function named `try` and is compiled in edition 2015. File I/O runs with a
 temporary UTF-8 fixture. For the hash map example, the runner compares the
 parsed entries independently of output order. Other text comparisons normalize
 line endings and check both output streams and the exit status.
+
+## Rust By Example
+
+The [85 programs](rust-by-example) come from the English edition of
+[Rust By Example](https://doc.rust-lang.org/rust-by-example/) included with
+`rustc 1.98.1 (48a229cea 2026-09-01)`. Copyright 2014 Jorge Aparicio and
+The Rust Project Developers ([contributors](https://thanks.rust-lang.org)).
+Distributed here under the [MIT option](rust-by-example/LICENSE-MIT) of
+the upstream dual license.
+
+Each file contains one complete Rust 2021 playground program. Extraction
+decodes HTML entities and includes the lines hidden in the rendered book.
+The [manifest](rust-by-example/cases.json) gives the relative HTML page,
+one-based playground block, SHA-256 of the UTF-8 source with LF line endings
+and the stdout captured from native Rust. Expected exit status is zero
+with empty stderr. Some examples use assertions without printing.
+The unit suite compares both debug and release scripts with these snapshots.
+
+With the same toolchain and its `rust-docs` component installed, check every
+file against the local documentation without downloading or executing code.
+
+```sh
+python tools/verify_examples.py
+```
+
+The initial selection tried to compile candidate programs first and skipped
+rejected candidates before native comparison. This biases the pass rate.
+Use the [independent survey protocol](../docs/BLIND.md) for comparisons on
+previously unseen programs. The selected examples exercise repeatable
+behaviour across different language features. They include [custom iteration](rust-by-example/trait_iter_1.rs),
+[mutation through a reference](rust-by-example/flow_control_for_7.rs),
+[associated types](rust-by-example/generics_assoc_items_types_2.rs) and
+[nested Debug output](rust-by-example/primitives_tuples_1.rs).
+These are teaching programs. The corpus does not sample Cargo packages
+at random or estimate the share of the Rust ecosystem that will work.
 
 ## The Computer Language Benchmarks Game
 
