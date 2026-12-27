@@ -10,7 +10,7 @@ from importlib.resources import files
 
 def _resource(name):
     # Traversable resources work in ordinary installs and in a zip application.
-    return files(__package__).joinpath(name).read_text(encoding="utf-8")
+    return files(__package__ or "rustinpeace").joinpath(name).read_text(encoding="utf-8")
 
 
 RUNTIME = _resource("runtime.py")
