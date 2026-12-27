@@ -24,7 +24,7 @@ class LocalCrates(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.app = self.root / "app"
 
     def put(self, path, text):
