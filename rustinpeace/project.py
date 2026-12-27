@@ -31,6 +31,7 @@ class Project:
     manifest: Path | None = None
     dependency_features: tuple[tuple[str, str], ...] = ()
     optional_dependencies: frozenset[str] = frozenset()
+    workspace_features: tuple[tuple[Path, frozenset[str], bool], ...] = ()
 
     @property
     def kind(self):
@@ -114,7 +115,8 @@ def _library(root, package_name, data):
 
 
 def resolve_targets(arg=None, *, library=False, binary=None, integration=None,
-                    test=False, multiple=False, run=False, features=(), defaults=True, all_features=False):
+                    test=False, multiple=False, run=False, features=(), defaults=True,
+                    all_features=False, _member=False):
     """Select targets for one invocation, before reading any Rust sources."""
     if sum((library, binary is not None, integration is not None)) > 1:
         raise CompileError("choose only one of `--lib`, `--bin` and `--test`")
@@ -133,6 +135,12 @@ def resolve_targets(arg=None, *, library=False, binary=None, integration=None,
         root = path
     manifest = root / "Cargo.toml"
     data, deps = read_manifest(manifest)
+    if (not _member and path.is_dir() and "workspace" in data
+            and ("package" not in data or "default-members" in data["workspace"])):
+        from .workspace import workspace_targets
+        return workspace_targets(root, data, library=library, binary=binary, integration=integration,
+                                 test=test, multiple=multiple, run=run, features=features,
+                                 defaults=defaults, all_features=all_features)
     pkg = data.get("package", {})
     active, forwarded, optional = feature_requests(data, features, defaults=defaults, all_features=all_features)
     fallback = (root.resolve().name or "main") if path.is_dir() else path.stem

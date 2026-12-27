@@ -1,8 +1,8 @@
 """Infer closure captures from resolved place accesses in the checked body."""
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 
 from . import ast_nodes as A
-from .checker_types import base, compat, fn_type_parts, is_float, is_fn_type, is_infer_var, is_int, is_numeric, unknown
+from .checker_types import base, compat, fn_type_parts, infer_slots, is_float, is_fn_type, is_infer_var, is_int, is_numeric, unknown
 from .diagnostics import CompileError, Label
 from .places import Place, overlaps
 from .types import is_mut_ref
@@ -32,8 +32,15 @@ class CaptureFrame:
 
 
 class ClosureMixin:
+    def _check_pointer_target(self, expected, expr):
+        if expected and is_fn_type(expected) and getattr(expr, "has_captures", False):
+            raise CompileError("capturing closure cannot be coerced to a function pointer",
+                               code="E0308", span=expr.span,
+                               note="a function pointer has no storage for captured values")
+
     def _finish_captures(self, e, frame):
         loans = []
+        e.has_captures = bool(frame.uses)
         e.owned_captures = {}
         e.closure_kind = "fn"
         for place, (access, node) in frame.uses.items():
@@ -78,14 +85,14 @@ class ClosureMixin:
         ptys = []
         for i, p in enumerate(e.params):
             pty = p.ty
-            if pty is None and expected is not None:
-                cand = expected[i]
-                if cand and (is_infer_var(base(cand)) or not unknown(cand)):
-                    pty = cand
-            if pty is None and expected is None:
-                pty = self.fresh_infer()
-                self.closure_params.add(pty)
-            if pty is None or (unknown(pty) and not is_infer_var(base(pty))):
+            if pty is None:
+                pty = expected[i] if expected is not None else self.fresh_infer()
+            # Tuple fields, dereferences and container elements can all
+            # constrain the parameter through an operation in the body.
+            slots = infer_slots(pty)
+            self.closure_params.update(slots)
+            if (pty is None or (unknown(pty) and not slots)
+                    or (is_infer_var(pty) and isinstance(p.pat, A.PatSlice))):
                 shown = p.name if p.name else "_"
                 raise CompileError(
                     "type annotations needed", code="E0282", span=p.span,
@@ -118,9 +125,12 @@ class ClosureMixin:
         try:
             for p, pty in zip(e.params, ptys):
                 if p.pat is not None:
-                    self._check_pattern(p.pat, pty)
+                    refutable, _ = self._check_pattern(p.pat, pty)
+                    if refutable:
+                        raise CompileError("refutable pattern in closure argument", code="E0005",
+                                           span=p.pat.span)
                 else:
-                    var = self.bind_var(p.name, pty, False, p.span)
+                    var = self.bind_var(p.name, pty, p.mutable, p.span)
                     var.declaration = p
                     self.scopes[-1][p.name] = var
             if isinstance(e.body, A.BlockExpr):
@@ -188,6 +198,7 @@ class ClosureMixin:
                 self._set_inferred_literal(arg, ty, default, op=expr.op)
             elif not is_numeric(ty) and ty not in ("String", "str", "bool"):
                 raise CompileError(f"cannot apply `{expr.op}` to `{ty}`", code="E0369", span=expr.span)
+        self._finish_generic_calls()
         for name, var, span in self.fn_vars.values():
             decl = getattr(var, "declaration", None)
             if not isinstance(decl, A.Let):
@@ -197,7 +208,7 @@ class ClosureMixin:
                 raise CompileError("type annotations needed", code="E0282", span=span,
                                    labels=[Label(span, "cannot infer type", True)],
                                    help=f"add a type annotation for `{name}`")
-        if self.closure_params or self.literal_defaults:
+        if self.closure_params or self.literal_defaults or self.infer.pending_calls:
             # Place concrete widths in the HIR before generating arithmetic,
             # copying, formatting or destruction for the closure body.
             pending = [fn.body]
@@ -206,8 +217,13 @@ class ClosureMixin:
                 if isinstance(node, (list, tuple)):
                     pending.extend(node)
                 elif is_dataclass(node) and not isinstance(node, A.Span):
-                    if getattr(node, "ty", None) and "?" in node.ty:
-                        node.ty = self.resolve_ty(node.ty)
+                    for attr in ("ty", "matched_ty", "bound_ty"):
+                        ty = getattr(node, attr, None)
+                        if ty and "?" in ty:
+                            setattr(node, attr, self.resolve_ty(ty))
+                    if isinstance(node, A.PatSlice) and hasattr(node, "layout"):
+                        elem = self.resolve_ty(node.layout.element)
+                        node.layout = replace(node.layout, element=elem)
                     if isinstance(node, A.Closure):
                         node.param_types = [self.resolve_ty(t) for t in node.param_types]
                         node.ret_ty = self.resolve_ty(node.ret_ty)

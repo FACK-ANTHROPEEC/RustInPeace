@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .checker_types import Borrow, Var
+from .places import JumpTargets
 
 
 @dataclass(frozen=True)
@@ -97,3 +98,13 @@ class LoopFrame:
     backedges: list[FlowState] = field(default_factory=list)
     depth: int = 0
     break_loans: list[Borrow] = field(default_factory=list)
+    targets: JumpTargets | None = None
+    outer_ids: dict = field(default_factory=dict)
+
+    def live_targets(self, lookup):
+        """Identify any entry binding hidden by the current lexical scope."""
+        if self.targets is None:
+            return JumpTargets(set(), set())
+        hidden = {name: key for name, key in self.outer_ids.items()
+                  if id(lookup(name)) != key}
+        return self.targets.renamed(hidden)

@@ -1,13 +1,13 @@
 """Statement / block / control-flow checking (fns, lets, loops, blocks)."""
 
 from . import ast_nodes as A
-from .numeric import numeric_bindings
-from .places import block_liveness, names_in
+from .numeric import integer_choices, numeric_bindings
+from .places import JumpTargets, block_liveness, condition_successors, loop_targets
 from . import types as _ir
 from .diagnostics import CompileError, Label
 from .checker_types import (
-    InferCtx, Var, _format_compact, array_parts, base, compat, is_infer_var, is_fn_type, is_int,
-    is_tuple, norm_unknown, slice_elem, subst_type, tuple_elems, type_head, unknown,
+    InferCtx, Var, _format_compact, array_parts, base, compat, infer_slots, is_infer_var, is_int,
+    is_tuple, norm_unknown, slice_elem, subst_assoc, subst_type, tuple_elems, type_head, unknown,
 )
 
 
@@ -26,31 +26,53 @@ class StmtMixin:
         self.borrow_target_depth = None
         self.live_after = set()
         self.closure_outer = []
-        self.cur_tbounds = {tp.name: list(tp.bounds) for tp in (fn.tparams or [])}
+        self.cur_tbounds = {tp.name: list(self._expanded_bounds(tp.bounds, tp.name))
+                            for tp in (fn.tparams or [])}
+        self.cur_equalities = {(tp.name, trait, key): rhs for tp in fn.tparams or ()
+                               for trait, key, rhs in tp.equalities}
+        projections = {}
+        for tp in fn.tparams or ():
+            for bound in tp.bounds:
+                name, args = type_head(bound)
+                if name in ("Iterator", "IntoIterator") and args:
+                    self.cur_equalities[tp.name, name, "Item"] = args[0]
+        for (owner, trait, key), rhs in self.cur_equalities.items():
+            projections[f"{owner}::{key}"] = rhs
+            projections[f"<{owner} as {trait}>::{key}"] = rhs
+        for tp in fn.tparams or ():
+            for subject, bounds in tp.predicates.items():
+                key = subst_assoc(subject, projections)
+                self.cur_tbounds.setdefault(key, []).extend(bounds)
         td = getattr(fn, "trait_default_of", None)
         if td:
-            sup = list(getattr(self, "trait_supertraits", {}).get(td, []))
-            self.cur_tbounds["Self"] = [td] + sup
+            params = self.trait_params.get(td, ())
+            bound = td + ("<" + ",".join(tp.name for tp in params) + ">" if params else "")
+            self.cur_tbounds["Self"] = list(self._expanded_bounds([bound], "Self"))
         self.fn_vars = {}
         self.int_lit_vars = {}
         self.infer = InferCtx()
         self.closure_params = set()
         self.literal_defaults = []
         self.closure_ops = []
+        self.pending_ref_patterns = []
         self.cur_allows = self.expand_allows(getattr(fn, "allows", None) or [])
         self_type = getattr(fn, "self_type", None)
         if fn.self_kind is not None:
-            self.scopes[0]["self"] = Var(
-                self_type or fn.target, mutable=fn.self_kind in ("mut", "value"))
+            # Keep the receiver's reference shape, including through aliases,
+            # match ergonomics and reborrows. Only the referent is mutable
+            # for `&mut self`, not the binding that points to it.
+            prefix = {"ref": "&", "mut": "&mut ", "value": ""}[fn.self_kind]
+            self.scopes[0]["self"] = Var(prefix + (self_type or fn.target),
+                                         mutable=fn.self_kind == "value")
         selfmap = {"Self": self_type} if self_type else {}
         fn.body.self_type = self_type
         for p in fn.params:
             self._validate_dyn_in_type(p.ty, p.span)
             self.scopes[0][p.name] = self.bind_var(
-                p.name, subst_type(p.ty, selfmap), p.mutable, p.span)
+                p.name, subst_type(subst_assoc(p.ty, projections), selfmap), p.mutable, p.span)
             self.scopes[0][p.name].declaration = p
         self._validate_dyn_in_type(fn.ret, getattr(fn, "span", None))
-        ret_ty = subst_type(fn.ret, selfmap)
+        ret_ty = subst_type(subst_assoc(fn.ret, projections), selfmap)
         self.cur_ret = ret_ty
         err_before = len(self.errors)
         try:
@@ -63,7 +85,7 @@ class StmtMixin:
                         v = self.lookup(fn.body.tail.name)
                         if v is not None:
                             tail_t = self.resolve_ty(v.type)
-                if not compat(ret_ty, tail_t):
+                if not self._compatible_return(ret_ty, tail_t):
                     self.type_mismatch(ret_ty, base(tail_t), fn.body.tail.span)
             elif ret_ty == "()":
                 pass
@@ -78,6 +100,8 @@ class StmtMixin:
                     note="function has no tail expression and not all control paths return a value")
             if len(self.errors) == err_before:
                 self._finish_inference(fn)
+                for pat in self.pending_ref_patterns:
+                    self._check_borrowed_pattern(pat)
                 for _, var, span in self.fn_vars.values():
                     self.drop_check.needs_drop(self.resolve_ty(var.type), span)
         finally:
@@ -85,10 +109,11 @@ class StmtMixin:
                 self.emit_fn_warnings(fn)
             finally:
                 self.cur_tbounds = {}
+                self.cur_equalities = {}
                 self.cur_ret = None
                 self.fn_vars = {}
                 self.int_lit_vars = {}
-                self.cur_allows = set()
+                self.cur_allows = {}
 
     def block_diverges(self, block):
         if hasattr(block, "diverges"):
@@ -140,16 +165,22 @@ class StmtMixin:
             return self.block_diverges(s.body)
         return False
 
-    def check_block(self, block, tail_hint=None, as_expr=False, function_body=False):
+    def check_block(self, block, tail_hint=None, as_expr=False, function_body=False, *,
+                    reborrow_tail=True, pattern_scope=False):
         self.scopes.append({})
-        depth = len(self.scopes)
+        # Loop and arm bindings occupy the scope immediately outside
+        # their body, but their storage ends on the same outgoing edge.
+        depth = len(self.scopes) - int(pattern_scope)
         continuation = self.live_after
-        before, after = block_liveness(block, continuation)
-        hints = numeric_bindings(block, tail_hint)
+        before, after, tail_live = block_liveness(
+            block, continuation, self.lookup, jumps=self._jump_targets())
+        hints = numeric_bindings(block, tail_hint, constants=self.consts)
         self._retain_live(before)
         outer_temporaries = {id(b) for b in self.borrows if b.holder is None}
         reachable = self.flow_reachable
         block.diverges = False
+        parent_imports = self.block_imports
+        self.block_imports = getattr(block, "import_scopes", ())
         try:
             diverged = False
             warned = False
@@ -161,20 +192,23 @@ class StmtMixin:
                               label="any code following this expression is unreachable")
                 self.flow_reachable = reachable and not diverged
                 self.live_after = after[i]
-                if isinstance(s, (A.Loop, A.For, A.While, A.WhileLet)):
-                    self.live_after = after[i] | names_in(s)
                 try:
                     if isinstance(s, A.Let):
                         s.numeric_hint = hints.get(id(s))
                     self.check_stmt(s)
                 except CompileError as err:
+                    # The rest of a lowered assignment only consumes these
+                    # temporaries. Do not diagnose unbound synthetic names
+                    # after their defining pattern has already failed.
+                    if hasattr(s, "destinations"):
+                        raise
                     self.errors.append(err)
                 self.borrows = [b for b in self.borrows if b.holder or id(b) in outer_temporaries]
                 self._retain_live(after[i])
                 if self.stmt_diverges(s):
                     diverged = True
             self.flow_reachable = reachable and not diverged
-            self.live_after = continuation
+            self.live_after = tail_live
             block.diverges = diverged
             if block.tail is not None:
                 if diverged:
@@ -184,10 +218,17 @@ class StmtMixin:
                 try:
                     tail_t = self.check_expr(block.tail, hint=tail_hint)
                     if function_body:
+                        self._check_pointer_target(tail_hint, block.tail)
+                    # A known reference target gives block/arm tails a coercion
+                    # site, just as an explicitly typed let binding would.
+                    borrowed = (reborrow_tail and tail_hint and not function_body
+                                and self._reborrow_argument(block.tail, tail_hint))
+                    if function_body:
                         self.check_return_borrow(block.tail)
                     else:
                         self._check_block_escape(block, depth, continuation)
-                    self.move_if_needed(block.tail)
+                    if not borrowed:
+                        self.move_if_needed(block.tail)
                     block.diverges = diverged or tail_t == "!"
                     return "!" if diverged else tail_t
                 except CompileError as err:
@@ -200,6 +241,7 @@ class StmtMixin:
             self._check_block_escape(block, depth, continuation)
             return "()"
         finally:
+            self.block_imports = parent_imports
             self.flow_reachable = reachable
             self.live_after = continuation
             self.borrows = [b for b in self.borrows if b.depth < depth]
@@ -229,6 +271,8 @@ class StmtMixin:
         elif isinstance(s, (A.Break, A.Continue)):
             self.check_loop_jump(s)
         elif isinstance(s, A.UnsafeStmt):
+            if self._lint_level("unsafe_code", default="allow") != "allow":
+                self.warn("unsafe_code", "usage of an unsafe block", s.span)
             self.unsafe_depth += 1
             try:
                 self.check_block(s.body)
@@ -249,31 +293,7 @@ class StmtMixin:
         def _walk(node):
             if isinstance(node, _ir.WildcardType):
                 return _ir.InferVar(int(self.fresh_infer()[1:]))
-            if isinstance(node, _ir.RefType):
-                ni = _walk(node.inner)
-                return node if ni is node.inner else _ir.RefType(ni, mut=node.mut)
-            if isinstance(node, _ir.TupleType):
-                ne = tuple(_walk(x) for x in node.elems)
-                return node if ne == node.elems else _ir.TupleType(ne)
-            if isinstance(node, _ir.ArrayType):
-                ne = _walk(node.elem)
-                return node if ne is node.elem else _ir.ArrayType(ne, node.length)
-            if isinstance(node, _ir.SliceType):
-                ne = _walk(node.elem)
-                return node if ne is node.elem else _ir.SliceType(ne)
-            if isinstance(node, _ir.NamedType):
-                if not node.args:
-                    return node
-                na = tuple(_walk(a) for a in node.args)
-                return node if na == node.args else _ir.NamedType(node.name, na)
-            if isinstance(node, _ir.AssocType):
-                nb = _walk(node.base)
-                return node if nb is node.base else _ir.AssocType(nb, node.name, node.trait)
-            if isinstance(node, _ir.FnType):
-                np = tuple(_walk(p) for p in node.params)
-                nr = _walk(node.ret)
-                return node if (np == node.params and nr is node.ret) else _ir.FnType(np, nr)
-            return node
+            return _ir.map_children(node, _walk)
 
         res = _walk(parsed)
         return t if res is parsed else _format_compact(res)
@@ -294,12 +314,13 @@ class StmtMixin:
             if source.type != "i32" and source.type != new_ty:
                 return False
         value = getattr(getattr(source, "declaration", None), "value", None)
-        if self._is_unsuffixed_int_lit(value):
-            n = value.value if isinstance(value, A.IntLit) else -value.expr.value
-            self._check_int_range(n, new_ty, value.span)
-            value.ty = new_ty
-            if isinstance(value, A.Unary):
-                value.expr.ty = new_ty
+        for result in integer_choices(value):
+            if self._is_unsuffixed_int_lit(result):
+                n = result.value if isinstance(result, A.IntLit) else -result.expr.value
+                self._check_int_range(n, new_ty, result.span)
+                if isinstance(result, A.Unary):
+                    result.expr.ty = new_ty
+            result.ty = new_ty
         source = var
         while source is not None:
             source.type = new_ty
@@ -322,7 +343,7 @@ class StmtMixin:
         no access to the value, even when x was moved or left uninitialized.
         An index, dereference or call still needs ordinary evaluation.
         """
-        if isinstance(expr, A.Ident) and not expr.turbofish:
+        if isinstance(expr, A.Ident) and not expr.turbofish and not expr.resolved_item:
             var = self.lookup(expr.name)
             if var is not None:
                 expr.ty = self.resolve_ty(var.type)
@@ -336,7 +357,9 @@ class StmtMixin:
     def check_let(self, s):
         if s.ty:
             self._validate_dyn_in_type(s.ty, s.span)
-        hint = self._replace_wildcards(self.norm_type(s.ty)) if s.ty else getattr(s, "numeric_hint", None)
+        # Numeric use sites guide literal inference, but never act as a
+        # declaration. An explicit suffix or a concrete producer wins.
+        hint = self._replace_wildcards(self.norm_type(s.ty)) if s.ty else None
         if s.ty:
             self.declarations.validate(self.norm_type(s.ty), s.span, set(self.cur_tbounds) | {"Self"})
         if s.value is None:
@@ -344,10 +367,10 @@ class StmtMixin:
                 if hint is None:
                     raise CompileError("type annotations needed", code="E0282", span=s.span)
                 return
-            var = self.bind_var(s.name, hint or self.fresh_infer(), s.mutable, s.span)
+            var = self.bind_var(s.name, hint or getattr(s, "numeric_hint", None) or self.fresh_infer(), s.mutable, s.span)
             var.assigned = var.initialized = False
             var.declaration = s
-            self.scopes[-1][s.name] = var
+            self._bind_local(s.name, var)
             self.int_lit_vars.pop(s.name, None)
             return
         prev_target, prev_depth = self.borrow_target, self.borrow_target_depth
@@ -357,7 +380,13 @@ class StmtMixin:
             t = self._wildcard_place(s.value) if s.name == "_" and not s.pat else None
             s.place_only = t is not None
             if not s.place_only:
-                t = self.check_expr(s.value, hint=hint)
+                if s.else_block:
+                    with self._used_later(s.else_block):
+                        t = self.check_expr(s.value, hint=hint or getattr(s, "numeric_hint", None))
+                else:
+                    expected = (self._assignment_hint(s.pat, s.destinations)
+                                if hasattr(s, "destinations") else hint or getattr(s, "numeric_hint", None))
+                    t = self.check_expr(s.value, hint=expected)
         finally:
             self.borrow_target, self.borrow_target_depth = prev_target, prev_depth
         hint_se = slice_elem(base(hint)) if hint is not None else None
@@ -388,11 +417,9 @@ class StmtMixin:
             t = self.resolve_ty(hint)
         else:
             t = self.resolve_ty(norm_unknown(t, hint))
-            thead, targs = type_head(_ir.strip_all_refs(t))
-            defer_infer = targs is not None and thead in ("Vec", "HashMap", "BTreeMap", "HashSet", "Iter", "Once", "Box", "Option")
-            if is_fn_type(t) or t in self.closure_params:
-                defer_infer = True
-            if unknown(t) and not defer_infer:
+            # Any structured type with named slots can be constrained by a
+            # later use. Anonymous holes cannot be solved this way.
+            if unknown(t) and not infer_slots(t):
                 shown = s.name if s.pat is None else "(..)"
                 raise CompileError(
                     "type annotations needed", code="E0282", span=s.span,
@@ -416,7 +443,8 @@ class StmtMixin:
                 raise CompileError("refutable pattern in local binding", code="E0005",
                                    span=s.pat.span, help="handle the failure case with `let...else` or `if let`")
             self._move_pattern(s.pat, s.value, t)
-            self.scopes[-1].update(bindings)
+            for name, var in bindings.items():
+                self._bind_local(name, var)
             self._store_pattern_loans(bindings, s.value)
             return
         if s.name == "_":
@@ -443,17 +471,30 @@ class StmtMixin:
             ckind = getattr(self.lookup(s.value.name), "closure_kind", ckind)
         if ckind is not None:
             var.closure_kind = ckind
+            var.has_captures = getattr(s.value, "has_captures", False)
         iv = getattr(self, "int_lit_vars", None)
         if hint is None and is_int(t) and isinstance(s.value, A.Ident) and iv:
             origin = iv.get(s.value.name)
             if origin is not None and origin is self.lookup(s.value.name):
                 var.numeric_origin = origin
-        self.scopes[-1][s.name] = var
+        self._bind_local(s.name, var)
         if iv is not None:
-            if hint is None and (self._is_unsuffixed_int_lit(s.value) or hasattr(var, "numeric_origin")):
+            if (hint is None and not getattr(s, "numeric_hint", None)
+                    and (integer_choices(s.value) or hasattr(var, "numeric_origin"))):
                 iv[s.name] = var
             else:
                 iv.pop(s.name, None)
+
+    def _compatible_return(self, expected, actual):
+        # An opaque iterator result hides the concrete cursor, but still
+        # promises exactly its declared item type (including references).
+        if expected.startswith("Iter<") and actual != "!":
+            elem = self._unwrap_iter_elem(actual) or self._bound_item(actual, iterator=True)
+            if not elem and type_head(actual)[0] in self.iter_items:
+                elem = self._iterator_item(actual)
+            if elem is not None:
+                return self._same_item(elem, _ir.unwrap_generic(expected, "Iter"))
+        return compat(expected, actual)
 
     def check_return(self, s):
         if self.cur_ret is None and self.fn_info is None:
@@ -466,12 +507,13 @@ class StmtMixin:
                 self.type_mismatch(ret, "()", s.span)
             return
         t = self.check_expr(s.expr, hint=ret)
+        self._check_pointer_target(ret, s.expr)
         if ret == "?" and self.closure_outer and t != "!":
             self.cur_ret = t
         if isinstance(s.expr, A.Ident) and is_int(ret):
             if self.refine_int_lit_var(s.expr.name, ret):
                 t = ret
-        if not compat(ret, t):
+        if not self._compatible_return(ret, t):
             if self._dyn_coerce(ret, t, s.expr.span):
                 t = ret
             else:
@@ -485,6 +527,8 @@ class StmtMixin:
         if not self.loop_stack:
             raise CompileError(f"`{keyword}` outside of a loop", code="E0268", span=jump.span)
         frame = self.loop_stack[-1]
+        targets = self._jump_targets()
+        successor = targets.exit if is_break else targets.head
         if is_break:
             if jump.value is not None and frame.kind != "loop":
                 raise CompileError(f"`break` with value from a `{frame.kind}` loop",
@@ -492,7 +536,8 @@ class StmtMixin:
                                    help="only a `loop` expression can yield a value with `break`")
             t = "()"
             if jump.value is not None:
-                t = self.check_expr(jump.value, hint=frame.hint or frame.break_type)
+                with self._live_suffix(successor):
+                    t = self.check_expr(jump.value, hint=frame.hint or frame.break_type)
                 self.move_if_needed(jump.value)
             if t == "!":
                 return "!"
@@ -506,55 +551,77 @@ class StmtMixin:
             # reference into the loop body's locals cannot leave the body.
             values = getattr(jump.value, "loans", ()) if is_break else ()
             escaping = [b for b in state.loans if b.holder_id in frame.entry.bindings
-                        and b.holder in self.live_after]
+                        and (b.until_drop or b.holder in successor or b.holder_id in successor)]
             for loan in (*values, *escaping):
                 if self._local_owner(loan, frame.depth):
+                    if loan.temporary:
+                        raise CompileError("temporary value dropped while borrowed",
+                                           code="E0716", span=loan.span)
                     raise CompileError(f"`{loan.name}` does not live long enough",
                                        code="E0597", span=loan.span)
             for loan in values:
                 if loan not in frame.break_loans:
                     frame.break_loans.append(loan)
             state.loans = tuple(b for b in state.loans
-                                if b in frame.entry.loans or b.holder_id in frame.entry.bindings)
+                                if (b.holder is None and b in frame.entry.loans) or b in escaping)
             (frame.exits if is_break else frame.backedges).append(state)
         return "!"
 
     def check_while(self, s):
+        targets = loop_targets(s, self.live_after)
+        successors = condition_successors(s, targets)
+
         def one_pass():
-            self._check_condition(s.cond)
+            with self._live_suffix(successors):
+                self._check_condition(s.cond)
             self.loop_stack[-1].exits.append(self.snapshot_moved())
             return self.check_block(s.body)
-        self._loop_two_passes(one_pass, kind="while")
+        self._loop_two_passes(one_pass, kind="while", targets=targets)
 
     def check_loop(self, s, hint=None):
-        continuation = self.live_after
-        self.live_after = continuation | names_in(s.body)
-        try:
-            frame = self._loop_two_passes(lambda: self.check_block(s.body),
-                                          kind="loop", hint=hint)
-        finally:
-            self.live_after = continuation
+        frame = self._loop_two_passes(lambda: self.check_block(s.body),
+                                      kind="loop", hint=hint, targets=loop_targets(s, self.live_after))
         s.result_loans = tuple(frame.break_loans)
         s.ty = frame.break_type or "!"
         return s.ty
 
     def check_while_let(self, s):
+        targets = loop_targets(s, self.live_after)
+        successors = condition_successors(s, targets)
+
         def one_pass():
             outer = {id(b) for b in self.borrows}
             try:
-                t = self.check_expr(s.value)
+                with self._live_suffix(successors):
+                    t = self.check_expr(s.value)
                 self.loop_stack[-1].exits.append(self.snapshot_moved())
                 self.scopes.append({})
                 try:
                     self._check_match_binding(s.pattern, s.value, t)
-                    return self.check_block(s.body)
+                    with self._live_suffix(self._jump_targets().head):
+                        return self.check_block(s.body, pattern_scope=True)
                 finally:
                     self.scopes.pop()
             finally:
                 self.borrows = [b for b in self.borrows if b.holder or id(b) in outer]
-        self._loop_two_passes(one_pass, kind="while")
+        self._loop_two_passes(one_pass, kind="while", targets=targets)
 
     def check_for(self, s):
+        targets = loop_targets(s, self.live_after)
+        # Desugar `for` to a hidden iterator binding. Its reference is
+        # needed for the next call to next(), not after an early exit.
+        # A yielded item can keep a separate loan alive beyond the loop.
+        self.scopes.append({})
+        depth = len(self.scopes)
+        try:
+            with self._live_suffix(targets.head):
+                self._check_for_loop(s, targets)
+            self._check_block_escape(None, depth, targets.exit)
+        finally:
+            self.borrows = [b for b in self.borrows if b.depth < depth]
+            self.scopes.pop()
+
+    def _check_for_loop(self, s, targets):
         it = s.iter
         elem = None
         outer = {id(b) for b in self.borrows}
@@ -589,6 +656,12 @@ class StmtMixin:
             elem = self._into_item(t, it.span)
             self.move_if_needed(it)
         s.elem_ty = elem
+        cursor = Var(getattr(it, "ty", None) or "Range")
+        self.scopes[-1]["$iterator"] = cursor
+        self.borrows = [b for b in self.borrows if b.holder or id(b) in outer]
+        self._store_loans("$iterator", cursor, it, extend_temporary=True)
+        targets = JumpTargets(targets.head | {id(cursor)}, targets.exit)
+        s.loans = self._iterator_item_loans(cursor, elem)
         flexible = isinstance(it, A.Range) and a_is_lit and b_is_lit and s.pat is None
 
         def one_pass():
@@ -605,7 +678,12 @@ class StmtMixin:
                     self.scopes[-1][s.var] = binding
                     if flexible:
                         self.int_lit_vars[s.var] = binding
-                result = self.check_block(s.body)
+                if s.pat is not None:
+                    self._store_pattern_loans(self.scopes[-1], s)
+                elif s.loans:
+                    self._store_loans(s.var, binding, s)
+                with self._live_suffix(self._jump_targets().head):
+                    result = self.check_block(s.body, pattern_scope=True)
                 if flexible and binding.type != s.elem_ty:
                     s.elem_ty = binding.type
                     for limit in (it.start, it.end):
@@ -619,10 +697,7 @@ class StmtMixin:
                         self.int_lit_vars[s.var] = previous
                 self.scopes.pop()
 
-        try:
-            self._loop_two_passes(one_pass, kind="for")
-        finally:
-            self.borrows = [b for b in self.borrows if b.holder or id(b) in outer]
+        self._loop_two_passes(one_pass, kind="for", targets=targets)
 
     def _iter_elem(self, bt, span):
         vec_elem = _ir.unwrap_generic(bt, "Vec")
@@ -644,11 +719,11 @@ class StmtMixin:
             return args[0]
         if head in ("HashMap", "BTreeMap") and args and len(args) == 2:
             return f"({args[0]},{args[1]})"
-        if head == "HashSet" and args and len(args) == 1:
+        if head in ("HashSet", "VecDeque") and args and len(args) == 1:
             return args[0]
         if head in self.iter_items:
             return self._iterator_item(bt)
         raise CompileError(
             f"`{bt}` is not an iterator", code="E0277", span=span,
-            note="this compiler iterates over ranges, Vec<T>, HashMap<K,V>, BTreeMap<K,V>, HashSet<T>, "
+            note="this compiler iterates over ranges, Vec<T>, VecDeque<T>, HashMap<K,V>, BTreeMap<K,V>, HashSet<T>, "
                  "arrays, &v, v.iter(), v.chars(), iterator adapters and types implementing `Iterator`")

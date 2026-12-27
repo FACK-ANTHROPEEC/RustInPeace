@@ -2,7 +2,8 @@
 
 Every node carries a Span so the diagnostics can point at source like rustc does.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from functools import lru_cache
 from typing import Optional
 
 
@@ -17,6 +18,12 @@ class Span:
 
 def _default_span():
     return Span(1, 1, 1, 1)
+
+
+@lru_cache(maxsize=256)
+def node_fields(cls):
+    """Share field names across AST passes without caching mutable nodes."""
+    return tuple(f.name for f in fields(cls) if f.name != "span")
 
 
 # ---------------------------------------------------------------- expressions
@@ -64,6 +71,7 @@ class Ident:
     name: str
     span: Span = field(default_factory=_default_span)
     turbofish: Optional[list] = None
+    resolved_item: bool = False  # the resolver selected an item, never a local
 
 
 @dataclass
@@ -226,6 +234,7 @@ class ClosureParam:
     name: Optional[str] = None      # simple identifier parameter
     ty: Optional[str] = None        # explicit annotation, if any
     pat: Optional[object] = None    # pattern parameter, e.g. `|(i, x)|`
+    mutable: bool = False
     span: Span = field(default_factory=_default_span)
 
 
@@ -270,6 +279,14 @@ class PatLit:
 
 
 @dataclass
+class PatRange:
+    start: Optional[PatLit]
+    end: Optional[PatLit]
+    inclusive: bool
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class PatPath:
     parts: list
     sub: list
@@ -292,6 +309,12 @@ class PatTuple:
 
 
 @dataclass
+class PatSlice(PatTuple):
+    # The rest slot is present in items (a wildcard or a binding).
+    rest_index: Optional[int] = None
+
+
+@dataclass
 class PatOr:
     alts: list
     span: Span = field(default_factory=_default_span)
@@ -311,6 +334,9 @@ class Block:
     stmts: list
     tail: Optional[object]
     span: Span = field(default_factory=_default_span)
+    # Items are visible throughout the block, including before their source
+    # position. The resolver lowers them separately from executable statements.
+    items: list = field(default_factory=list)
 
 
 @dataclass
@@ -390,6 +416,12 @@ class TypeParam:
     name: str
     bounds: list = field(default_factory=list)   # e.g. ['Copy']
     span: Span = field(default_factory=_default_span)
+    outlives: list = field(default_factory=list)
+    # Separate from positional trait arguments so arity and lookup stay exact.
+    equalities: list = field(default_factory=list)  # (trait, associated name, type)
+    anonymous: bool = False
+    maybe_unsized: bool = False
+    predicates: dict = field(default_factory=dict)  # bounds on &T, &mut T or T::Assoc
 
 
 @dataclass
@@ -436,6 +468,7 @@ class StructDecl:
     visibility: str = "private"
     field_vis: dict = field(default_factory=dict)  # field name -> visibility (only non-private)
     unit: bool = False
+    shared_fields: dict = field(default_factory=dict)  # field name -> lifetime parameter index
 
 
 @dataclass
@@ -468,6 +501,8 @@ class TraitDecl:
     assoc: list = field(default_factory=list)  # list[str], e.g. ['Item']
     visibility: str = "private"
     supertraits: list = field(default_factory=list)  # e.g. ['Display', 'Clone']
+    tparams: list = field(default_factory=list)
+    assoc_bounds: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -490,6 +525,7 @@ class UseDecl:
     alias: Optional[str] = None
     allows: list = field(default_factory=list)
     visibility: str = "private"   # `pub use` when not private
+    absolute: bool = False
 
 
 @dataclass
@@ -498,6 +534,8 @@ class ExternCrate:
     alias: Optional[str] = None
     span: Span = field(default_factory=_default_span)
     allows: list = field(default_factory=list)
+    visibility: str = "private"
+    macro_use: bool = False
 
 
 @dataclass
@@ -536,8 +574,10 @@ class ModDecl:
     span: Span = field(default_factory=_default_span)
     visibility: str = "private"
     source_path: Optional[str] = None
+    macro_use: bool = False
 
 
 @dataclass
 class Program:
     items: list
+    no_std: bool = False

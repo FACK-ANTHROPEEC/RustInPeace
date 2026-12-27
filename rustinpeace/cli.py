@@ -18,6 +18,7 @@ from .diagnostics import (
     diagnostics_to_list,
     explain,
     render_warning,
+    render_short,
     render_all,
 )
 from .lexer import lex
@@ -48,7 +49,7 @@ OPTIONS:
     --all-features    enable every declared feature
     --no-default-features  skip the package's default features
     --emit FORMAT     print tokens, ast, hir, cfg, deps or python without a build
-    --error-format F  diagnostic format: human (default) or json
+    --error-format F  diagnostic format: human (default), short or json
     --                pass remaining arguments to the program or test driver
 
 PATH defaults to the current directory. Use a .rs file, package directory or Cargo.toml.
@@ -80,10 +81,12 @@ def _emit_syntax(what, entry, config):
         raise
 
 
-def _report_error(err, filename, is_json, project=None):
+def _report_error(err, filename, error_format, project=None):
     sources = getattr(err, "sources", None) or {}
     root = sources.get(filename, "")
-    if is_json:
+    if error_format == "short":
+        print(render_short(err, filename), file=sys.stderr)
+    elif error_format == "json":
         payload = diagnostics_to_list(err, root, filename, sources)
         print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
     else:
@@ -95,18 +98,20 @@ def _report_error(err, filename, is_json, project=None):
     return 1
 
 
-def _warnings(results, is_json):
+def _warnings(results, error_format):
     records = []
     for project, result in results:
         if not result.warnings:
             continue
         root = result.sources.get(result.filename, "")
         for warning in result.warnings:
-            if is_json:
+            if error_format == "short":
+                print(render_short(warning, result.filename), file=sys.stderr)
+            elif error_format == "json":
                 records.append(warning.to_dict(root, result.filename, result.sources))
             else:
                 print(render_warning(warning, root, result.filename, result.sources), file=sys.stderr)
-        if not is_json:
+        if error_format == "human":
             n = len(result.warnings)
             print(f"warning: `{project.name}` generated {n} warning{'s' if n != 1 else ''}",
                   file=sys.stderr)
@@ -117,11 +122,11 @@ def _warnings(results, is_json):
 def _do(mode, arg, extra, opt=False, emit=None, error_format="human", *,
         library=False, tests=False, binary=None, integration=None,
         features=(), defaults=True, all_features=False):
-    is_json = error_format == "json"
+    human = error_format == "human"
     tests = tests or mode == "test" or integration is not None
     if emit is not None and emit not in EMIT_FORMATS:
         _report_error(CompileError(f"unknown `--emit` value `{emit}` (expected {', '.join(EMIT_FORMATS)})"),
-                      str(arg or "."), is_json)
+                      str(arg or "."), error_format)
         return 2
     project = None
     filename = str(arg or ".")
@@ -142,7 +147,7 @@ def _do(mode, arg, extra, opt=False, emit=None, error_format="human", *,
             if mode == "run" and project.library and not tests and emit is None:
                 raise CompileError("a binary target is required for `run`",
                                    help="provide src/main.rs, or use `test` to run library tests")
-            if not is_json and emit is None:
+            if human and emit is None:
                 verb = "Checking" if mode == "check" else "Compiling"
                 kind = f" ({project.kind})" if len(projects) > 1 else ""
                 print(f"   {verb} {project.name} v{project.version}{kind}", file=sys.stderr)
@@ -162,26 +167,26 @@ def _do(mode, arg, extra, opt=False, emit=None, error_format="human", *,
         # Finish checking and lowering every selected target before replacing
         # any existing good output. A failed sibling cannot leave a mixed build.
         outputs = [write_artifact(p, source, release=opt, test=tests) for p, source in artifacts]
-        _warnings(results, is_json)
+        _warnings(results, error_format)
         if emit is not None:
             return 0
-        if not is_json:
+        if human:
             profile = "release" if opt else "dev"
             print(f"    Finished `{profile}` profile in {time.perf_counter() - t0:.3f}s", file=sys.stderr)
         if mode in ("check", "build"):
             return 0
         flags = ["-OO"] if opt else []
         for out in outputs:
-            if not is_json:
+            if human:
                 print(f"     Running {'-OO ' if opt else ''}{out}", file=sys.stderr)
             code = subprocess.call([sys.executable, *flags, str(out), *extra])
             if code:
                 return code
         return 0
     except CompileError as error:
-        return _report_error(error, filename, is_json, project)
+        return _report_error(error, filename, error_format, project)
     except (OSError, UnicodeError) as exc:
-        return _report_error(CompileError(f"could not process `{filename}`: {exc}"), filename, is_json)
+        return _report_error(CompileError(f"could not process `{filename}`: {exc}"), filename, error_format)
 
 
 def _argument_error(args, message):
@@ -190,7 +195,7 @@ def _argument_error(args, message):
     options = args[:args.index("--")] if "--" in args else args
     is_json = "--error-format=json" in options or any(
         k == "--error-format" and v == "json" for k, v in zip(options, options[1:]))
-    _report_error(CompileError(message), "", is_json)
+    _report_error(CompileError(message), "", "json" if is_json else "human")
     return 2
 
 
@@ -307,9 +312,9 @@ def main(argv=None):
                 return _argument_error(rest, f"unknown option `{a}`")
             else:
                 paths.append(a)
-        if error_format not in ("human", "json"):
+        if error_format not in ("human", "short", "json"):
             print(f"error: unknown `--error-format` value `{error_format}` "
-                  "(expected `human` or `json`)", file=sys.stderr)
+                  "(expected `human`, `short` or `json`)", file=sys.stderr)
             return 2
         if manifest is not None:
             paths.insert(0, manifest)

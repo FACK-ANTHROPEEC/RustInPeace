@@ -7,12 +7,14 @@ even when its two parents use different names for the common library.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .diagnostics import CompileError
+from .cargo_version import require_local_version
 from .manifest import feature_requests, read_manifest, target_name
 from .project import Library, _library
+from .vendor import DirectorySource
 
 
 @dataclass(frozen=True)
@@ -47,7 +49,7 @@ def _edge(manifest, key, spec, development):
     target_name(key, manifest, "dependency")
     if not isinstance(spec, dict) or "path" not in spec or "git" in spec or "registry" in spec:
         _unsupported(key, manifest, "only local path dependencies are supported")
-    unsupported = set(spec) - {"path", "package", "default-features", "features", "optional"}
+    unsupported = set(spec) - {"path", "version", "package", "default-features", "features", "optional"}
     if unsupported or development and spec.get("optional", False) is not False:
         fields = sorted(unsupported or {"optional"})
         raise CompileError(f"unsupported dependency option for `{key}` in `{manifest}`: {', '.join(fields)}")
@@ -74,9 +76,6 @@ def _read_package(manifest, root):
     lib = _library(manifest.parent, name, data)
     if not root and not lib:
         raise CompileError(f"dependency `{name}` has no library target in `{manifest}`")
-    if data.get("build-dependencies") or pkg.get("build") or (
-            "build" not in pkg and (manifest.parent / "build.rs").is_file()):
-        raise CompileError(f"build scripts and build dependencies are unsupported in `{manifest}`")
     return Package(manifest, name, pkg.get("version", "0.1.0"), lib, data)
 
 
@@ -105,8 +104,15 @@ def _dependency_order(root, packages):
     return tuple(ordered)
 
 
-def _connect(node, section, key, spec, packages):
+def _connect(node, section, key, spec, packages, vendor):
     """Add an enabled edge once, binding its name only in the requester."""
+    if isinstance(spec, str):
+        spec = {"version": spec}
+    if (isinstance(spec, dict) and "version" in spec
+            and not {"path", "git", "registry"}.intersection(spec)):
+        path = vendor.resolve(node, key, spec)
+        if path is not None:
+            spec = dict(spec, path=str(path))
     edge = _edge(node.manifest, key, spec, section == "dev-dependencies")
     if edge.target not in packages:
         packages[edge.target] = _read_package(edge.target, False)
@@ -114,6 +120,9 @@ def _connect(node, section, key, spec, packages):
     expected = target_name(spec.get("package", key), node.manifest, "dependency package")
     if expected != child.name:
         raise CompileError(f"expected package `{expected}`, found `{child.name}` in `{edge.target}`")
+    if "version" in spec:
+        require_local_version(expected, child.data["package"].get("version", "0.0.0"),
+                              spec["version"], node.manifest)
     if not child.library:
         # A binary-only root can occur as a dependency only in a cycle.
         node.edges[section, key] = edge
@@ -128,12 +137,23 @@ def _connect(node, section, key, spec, packages):
     return edge
 
 
-def _resolve(project, test):
-    root = project.manifest.resolve()
-    packages = {root: _read_package(root, True)}
-    pending = deque([root])
-    requested = {root: set()}
-    defaults = set()
+def _collect(projects, test, shared=()):
+    """Solve a monotone feature graph, potentially seeded by several roots."""
+    roots = {p.manifest.resolve(): p for p in projects}
+    development = {p.manifest.resolve() for p in projects if p.integration or test}
+    packages = {root: _read_package(root, True) for root in roots}
+    vendor = DirectorySource(next(iter(roots)))
+    pending = deque(roots)
+    requested = {}
+    inherited = {manifest: features for manifest, features, _ in shared}
+    defaults = {manifest for manifest, _, default in shared if default}
+    for manifest, project in roots.items():
+        # Include non-local command-line inputs such as library/feature.
+        names = set(project.features)
+        names.update(f"{key}/{feat}" for key, feat in project.dependency_features)
+        names.update("dep:" + key for key in project.optional_dependencies)
+        names.update(inherited.get(manifest, ()))
+        requested[manifest] = names
 
     # A later parent in a diamond may enable new features, which in turn
     # enable more optional packages. Requests only grow. Revisit a child
@@ -142,15 +162,10 @@ def _resolve(project, test):
         manifest = pending.popleft()
         node = packages[manifest]
         sections = ["dependencies"]
-        if manifest == root:
-            node.features = project.features
-            forwarded = project.dependency_features
-            selected = project.optional_dependencies
-            if test or project.integration:
-                sections.append("dev-dependencies")
-        else:
-            node.features, forwarded, selected = feature_requests(
-                node.data, requested[manifest], defaults=manifest in defaults)
+        if manifest in development:
+            sections.append("dev-dependencies")
+        node.features, forwarded, selected = feature_requests(
+            node.data, requested[manifest], defaults=manifest in defaults)
         for section in sections:
             for key, spec in node.data.get(section, {}).items():
                 if (section == "dependencies" and isinstance(spec, dict)
@@ -158,10 +173,10 @@ def _resolve(project, test):
                     continue
                 edge = node.edges.get((section, key))
                 if edge is None:
-                    edge = _connect(node, section, key, spec, packages)
+                    edge = _connect(node, section, key, spec, packages, vendor)
                 child = edge.target
                 first = child not in requested
-                features = requested.setdefault(child, set())
+                features = requested.setdefault(child, set(inherited.get(child, ())))
                 before = len(features)
                 features.update(edge.features)
                 features.update(f for k, f in forwarded if k == key)
@@ -170,7 +185,17 @@ def _resolve(project, test):
                     defaults.add(child)
                 if (first or new_default or before != len(features)) and child not in pending:
                     pending.append(child)
-    return _dependency_order(root, packages)
+    requests = tuple((path, frozenset(names), path in defaults) for path, names in requested.items())
+    return packages, requests
+
+
+def unify_workspace(projects, test):
+    """Share requests between selected roots while keeping import scopes separate."""
+    if len({p.manifest for p in projects}) < 2:
+        return tuple(projects)
+    packages, requests = _collect(projects, test)
+    return tuple(replace(p, features=packages[p.manifest.resolve()].features,
+                         workspace_features=requests) for p in projects)
 
 
 def resolve_dependencies(project, *, test=False):
@@ -180,6 +205,7 @@ def resolve_dependencies(project, *, test=False):
             _unsupported(project.dependencies[0], project.entry, "missing Cargo.toml")
         return ()
     try:
-        return _resolve(project, test)
+        packages, _ = _collect((project,), test, project.workspace_features)
+        return _dependency_order(project.manifest.resolve(), packages)
     except (OSError, RuntimeError) as exc:
         raise CompileError(f"could not resolve local dependency graph: {exc}") from exc

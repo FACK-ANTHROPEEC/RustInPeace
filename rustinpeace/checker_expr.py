@@ -1,16 +1,18 @@
 """Expression checking: operators, indexing, fields, struct literals, closures,
 adapters, macros, match/if/try and assignment."""
 from . import ast_nodes as A
+from .call_constraints import applied_type, variant_signature
 from .types import compact_tuple
 from .numeric import cast_literal_hint
 from . import types as _ir
 from .formatting import plan_format
 from .const_eval import primitive_constant
-from .places import place_of
-from .diagnostics import CompileError, Label
+from .places import names_in, place_of
+from .pattern_ir import scalar_columns, slice_columns
+from .diagnostics import CompileError, Label, name_hint
 from .checker_types import (
     Var, array_parts, base, compat, fn_bound_type, fn_type_parts, is_fn_bound, int_spec, is_float, is_fn_type, is_infer_var,
-    is_int, is_numeric, is_tuple, mentions_typevar, slice_elem, split_args,
+    is_int, is_numeric, is_tuple, slice_elem, split_args,
     subst_type, tuple_elems, type_head, unknown,
 )
 from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic, unwrap_generic_args, visible_from
@@ -87,7 +89,15 @@ class ExprMixin:
         if isinstance(e, A.IfLetExpr):
             return self._check_if_let(e, hint=hint)
         if isinstance(e, A.BlockExpr):
-            return self.check_block(e.block, tail_hint=hint, as_expr=True)
+            if not getattr(e, "unsafe", False):
+                return self.check_block(e.block, tail_hint=hint, as_expr=True)
+            if self._lint_level("unsafe_code", default="allow") != "allow":
+                self.warn("unsafe_code", "usage of an unsafe block", e.span)
+            self.unsafe_depth += 1
+            try:
+                return self.check_block(e.block, tail_hint=hint, as_expr=True)
+            finally:
+                self.unsafe_depth -= 1
         if isinstance(e, A.TryExpr):
             return self._check_try(e)
         if isinstance(e, A.TupleLit):
@@ -113,7 +123,11 @@ class ExprMixin:
             start_unsuffixed = isinstance(e.start, A.IntLit) and not getattr(e.start, "suffix", "")
             end_unsuffixed = e.end is None or (isinstance(e.end, A.IntLit) and not getattr(e.end, "suffix", ""))
             if start_unsuffixed and end_unsuffixed and e.end is None:
-                return f"Iter<{self.fresh_infer()}>"
+                # An unbounded range can still acquire its integer width
+                # through a consumer. Fall back just like a literal in Box.
+                elem = self.fresh_infer()
+                self.literal_defaults.append((elem, e.start, self.DEFAULT_INT))
+                return f"Iter<{elem}>"
             rng_elem = st if (st and is_int(st) and (not isinstance(e.start, A.IntLit) or et is None)) else (et or self.DEFAULT_INT)
             return f"Iter<{rng_elem}>"
         raise CompileError(f"unsupported expression: {type(e).__name__}", span=getattr(e, "span", None))
@@ -185,8 +199,10 @@ class ExprMixin:
         return False
 
     def _check_ident(self, e, hint=None):
-        var = self.lookup(e.name)
+        var = None if e.resolved_item else self.lookup(e.name)
         if var is not None:
+            if getattr(var, "has_captures", False):
+                e.has_captures = True
             if e.turbofish:
                 raise CompileError("type arguments are not allowed on a local variable",
                                    code="E0109", span=e.span)
@@ -212,22 +228,9 @@ class ExprMixin:
         if e.name in self.statics:
             return self.statics[e.name][0]
         if e.name in ("Some", "Ok", "Err"):
-            arg_ty = "?"
-            if hint and is_fn_type(hint):
-                hpt, _ = fn_type_parts(hint)
-                if len(hpt) == 1:
-                    arg_ty = hpt[0]
+            name, params, fields = variant_signature(e.name)
             e.fn_item_kind = "builtin_ctor"
-            if e.turbofish:
-                head, count = ("Option", 1) if e.name == "Some" else ("Result", 2)
-                args = self._type_arguments(head, e.turbofish, count, e.span)
-                arg = args[1 if e.name == "Err" else 0]
-                return f"fn({arg})->{head}<{','.join(args)}>"
-            if e.name == "Some":
-                return f"fn({arg_ty})->Option<{arg_ty}>"
-            if e.name == "Ok":
-                return f"fn({arg_ty})->Result<{arg_ty},?>"
-            return f"fn({arg_ty})->Result<?, {arg_ty}>".replace(" ", "")
+            return self._constructor_item(e, name, params, e.turbofish, fields, hint)
         if e.name == "Self" and self.fn_info and self.fn_info.target in self.unit_structs:
             e.name = self.fn_info.target
         if e.name in self.unit_structs:
@@ -237,26 +240,30 @@ class ExprMixin:
             fields = self.structs[e.name]
             ftys = [fty for _, fty in fields]
             e.fn_item_kind = "tuple_struct"
-            return f"fn({','.join(ftys)})->{e.name}"
+            params = self.struct_tparams.get(e.name, [])
+            return self._constructor_item(e, e.name, params, e.turbofish, ftys, hint)
         if e.name in self.fns:
             fn = self.fns[e.name]
             if fn.self_kind is None:
                 self.referenced.add(e.name)
-                mapping = self._type_bindings(e.name, fn.tparams, e.turbofish, e.span)
-                self.check_tp_bounds(fn.tparams, mapping, e.span)
-                return subst_type("fn(" + ",".join(p.ty for p in fn.params) + ")->" + fn.ret, mapping)
+                return self._function_item_type(e, fn, hint)
         if e.name in self.aliases:
             raise CompileError(f"expected value, found type alias `{e.name}`", code="E0423", span=e.span)
         if e.name == "self":
             raise CompileError("`self` is only available inside methods", code="E0424", span=e.span)
         raise CompileError(
             f"cannot find value `{e.name}` in this scope", code="E0425",
-            span=e.span, labels=[Label(e.span, "not found in this scope", True)])
+            span=e.span, labels=[Label(e.span, "not found in this scope", True)],
+            help=name_hint(e.name, (n for scope in self.scopes for n in scope)))
 
     def _check_path(self, e, hint=None):
         parts = e.parts
+        if parts == ["std", "ffi", "OsStr", "to_str"]:
+            self._type_arguments("to_str", e.turbofish, 0, e.span)
+            e.os_str_callback = True
+            return "fn(&OsStr)->Option<&str>"
         if len(parts) >= 2 and (parts[-1] == "default" or (
-                parts[-1] == "new" and parts[-2] in ("Vec", "String", "HashMap", "BTreeMap", "HashSet"))):
+                parts[-1] == "new" and parts[-2] in ("Vec", "VecDeque", "String", "HashMap", "BTreeMap", "HashSet"))):
             # A constructor used as a callback must be called only by the
             # consumer, including lazy paths such as or_insert_with(Vec::new).
             expected = fn_type_parts(hint)[1] if hint and is_fn_type(hint) else None
@@ -280,15 +287,14 @@ class ExprMixin:
                     code="E0599", span=e.span)
             payload = variants[parts[1]]
             decl_tps = self.enum_tparams.get(parts[0]) or []
-            mapping = self._type_bindings(parts[0], decl_tps, self._variant_args(e), e.span, hint)
-            self.check_tp_bounds(decl_tps, mapping, e.span)
-            ret_ty = parts[0]
-            if decl_tps:
-                ret_ty += "<" + ",".join(mapping.get(tp.name, "?") for tp in decl_tps) + ">"
+            explicit = self._variant_args(e)
             if payload is not None:
                 e.fn_item_kind = "variant"
-                return "fn(" + ",".join(subst_type(t, mapping) for t in payload) + ")->" + ret_ty
-            return ret_ty
+                return self._constructor_item(e, parts[0], decl_tps, explicit, payload, hint)
+            mapping, _ = self._constructor_constraints(parts[0], decl_tps, explicit,
+                                                        e.span, hint, (), ())
+            self._check_bindings(e, decl_tps, mapping)
+            return applied_type(parts[0], decl_tps, e.type_bindings)
         raise CompileError(
             f"cannot find value `{'::'.join(parts)}` in this scope",
             code="E0425", span=e.span)
@@ -334,12 +340,6 @@ class ExprMixin:
             box_inner = unwrap_generic(t, "Box")
             if box_inner is not None:
                 return box_inner
-            if (
-                isinstance(e.expr, A.Ident)
-                and e.expr.name == "self"
-                and getattr(self.fn_info, "self_kind", None) in ("ref", "mut")
-            ):
-                return base(t)
             raise CompileError(f"type `{t}` cannot be dereferenced", code="E0614", span=e.span)
         if op == "&":
             inner = e.expr
@@ -383,7 +383,7 @@ class ExprMixin:
                     return var.type
                 return "&mut " + var.type
             target_ty = self.check_expr(inner, hint=base(hint) if hint else None, access="borrow")
-            self.check_index_mutability(inner)
+            self.check_projection_mutability(inner)
             e.loan = self._borrow_place_root(inner, mutable=True, span=e.span)
             return "&mut " + target_ty
         raise CompileError(f"unsupported unary operator `{op}`")
@@ -433,8 +433,9 @@ class ExprMixin:
         op = e.op
         arithmetic = op in ("+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^")
         hint = hint if arithmetic and is_numeric(hint) else None
-        if op in ("<<", ">>"):
+        with self._used_later(e.right):
             lt = base(self.check_expr(e.left, hint=hint))
+        if op in ("<<", ">>"):
             rt = base(self.check_expr(e.right))
             if not (is_int(lt) and is_int(rt)):
                 raise CompileError(
@@ -449,7 +450,6 @@ class ExprMixin:
                         labels=[Label(e.span, f"attempt to shift {'left' if op == '<<' else 'right'} "
                                              f"by `{amt}_{rt}`, which would overflow", True)])
             return lt
-        lt = base(self.check_expr(e.left, hint=hint))
         comparison = op in ("<", ">", "<=", ">=", "==", "!=")
         r_hint = lt if is_numeric(lt) or (comparison and not unknown(lt)) else None
         if op in ("&&", "||"):
@@ -515,7 +515,8 @@ class ExprMixin:
                 return lt
             self.type_mismatch(lt, rt, e.right.span)
         if op in ("==", "!=", "<", ">", "<=", ">="):
-            if not (compat(lt, rt) or compat(rt, lt)):
+            if not (compat(lt, rt) or compat(rt, lt)
+                    or (op in ("==", "!=") and self._cross_type_equality(lt, rt))):
                 self.type_mismatch(lt, rt, e.right.span)
             bound = "PartialEq" if op in ("==", "!=") else "PartialOrd"
             if not self.satisfies_bound(lt, bound):
@@ -571,7 +572,8 @@ class ExprMixin:
         avail = ", ".join(f"`{f}`" for f, _ in fields)
         raise CompileError(
             f"no field `{e.name}` on type `{rt}`", code="E0609", span=e.span,
-            note=f"available fields: {avail}" if avail else None)
+            note=f"available fields: {avail}" if avail else None,
+            help=name_hint(e.name, (f for f, _ in fields if self._field_visible(head, f))))
 
     def _check_index(self, e, hint=None):
         recv_hint = None
@@ -584,6 +586,10 @@ class ExprMixin:
         rt = base(self.check_expr(e.recv, hint=recv_hint, access="base"))
         if isinstance(e.index, A.Range):
             rng = e.index
+            if unwrap_generic(rt, "VecDeque") is not None:
+                raise CompileError("mismatched types", code="E0308", span=rng.span,
+                                   labels=[Label(rng.span, "expected `usize`, found a range")],
+                                   help="use `range(...)` to iterate over part of a deque")
             for boundary in (rng.start, rng.end):
                 if boundary is not None:
                     self._usize_arg(boundary, index=True)
@@ -609,12 +615,13 @@ class ExprMixin:
             e.map_index = True
             return args[1]
         ap = array_parts(rt)
-        elem = unwrap_generic(rt, "Vec") or (ap[0] if ap else slice_elem(rt))
+        elem = (unwrap_generic(rt, "Vec") or unwrap_generic(rt, "VecDeque")
+                or (ap[0] if ap else slice_elem(rt)))
         if elem is not None:
             self._usize_arg(e.index, index=True)
-            return elem
+            return self._collection_view_type(elem) if head == "VecDeque" else elem
         raise CompileError(
-            f"type `{rt}` cannot be indexed (only `Vec<T>`, arrays and slices support indexing in this compiler)",
+            f"type `{rt}` cannot be indexed (expected a sequence or map)",
             span=e.span)
 
     def _struct_subst(self, name, type_str):
@@ -680,7 +687,7 @@ class ExprMixin:
             if bt != "Formatter" and not writers:
                 raise CompileError(f"cannot write into `{tt}`", code="E0599", span=e.target.span,
                                    help=f"bring `{'::'.join(trait)}` into scope")
-            self.used_imports.update(writers)
+            self.mark_imports(*writers)
             if bt == "String" and not is_mut_ref(tt):
                 e.borrow_target = True
             elif bt in ("Formatter", "File", "Stdout", "Stderr"):
@@ -728,8 +735,11 @@ class ExprMixin:
                     self.type_mismatch("bool", ct, e.args[0].span)
             else:
                 lt = base(self.check_expr(e.args[0]))
-                rt = base(self.check_expr(e.args[1], hint=lt))
-                if not (compat(lt, rt) or compat(rt, lt)):
+                flexible = self._is_unsuffixed_int_lit(e.args[0])
+                rt = base(self.check_expr(e.args[1], hint=None if flexible else lt))
+                if flexible and is_int(rt) and lt != rt:
+                    lt = self.check_expr(e.args[0], hint=rt)
+                if not (compat(lt, rt) or compat(rt, lt) or self._cross_type_equality(lt, rt)):
                     self.type_mismatch(lt, rt, e.args[1].span)
             if e.fmt is not None:
                 self._check_format(e, e.args[offset:])
@@ -742,7 +752,8 @@ class ExprMixin:
                 return "!"
             return "()"
         if name == "vec":
-            elem_hint = unwrap_generic(base(hint), "Vec") if hint is not None else None
+            elem_hint = (unwrap_generic(base(hint), "Vec") or unwrap_generic(base(hint), "VecDeque")
+                         if hint is not None else None)
             if elem_hint == "?":
                 elem_hint = None
             if e.repeat:
@@ -790,13 +801,18 @@ class ExprMixin:
                 code="E0422", span=e.span)
         defmap = dict(fields_def)
         tnames = [tp.name for tp in decl_tps]
-        tmap = self._type_bindings(name, decl_tps, e.turbofish, e.span, hint)
         seen = {}
-        for fname, fexpr in e.fields:
+        values = [value for _, value in e.fields]
+        fields = [defmap.get(fname, "?") for fname, _ in e.fields]
+        tmap, hints = self._constructor_constraints(name, decl_tps, e.turbofish,
+                                                     e.span, hint, fields, values)
+        for fexpr, (fname, _) in zip(self._operands(values, names_in(e.update)), e.fields):
             if fname not in defmap:
                 raise CompileError(
                     f"struct `{e.name}` has no field named `{fname}`",
-                    code="E0560", span=getattr(fexpr, "span", e.span))
+                    code="E0560", span=getattr(fexpr, "span", e.span),
+                    help=name_hint(fname, (f for f in defmap if f not in seen
+                                           and self._field_visible(e.name, f))))
             if fname in seen:
                 raise CompileError(
                     f"field `{fname}` specified more than once", code="E0062", span=fexpr.span)
@@ -805,12 +821,7 @@ class ExprMixin:
                     f"field `{fname}` of struct `{self.struct_display.get(e.name, e.name)}` is private",
                     code="E0451", span=getattr(fexpr, "span", e.span),
                     labels=[Label(getattr(fexpr, "span", e.span), "private field", True)])
-            expected = subst_type(defmap[fname], tmap)
-            hint_f = expected if not mentions_typevar(expected, tnames) else None
-            t = self.check_expr(fexpr, hint=hint_f)
-            self.unify(defmap[fname], t, tmap, tnames, fexpr.span)
-            self.move_if_needed(fexpr)
-            seen[fname] = t
+            seen[fname] = self._check_constructor_field(defmap[fname], fexpr, tmap, tnames, hints)
         missing = [f for f, _ in fields_def if f not in seen]
         if e.update is not None:
             # Evaluate the update last and read only fields taken from it.
@@ -843,17 +854,9 @@ class ExprMixin:
                 f"missing field{'s' if len(missing) != 1 else ''} {names} in initializer of `{e.name}`",
                 code="E0063", span=e.span,
                 labels=[Label(e.span, f"missing field{'s' if len(missing) != 1 else ''} {names}", True)])
-        if tnames:
-            unresolved = [n for n in tnames if n not in tmap]
-            if unresolved:
-                unames = ", ".join(f"`{n}`" for n in unresolved)
-                raise CompileError(
-                    "type annotations needed", code="E0282", span=e.span,
-                    labels=[Label(e.span, f"cannot infer type parameter {unames}", True)],
-                    help=f"supply type arguments or annotate the binding, e.g. `let x: {e.name}<i64> = ...`")
-            self.check_tp_bounds(decl_tps, tmap, e.span)
-            return name + "<" + ",".join(subst_type(n, tmap) for n in tnames) + ">"
-        return name
+        self._check_bindings(e, decl_tps, tmap)
+        self._constructor_regions(e, name, decl_tps, fields)
+        return applied_type(name, decl_tps, e.type_bindings)
 
     def _join_branches(self, kind, then_t, then_span, els_t, els_span, e):
         """Join the types of the two branches of an if / if let / match."""
@@ -896,7 +899,8 @@ class ExprMixin:
             self.borrows = [b for b in self.borrows if b.holder or id(b) in outer]
 
     def _check_if(self, e, hint=None):
-        self._check_condition(e.cond)
+        with self._branch_inputs(e):
+            self._check_condition(e.cond)
         snap = self.snapshot_moved()
         then_t = self.check_block(e.then, tail_hint=hint)
         then_snap = self.snapshot_moved()
@@ -912,7 +916,7 @@ class ExprMixin:
                     help="add an `else` clause, or turn the tail expression into a statement with `;`")
             return "()"
         els_hint = hint if hint is not None else (then_t if then_t != "!" else None)
-        els_t = self.check_block(e.els, tail_hint=els_hint)
+        els_t = self.check_block(e.els, tail_hint=els_hint, reborrow_tail=hint is not None)
         els_snap = self.snapshot_moved()
         live = [state for state, ty in ((then_snap, then_t), (els_snap, els_t)) if ty != "!"]
         snap.join(*live).restore(self)
@@ -924,12 +928,13 @@ class ExprMixin:
         return self._join_branches("if", then_t, e.then.span, els_t, e.els.span, e)
 
     def _check_if_let(self, e, hint=None):
-        vt = self.check_expr(e.value)
+        with self._branch_inputs(e):
+            vt = self.check_expr(e.value)
         snap = self.snapshot_moved()
         self.scopes.append({})
         try:
             self._check_match_binding(e.pattern, e.value, vt)
-            then_t = self.check_block(e.then, tail_hint=hint)
+            then_t = self.check_block(e.then, tail_hint=hint, pattern_scope=True)
         finally:
             self.scopes.pop()
         then_snap = self.snapshot_moved()
@@ -945,7 +950,7 @@ class ExprMixin:
                     help="add an `else` clause, or turn the tail expression into a statement with `;`")
             return "()"
         els_hint = hint if hint is not None else (then_t if then_t != "!" else None)
-        els_t = self.check_block(e.els, tail_hint=els_hint)
+        els_t = self.check_block(e.els, tail_hint=els_hint, reborrow_tail=hint is not None)
         els_snap = self.snapshot_moved()
         live = [state for state, ty in ((then_snap, then_t), (els_snap, els_t)) if ty != "!"]
         snap.join(*live).restore(self)
@@ -1038,9 +1043,10 @@ class ExprMixin:
             else [None] * len(e.items)
         )
         ts = []
-        for it, eh in zip(e.items, elem_hints):
+        for it, eh in zip(self._operands(e.items), elem_hints):
             ts.append(self.check_expr(it, hint=eh))
-            self.move_if_needed(it)
+            if not (eh and self._reborrow_argument(it, eh)):
+                self.move_if_needed(it)
         return compact_tuple(ts)
 
     def _check_array(self, e, hint=None):
@@ -1052,8 +1058,8 @@ class ExprMixin:
                 elem_hint = hap[0]
             elif slice_elem(hb) is not None:
                 elem_hint = slice_elem(hb)
-            elif unwrap_generic(hb, "Vec") is not None:
-                elem_hint = unwrap_generic(hb, "Vec")
+            else:
+                elem_hint = unwrap_generic(hb, "Vec") or unwrap_generic(hb, "VecDeque")
             if elem_hint == "?":
                 elem_hint = None
         if e.repeat:
@@ -1161,8 +1167,12 @@ class ExprMixin:
             return ("wild",)
         if isinstance(pat, A.PatOr):
             return ("or", [self._cover_of(a) for a in pat.alts])
+        if isinstance(pat, A.PatSlice):
+            return ("slice", pat.layout, [self._cover_of(x) for x in pat.items])
         if isinstance(pat, A.PatTuple):
             return ("ctor", "tuple", [self._cover_of(x) for x in pat.items])
+        if isinstance(pat, A.PatRange):
+            return ("interval", pat.start and pat.start.value, pat.end and pat.end.value, pat.inclusive)
         if isinstance(pat, A.PatLit):
             if pat.kind == "bool":
                 return ("ctor", "true" if pat.value else "false", [])
@@ -1214,10 +1224,17 @@ class ExprMixin:
         return None
 
     def _missing_witness(self, rows, tys, depth=0):
-        if depth > 64:
-            return None
         if not tys:
             return [] if not rows else None
+        if any(all(p[0] == "wild" for p in row) for row in rows):
+            return None
+        if depth > 128:
+            raise CompileError("pattern coverage exceeds the nesting limit")
+        # Unexamined fields need no constructor expansion. This also
+        # terminates recursive types underneath a wildcard.
+        if rows and all(r[0][0] == "wild" for r in rows):
+            tail = self._missing_witness([r[1:] for r in rows], tys[1:], depth)
+            return None if tail is None else [("wild",)] + tail
         ex = []
         for r in rows:
             if not r:
@@ -1226,6 +1243,21 @@ class ExprMixin:
                 ex.append([alt] + r[1:])
         rows = ex
         ty = tys[0]
+        array = array_parts(base(ty))
+        elem, width = array if array else (slice_elem(base(ty)), None)
+        if elem is not None:
+            for size, indices, sub in slice_columns(rows, width):
+                n = len(indices)
+                w = self._missing_witness(sub, [elem] * n + list(tys[1:]), depth + 1)
+                if w is not None:
+                    return [("slice", size, dict(zip(indices, w)))] + list(w[n:])
+            return None
+        if (is_int(base(ty)) or base(ty) == "char") and any(r[0][0] == "interval" for r in rows):
+            for value, sub in scalar_columns(rows, int_spec(base(ty))):
+                tail = self._missing_witness(sub, tys[1:], depth + 1)
+                if tail is not None:
+                    return [("scalar", value)] + tail
+            return None
         ctors = self._finite_ctors(ty)
         if ctors is None:
             sub = [r[1:] for r in rows if r[0][0] == "wild"]
@@ -1251,6 +1283,13 @@ class ExprMixin:
     def _fmt_witness(self, w, nested=False):
         if w[0] == "wild":
             return "_"
+        if w[0] == "scalar":
+            return repr(w[1])
+        if w[0] == "slice":
+            if w[1] > 64:
+                return f"[...; {w[1]}]"
+            return "[" + ", ".join(self._fmt_witness(w[2].get(i, ("wild",)), True)
+                                   for i in range(w[1])) + "]"
         if w[0] != "ctor":
             return "_"
         key, args = w[1], w[2]
@@ -1274,24 +1313,28 @@ class ExprMixin:
         return f"{key}({inner})"
 
     def _check_match(self, e, hint=None):
-        scrut_ty = self.check_expr(e.scrut)
+        with self._branch_inputs(e):
+            scrut_ty = self.check_expr(e.scrut)
         st = base(scrut_ty)
         arm_hint = base(hint) if (hint is not None and is_int(base(hint))) else None
         entry = self.snapshot_moved()
         exits = []
         rows = []
         arm_types = []
-        for arm in e.arms:
+        for i, arm in enumerate(e.arms):
             entry.restore(self)
             self.scopes.append({})
             try:
                 self._check_match_binding(arm.pattern, e.scrut, scrut_ty)
                 if arm.guard is not None:
-                    self._check_condition(arm.guard)
+                    # Failed guards continue to subsequent arms.
+                    with self._used_later(arm.body, e.arms[i + 1:]):
+                        self._check_condition(arm.guard)
                     # a guarded arm never counts towards exhaustiveness
                 else:
                     rows.append([self._cover_of(arm.pattern)])
-                t = self.check_block(arm.body, tail_hint=arm_hint)
+                t = self.check_block(arm.body, tail_hint=hint if is_ref(hint) or (hint and not is_int(base(hint))) else arm_hint,
+                                     pattern_scope=True)
                 if t != "!":
                     exits.append(self.snapshot_moved())
                 arm_types.append([t, arm.body.span, arm])
@@ -1366,24 +1409,29 @@ class ExprMixin:
         place, value = e.place, e.value
         if isinstance(place, A.Unary) and place.op == "*":
             it = self.check_expr(place.expr, access="base")
+            self.check_projection_mutability(place, assign=True)
             target = place_of(place)
-            if target is not None:
-                if e.op is not None:
-                    self.read_place(place)
-                self.check_assign_borrow(target.root, place.span, target.path)
             if not is_mut_ref(it):
                 raise CompileError(
                     f"cannot assign through `{it}`: expression is not a mutable reference",
                     code="E0594", span=place.span,
                     labels=[Label(place.span, "cannot assign to this expression", True)])
             place.ty = strip_ref_once(it)
-            if e.op is not None:
-                self._check_compound_rhs(e, place.ty, value)
-                return "()"
-            vt = self.check_expr(value, hint=place.ty)
-            if not compat(place.ty, vt):
-                self.type_mismatch(place.ty, base(vt), value.span)
-            self.move_if_needed(value)
+            with self._used_later(place):
+                if e.op is not None:
+                    self._check_compound_rhs(e, place.ty, value)
+                else:
+                    vt = self.check_expr(value, hint=place.ty)
+                    if not compat(place.ty, vt):
+                        self.type_mismatch(place.ty, base(vt), value.span)
+                    self.move_if_needed(value)
+            if target is not None:
+                self._retain_live(self.live_after | {target.root})
+                if e.op is not None:
+                    self.read_place(place)
+                self.check_assign_borrow(target.root, place.span, target.path)
+                if e.op is None and self._carries_loan(place.ty):
+                    self._store_projection(target, value)
             return "()"
         if isinstance(place, A.Ident):
             var = self.lookup(place.name)
@@ -1405,15 +1453,15 @@ class ExprMixin:
             var.mut_used |= var.assigned
             var.used |= e.op is not None
             if e.op is not None:
-                self.read_place(place)
-            self.check_assign_borrow(place.name, place.span)
-            if e.op is not None:
                 prev_target = self.borrow_target
                 self.borrow_target = place.name
                 try:
                     self._check_compound_rhs(e, var.type, value)
                 finally:
                     self.borrow_target = prev_target
+                self._retain_live(self.live_after)
+                self.read_place(place)
+                self.check_assign_borrow(place.name, place.span)
                 return "()"
             prev_target = self.borrow_target
             self.borrow_target = place.name
@@ -1421,6 +1469,9 @@ class ExprMixin:
                 vt = self.check_expr(value, hint=var.type)
             finally:
                 self.borrow_target = prev_target
+            # The RHS can be the final use of a reference into the LHS.
+            self._retain_live(self.live_after)
+            self.check_assign_borrow(place.name, place.span, rebind=True)
             if not compat(var.type, vt):
                 self.type_mismatch(var.type, base(vt), value.span)
             self._check_ref_shape(var.type, vt, value)
@@ -1438,17 +1489,22 @@ class ExprMixin:
             return "()"
         if isinstance(place, (A.Field, A.Index)):
             ty = self.check_expr(place, access="write")
-            self.check_index_mutability(place, assign=True)
+            self.check_projection_mutability(place, assign=True)
             target = place_of(place)
             var = self.lookup(target.root) if target else None
             if var is not None:
                 if isinstance(place, A.Index):
-                    self.require_mut_borrow(place)
+                    self.require_mut_borrow(place.recv)
                 else:
                     self.check_mut_access(target.root, place.span)
                     if is_tuple(base(var.type)) and hasattr(var, "declaration"):
                         var.declaration.address_taken = True
-                    self.check_assign_borrow(target.root, place.span, target.path)
+                    # A field containing an immutable slice is a copyable
+                    # pointer. Replacing it leaves views into the old slice
+                    # valid, but a borrow of the field itself must still block.
+                    shared_view = is_ref(ty) and not is_mut_ref(ty) and (
+                        strip_ref_once(ty) == "str" or slice_elem(strip_ref_once(ty)) is not None)
+                    self.check_assign_borrow(target.root, place.span, target.path, rebind=shared_view)
                 var.used = True
             if e.op is not None:
                 if var is not None:
@@ -1460,6 +1516,8 @@ class ExprMixin:
                 self.type_mismatch(ty, base(vt), value.span)
             self.move_if_needed(value)
             if var is not None:
+                if self._carries_loan(ty):
+                    self._store_projection(target, value)
                 var.partial = {path: at for path, at in var.partial.items()
                                if path[:len(target.path)] != target.path}
             return "()"

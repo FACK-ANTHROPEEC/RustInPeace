@@ -2,19 +2,59 @@
 from . import ast_nodes as A
 from .defaults import default_for
 from .comparison import check_comparator, check_search, SEARCH_METHODS
-from .checker_types import base, compat, is_infer_var, is_int, unknown
+from .checker_types import array_parts, base, compat, is_infer_var, is_int, slice_elem, unknown
 from .diagnostics import CompileError, Label
-from .types import is_mut_ref, is_ref
+from .places import Place, place_of
+from .types import is_mut_ref, is_ref, unwrap_generic
 
 
 class CollectionMixin:
+    @staticmethod
+    def _cross_type_equality(left, right):
+        if "Cow<str>" in (left, right) and ("str" in (left, right) or "String" in (left, right)):
+            return True
+        # Rust allows a deque on the left of an equality test against
+        # vectors, arrays and slices, without coercing the collection itself.
+        elem = unwrap_generic(left, "VecDeque")
+        if elem is None:
+            return False
+        array = array_parts(right)
+        other = array[0] if array else (slice_elem(right) or unwrap_generic(right, "Vec"))
+        return other is not None and compat(elem, other)
+
+    def _store_collection_element(self, recv, arg, elem):
+        # A stored reference must outlive subsequent uses of the collection.
+        # Index projections conservatively overlap, even across a rotation.
+        if not getattr(arg, "loans", ()) or not self._carries_loan(self.resolve_ty(elem)):
+            return
+        place = place_of(recv)
+        if place:
+            self._store_projection(Place(place.root, place.path + ("[_]",)), arg)
+
+    def _collection_argument(self, recv, arg, hint=None):
+        # A method's implicit &mut self is reserved while its argument
+        # runs. Shared reads (q.push_back(q.len())) are still allowed, but
+        # a nested pop or a borrowed iterator retained at activation is not.
+        self.require_mut_borrow(recv)
+        reservation = self._borrow_place_root(recv, False, recv.span, method=True)
+        if reservation:
+            reservation.kind = "reserved"
+        try:
+            with self._used_later(recv):
+                ty = self.check_expr(arg, hint=hint)
+        finally:
+            if reservation:
+                self.borrows = [b for b in self.borrows if b is not reservation]
+        self.require_mut_borrow(recv)
+        return ty
+
     def _usize_arg(self, expr, *, index=False):
         if (index and isinstance(expr, A.Unary) and expr.op == "-"
                 and self._is_unsuffixed_int_lit(expr)):
             raise CompileError("negative integers cannot be used to index a slice", span=expr.span,
                                help="use a non-negative index of type `usize`")
         ty = self.check_expr(expr, hint="usize")
-        if ty not in ("usize", "!") and not unknown(ty):
+        if ty not in ("usize", "!", "?", "_") and not is_infer_var(ty):
             if index:
                 raise CompileError(f"the type of a slice index cannot be `{ty}`",
                                    code="E0277", span=expr.span,
@@ -22,10 +62,20 @@ class CollectionMixin:
             self.type_mismatch("usize", ty, expr.span)
 
     def _check_slice_view(self, e, recv, name, args, elem, vector):
+        if name in ("as_chunks", "as_rchunks"):
+            self._arity(0, args, e, f"method `{name}`")
+            width = getattr(e, "chunk_width", None)
+            if width is None:
+                raise CompileError("a literal chunk width is required", code="E0284", span=e.span)
+            self._check_int_range(width, "usize", e.span)
+            groups, rest = f"&[[{elem};{width}]]", f"&[{elem}]"
+            if name == "as_rchunks":
+                groups, rest = rest, groups
+            return f"({groups},{rest})"
         ends = ("first", "last", "first_mut", "last_mut")
         splits = ("split_first", "split_last", "split_first_mut", "split_last_mut")
         chunks = ("windows", "chunks", "chunks_exact", "chunks_mut", "chunks_exact_mut")
-        views = ("as_slice", "as_mut_slice") if vector else ()
+        views = ("as_slice", "as_mut_slice") if vector or array_parts(base(recv.ty)) else ()
         if name not in ends + splits + chunks + views + ("get", "get_mut"):
             return None
         mutable = name.endswith("_mut") or name == "as_mut_slice"
@@ -52,15 +102,73 @@ class CollectionMixin:
         self._usize_arg(args[0], index=True)
         return f"Option<{item}>"
 
-    def _check_vec_update(self, e, recv, name, args, elem):
-        count = {"insert": 2, "remove": 1, "swap_remove": 1, "truncate": 1,
+    def _check_deque_method(self, e, recv, name, args, rt, elem, hint):
+        """A deque has no implicit slice view. Only share matching signatures."""
+        e.call_kind = "builtin"
+        if name in ("pop_front", "pop_back") and hint and is_infer_var(elem):
+            # unwrap and expect pass a bare element, a typed binding passes Option<T>.
+            target = unwrap_generic(hint, "Option") or hint
+            if is_int(target):
+                self.unify_ty(elem, target)
+        if name not in ("push_front", "push_back", "insert", "extend", "append", "resize",
+                        "len", "is_empty", "clear", "swap", "rotate_left", "rotate_right"):
+            elem = self._collection_view_type(elem)
+        if name in ("front", "front_mut", "back", "back_mut", "get", "get_mut"):
+            indexed = name in ("get", "get_mut")
+            self._arity(int(indexed), args, e, f"method `{name}`")
+            if indexed:
+                self._usize_arg(args[0])
+            mutable = name.endswith("_mut")
+            if mutable:
+                self.require_mut_borrow(recv)
+            ref = "&mut " if mutable else "&"
+            return f"Option<{ref}{elem}>"
+        if name in ("remove", "swap_remove_front", "swap_remove_back"):
+            self._arity(1, args, e, f"method `{name}`")
+            self._usize_arg(args[0])
+            self.require_mut_borrow(recv)
+            return f"Option<{elem}>"
+        if name in ("range", "range_mut"):
+            self._check_sequence_range(e, args, name)
+            if name == "range_mut":
+                self.require_mut_borrow(recv)
+                return f"Iter<&mut {elem}>"
+            return f"Iter<&{elem}>"
+        if name == "make_contiguous":
+            self._arity(0, args, e, "method `make_contiguous`")
+            self.require_mut_borrow(recv)
+            return f"&mut [{elem}]"
+        if name in ("swap", "rotate_left", "rotate_right"):
+            self._arity(2 if name == "swap" else 1, args, e, f"method `{name}`")
+            for arg in args:
+                self._usize_arg(arg)
+            self.require_mut_borrow(recv)
+            return "()"
+        if name in ("len", "is_empty", "iter", "iter_mut", "into_iter", "contains",
+                    "push_front", "push_back", "pop_front", "pop_back", "append",
+                    "split_off", "extend", "clear", "insert", "truncate", "resize",
+                    "retain", "retain_mut", "drain", "binary_search", "binary_search_by",
+                    "binary_search_by_key", "partition_point"):
+            return self._check_sequence_method(e, recv, name, args, rt, elem, True, deque=True)
+        self.no_method(name, rt, e.span)
+
+    def _check_sequence_range(self, e, args, name):
+        self._arity(1, args, e, f"method `{name}`")
+        if not isinstance(args[0], A.Range):
+            raise CompileError(f"expected a range for `{name}`", code="E0277", span=args[0].span)
+        for bound in (args[0].start, args[0].end):
+            if bound is not None:
+                self._usize_arg(bound, index=True)
+
+    def _check_vec_update(self, e, recv, name, args, rt, elem):
+        count = {"insert": 2, "remove": 1, "swap_remove": 1, "truncate": 1, "split_off": 1,
                  "append": 1, "retain": 1, "retain_mut": 1, "resize": 2}
         if name not in count:
             return None
         self._arity(count[name], args, e, f"method `{name}`")
         self.require_mut_borrow(recv)
         if name == "append":
-            expected = f"&mut Vec<{elem}>"
+            expected = f"&mut {rt}"
             t = self.check_expr(args[0], hint=expected, access="borrow")
             self._check_ref_shape(expected, t, args[0])
             if not compat(expected, t):
@@ -68,6 +176,14 @@ class CollectionMixin:
             self._reborrow_argument(args[0], expected)
             self.unify_ty(expected, t)
             self.require_mut_borrow(recv)
+            # append moves the elements. The outer &mut loan on the source
+            # ends here, while references in the elements can remain live.
+            source = args[0].expr if isinstance(args[0], A.Unary) else args[0]
+            if isinstance(source, A.Ident):
+                self._remember_loans(source, source.ty)
+            dest = place_of(recv)
+            if dest and self._carries_loan(self.resolve_ty(elem)):
+                self._store_projection(dest, source)
         elif name in ("retain", "retain_mut"):
             arg = ("&mut " if name == "retain_mut" else "&") + elem
             cl, output = self._adapter_closure_arg(e, arg, name)
@@ -76,27 +192,42 @@ class CollectionMixin:
             self.require_mut_borrow(recv)
         else:
             self._usize_arg(args[0])
+            if name == "split_off":
+                return rt
             if name in ("remove", "swap_remove"):
                 return elem
             if name in ("insert", "resize"):
-                t = self.check_expr(args[1], hint=elem)
+                t = self._collection_argument(recv, args[1], elem)
+                self._check_ref_shape(elem, t, args[1])
                 if not compat(elem, t):
                     self.type_mismatch(elem, t, args[1].span)
                 self.unify_ty(elem, t)
                 self.move_if_needed(args[1])
+                self._store_collection_element(recv, args[1], elem)
                 if name == "resize" and not self.satisfies_bound(self.resolve_ty(elem), "Clone"):
                     raise CompileError(f"the trait bound `{elem}: Clone` is not satisfied",
                                        code="E0599", span=e.span)
         return "()"
 
-    def _check_sequence_method(self, e, recv, name, args, rt, elem, vector):
-        """Vec and array methods shared through their slice view."""
+    def _check_sequence_method(self, e, recv, name, args, rt, elem, vector, *, deque=False):
+        """Shared sequence methods. Deques opt in only to compatible operations."""
         e.call_kind = "builtin"
+        if vector and name in ("reserve", "reserve_exact", "shrink_to_fit", "shrink_to"):
+            self._arity(int(name != "shrink_to_fit"), args, e, f"method `{name}`")
+            self.require_mut_borrow(recv)
+            if args:
+                self._usize_arg(args[0])
+            e.exclusive_receiver = self._borrow_place_root(recv, True, e.span, method=True)
+            e.call_kind = "capacity_hint"
+            return "()"
         view = self._check_slice_view(e, recv, name, args, elem, vector)
         if view is not None:
             return view
         if name in ("to_vec", "len", "is_empty", "clone", "iter", "iter_mut", "into_iter"):
             self._arity(0, args, e, f"method `{name}`")
+            if name == "into_iter" and is_ref(recv.ty):
+                e.borrowed_iterator = True
+                return f"Iter<{self._into_item(recv.ty, e.span)}>"
             if name == "iter":
                 return f"Iter<&{elem}>"
             if name == "iter_mut":
@@ -146,25 +277,30 @@ class CollectionMixin:
             if not compat(expected, actual):
                 self.type_mismatch(expected, actual, args[0].span)
             return "bool"
-        if name == "join" and base(elem) in ("String", "str"):
+        if name == "join" and base(elem) in ("String", "str", "Cow<str>"):
             self._arity(1, args, e, "method `join`")
             t = base(self.check_expr(args[0]))
             if t not in ("str", "String"):
                 self.type_mismatch("&str", t, args[0].span)
             return "String"
-        if not vector:
+        if not vector or (not deque and name in ("push_front", "push_back", "pop_front", "pop_back")):
             self.no_method(name, rt, e.span)
-        update = self._check_vec_update(e, recv, name, args, elem)
+        update = self._check_vec_update(e, recv, name, args, rt, elem)
         if update is not None:
             return update
-        if name == "push":
-            self._arity(1, args, e, "method `push`")
-            self.require_mut_borrow(recv)
-            t = self.resolve_ty(self.check_expr(args[0], hint=elem))
+        if name in ("push", "push_front", "push_back"):
+            self._arity(1, args, e, f"method `{name}`")
+            rel = self.resolve_ty(elem)
+            if deque and is_infer_var(rel) and self._is_unsuffixed_int_lit(args[0]):
+                self.require_mut_borrow(recv)
+                args[0].ty = rel
+                self.literal_defaults.append((rel, args[0], self.DEFAULT_INT))
+                return "()"
+            t = self.resolve_ty(self._collection_argument(recv, args[0], elem))
             rel = self.resolve_ty(elem)
             int_lit_vars = getattr(self, "int_lit_vars", None) or set()
             if (
-                isinstance(args[0], A.Ident)
+                not deque and isinstance(args[0], A.Ident)
                 and args[0].name in int_lit_vars
                 and is_infer_var(rel)
             ):
@@ -175,16 +311,18 @@ class CollectionMixin:
                 return "()"
             if not compat(rel, t):
                 self.type_mismatch(rel, base(t), args[0].span)
-            self.unify_ty(rel, base(t))
+            self._check_ref_shape(rel, t, args[0])
+            self.unify_ty(rel, t)
             if isinstance(recv, A.Ident) and is_int(base(t)):
                 deferred = getattr(self, "_deferred_vec_lits", {}).pop(recv.name, [])
                 for dn in deferred:
                     if getattr(self, "refine_int_lit_var", None):
                         self.refine_int_lit_var(dn, base(t))
             self.move_if_needed(args[0])
+            self._store_collection_element(recv, args[0], elem)
             return "()"
-        if name == "pop":
-            self._arity(0, args, e, "method `pop`")
+        if name in ("pop", "pop_front", "pop_back"):
+            self._arity(0, args, e, f"method `{name}`")
             self.require_mut_borrow(recv)
             return f"Option<{elem}>"
         if name == "clear":
@@ -198,15 +336,13 @@ class CollectionMixin:
             e.call_kind = "builtin"
             return "()"
         if name == "drain":
-            self._arity(1, args, e, "method `drain`")
+            self._check_sequence_range(e, args, name)
             self.require_mut_borrow(recv)
-            self.check_expr(args[0])
             e.call_kind = "builtin"
             return f"Iter<{elem}>"
         if name == "extend":
             self._arity(1, args, e, "method `extend`")
-            self.require_mut_borrow(recv)
-            other = self.check_expr(args[0])
+            other = self._collection_argument(recv, args[0])
             item = self._into_item(other, args[0].span)
             elem = self.resolve_ty(elem)
             if is_ref(item) and not is_ref(elem) and not unknown(elem):
@@ -225,6 +361,7 @@ class CollectionMixin:
                                        code="E0277", span=e.span)
             self.unify_ty(elem, item)
             self.move_if_needed(args[0])
+            self._store_collection_element(recv, args[0], elem)
             e.call_kind = "builtin"
             return "()"
         self.no_method(name, rt, e.span)
@@ -234,8 +371,8 @@ class CollectionMixin:
         for bound in bounds:
             self.require_bound(key, bound, span)
 
-    def _map_iteration_key(self, key):
-        """Default an integer-only key once a view exposes its concrete type."""
+    def _collection_view_type(self, key):
+        """Default an integer-only element once a view exposes its concrete type."""
         key = self.resolve_ty(key)
         if is_infer_var(key) and any(self.resolve_ty(var) == key and is_int(default)
                                      for var, _, default in self.literal_defaults):
@@ -307,7 +444,7 @@ class CollectionMixin:
             self._arity(0, args, e, f"method `{name}`")
             if name == "values_mut":
                 self.require_mut_borrow(recv)
-            elem = self._map_iteration_key(kt) if name == "keys" else vt
+            elem = self._collection_view_type(kt) if name == "keys" else vt
             ref = "&mut " if name == "values_mut" else "&"
             e.call_kind = "builtin"
             return f"Iter<{ref}{self.resolve_ty(elem)}>"

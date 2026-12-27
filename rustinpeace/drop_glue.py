@@ -13,13 +13,29 @@ from .types import is_ref
 class DropGlue:
     """Build just the destructor functions reachable from this compilation."""
 
-    def __init__(self, program):
+    def __init__(self, program, hir=None):
         self.types = {it.name: it for it in program.items
                       if isinstance(it, (A.StructDecl, A.EnumDecl))}
         self.destructors = {it.target for it in program.items
                             if isinstance(it, A.ImplBlock) and it.trait_name == "Drop"}
+        self.custom_iters = {it.target for it in program.items
+                             if isinstance(it, A.ImplBlock) and it.trait_name == "Iterator"}
+        # Iter<T> erases the adapter chain. Even an Iter<i32> can own an
+        # IntoIter<Trace> underneath a map. Omit cursor cleanup only when
+        # the entire translation unit is free of destructors and files.
+        self.track_iters = bool(self.destructors) or hir is None or any(
+            "File" in ty for ty in hir.node_types.values())
         self._cache = {}
         self._functions = {}
+
+    def iterator(self, ty):
+        head, args = type_head(ty)
+        return bool(args and head not in self.types and head in (
+            "Iter", "Peekable", "Fuse", "Once", "iter::Once", "std::iter::Once",
+            "IntoIter", "vec::IntoIter", "std::vec::IntoIter"))
+
+    def callback(self, ty):
+        return self.function(ty) if ty and self.needs_drop(ty) else "None"
 
     def _layout(self, ty):
         if is_tuple(ty):
@@ -28,7 +44,7 @@ class DropGlue:
         if array is not None:
             return "sequence", [(None, [array[0]])]
         head, args = type_head(ty)
-        if head in ("Vec", "HashSet") and args:
+        if head in ("Vec", "VecDeque", "HashSet") and args:
             return "sequence", [(None, args[:1])]
         if head in ("HashMap", "BTreeMap") and args:
             return "mapping", [(None, args[:2])]
@@ -80,7 +96,8 @@ class DropGlue:
                     live.add(current)
                 continue
             head = type_head(current)[0]
-            if head in self.destructors or self._owns_file(head):
+            if (head in self.destructors or self._owns_file(head)
+                    or (self.track_iters and self.iterator(current))):
                 live.add(current)
             for _, fields in self._layout(current)[1]:
                 for child in fields:
@@ -101,6 +118,8 @@ class DropGlue:
         return self._cache[ty]
 
     def function(self, ty):
+        if self.iterator(ty):
+            return "_rp_drop_iter"
         if ty not in self._functions:
             self._functions[ty] = f"_rp_drop_{len(self._functions)}"
         return self._functions[ty]

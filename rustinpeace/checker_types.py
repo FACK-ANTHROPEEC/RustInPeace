@@ -6,7 +6,6 @@ no compiler context. `checker.py` re-exports these names so existing imports
 """
 import builtins
 import keyword
-import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -145,45 +144,29 @@ def is_tuple(t):
     return t.startswith("(") and t.endswith(")") and t != "()"
 
 
+def _parsed(t):
+    """At the checker boundary, opaque recovery types have no child types."""
+    try:
+        return _ir.parse_type(t)
+    except ValueError:
+        return None
+
+
 def tuple_elems(t):
-    return split_args(t[1:-1]) if is_tuple(t) else []
+    node = _parsed(t) if is_tuple(t) else None
+    return [_format_compact(x) for x in node.elems] if isinstance(node, _ir.TupleType) else []
 
 
 def array_parts(t):
-    """`[i64;3]` -> ('i64', 3); None if `t` is not an array type."""
-    if not (t.startswith("[") and t.endswith("]") and ";" in t):
-        return None
-    inner = t[1:-1]
-    # split at the top-level `;` (element type may contain `[T;N]` or tuples)
-    depth = 0
-    for i, ch in enumerate(inner):
-        if ch in "<([":
-            depth += 1
-        elif ch in ">)]":
-            depth -= 1
-        elif ch == ";" and depth == 0:
-            elem = inner[:i].strip()
-            n = inner[i + 1:].strip()
-            if n.isdigit():
-                return elem, int(n)
-            return None
+    node = _parsed(t) if t.startswith("[") else None
+    if isinstance(node, _ir.ArrayType):
+        return _format_compact(node.elem), node.length
     return None
 
 
 def slice_elem(t):
-    """`[i64]` -> 'i64'; None if `t` is not an unsized slice type."""
-    if not (t.startswith("[") and t.endswith("]")):
-        return None
-    inner = t[1:-1]
-    depth = 0
-    for ch in inner:
-        if ch in "<([":
-            depth += 1
-        elif ch in ">)]":
-            depth -= 1
-        elif ch == ";" and depth == 0:
-            return None
-    return inner.strip()
+    node = _parsed(t) if t.startswith("[") else None
+    return _format_compact(node.elem) if isinstance(node, _ir.SliceType) else None
 
 
 def is_array(t):
@@ -226,56 +209,33 @@ def fn_bound_type(b: str) -> str:
 
 
 def fn_type_parts(t):
-    """Split `fn(A,B)->R` into ([A, B], R); None if `t` is not a fn type."""
-    if not t.startswith("fn("):
-        return None
-    depth = 0
-    for j in range(2, len(t)):
-        if t[j] == "(":
-            depth += 1
-        elif t[j] == ")":
-            depth -= 1
-            if depth == 0:
-                inner = t[3:j]
-                rest = t[j + 1:]
-                ret = rest[2:] if rest.startswith("->") else "()"
-                return (split_args(inner) if inner else []), ret
+    node = _parsed(t) if is_fn_type(t) else None
+    if isinstance(node, _ir.FnType):
+        return [_format_compact(p) for p in node.params], _format_compact(node.ret)
     return None
 
 
 def type_head(t):
-    """`Pair<i64>` -> ('Pair', ['i64']); `i64` -> ('i64', None)."""
-    if is_fn_type(t):
-        return t, None
-    i = t.find("<")
-    if i > 0 and t.endswith(">"):
-        return t[:i], split_args(t[i + 1:-1])
+    """Return the outer nominal type and its argument list, if applied."""
+    node = _parsed(t) if "<" in t and t.endswith(">") else None
+    if isinstance(node, _ir.NamedType) and node.args:
+        return node.name, [_format_compact(a) for a in node.args]
     return t, None
 
 
 def subst_type(t, mapping):
-    """Substitute type variables (and `Self`) in a type string."""
-    if not mapping:
+    """Instantiate type parameters simultaneously, including projection bases."""
+    if not mapping or not t:
         return t
     if t in mapping:
         return mapping[t]
-    if _ir.is_mut_ref(t):
-        return "&mut " + subst_type(_ir.strip_ref_once(t), mapping)
-    if _ir.is_ref(t):
-        return "&" + subst_type(_ir.strip_ref_once(t), mapping)
-    if is_tuple(t):
-        return _ir.compact_tuple(subst_type(x, mapping) for x in tuple_elems(t))
-    ap = array_parts(t)
-    if ap is not None:
-        return "[" + subst_type(ap[0], mapping) + ";" + str(ap[1]) + "]"
-    if is_fn_type(t):
-        ptys, rt = fn_type_parts(t)
-        return ("fn(" + ",".join(subst_type(x, mapping) for x in ptys)
-                + ")->" + subst_type(rt, mapping))
-    head, args = type_head(t)
-    if args is not None:
-        return head + "<" + ",".join(subst_type(a, mapping) for a in args) + ">"
-    return t
+    try:
+        parsed = _ir.parse_type(t, type_params=mapping)
+        args = {k: _ir.parse_type(v) for k, v in mapping.items()}
+    except ValueError:
+        return t
+    result = _ir.subst_type_params(parsed, args)
+    return t if result is parsed else _format_compact(result)
 
 
 def subst_assoc(t, assoc_map):
@@ -287,7 +247,8 @@ def subst_assoc(t, assoc_map):
     if not assoc_map or "::" not in t:
         return t
     try:
-        parsed = _ir.parse_type(t)
+        roots = {key.split("::", 1)[0] for key in assoc_map if "::" in key}
+        parsed = _ir.parse_type(t, type_params=roots)
         ir_map = {k: _ir.parse_type(v) if isinstance(v, str) else v
                   for k, v in assoc_map.items()}
     except ValueError:
@@ -297,61 +258,65 @@ def subst_assoc(t, assoc_map):
 
 
 def mentions_typevar(t, names):
-    """True if identifier `t` mentions any of the type-parameter names."""
-    cur = []
-    for ch in t + "\0":
-        if ch.isalnum() or ch == "_":
-            cur.append(ch)
-        else:
-            if cur and "".join(cur) in names:
-                return True
-            cur = []
-    return False
+    """Only a variable or projection base can mention a generic parameter."""
+    if not names:
+        return False
+    try:
+        parsed = _ir.parse_type(t, type_params=names)
+    except ValueError:
+        return False
+    return any(isinstance(node, _ir.ParamType) for node in _ir.walk(parsed))
 
 
 BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq", "PartialEq", "Display")
 
 
 STANDARD_TYPES = {
+    "std::borrow::Cow": "Cow",
+    "std::iter::Peekable": "Peekable", "std::iter::Fuse": "Fuse",
     "std::vec::Vec": "Vec", "std::string::String": "String",
     "std::fmt::Formatter": "Formatter", "std::fmt::Error": "fmt::Error",
     "std::fmt::Result": "Result<(),fmt::Error>",
     "std::option::Option": "Option", "std::result::Result": "Result",
     "std::boxed::Box": "Box", "std::collections::HashMap": "HashMap",
+    "std::collections::VecDeque": "VecDeque", "std::collections::vec_deque::VecDeque": "VecDeque",
     "std::collections::BTreeMap": "BTreeMap", "std::collections::HashSet": "HashSet",
 }
-_STD_PATH = re.compile(r"(?<![\w:])std::[\w:]+")
+
+
+def _normalize_node(node):
+    node = _ir.map_children(node, _normalize_node)
+    if not isinstance(node, _ir.NamedType):
+        return node
+    name, args = node.name, node.args
+    if name in ("std::str::Bytes", "str::Bytes") and not args:
+        return _ir.NamedType("Iter", (_ir.NamedType("u8"),))
+    if name in ("io::Result", "std::io::Result") and len(args) == 1:
+        return _ir.NamedType("Result", (*args, _ir.NamedType("io::Error")))
+    if name in ("vec::IntoIter", "std::vec::IntoIter", "IntoIter") and len(args) == 1:
+        return _ir.NamedType("Iter", args)
+    if name in ("iter::Once", "std::iter::Once") and len(args) == 1:
+        return _ir.NamedType("Once", args)
+    if name == "std::io::Error":
+        return _ir.NamedType("io::Error", args)
+    if name in ("std::fmt::Result", "fmt::Result") and not args:
+        return _ir.NamedType("Result", (_ir.UNIT, _ir.NamedType("fmt::Error")))
+    if name == "fmt::Formatter":
+        return _ir.NamedType("Formatter", args)
+    if name in STANDARD_TYPES:
+        return _ir.NamedType(STANDARD_TYPES[name], args)
+    return node
 
 
 def normalize_type_alias(t):
-    """Normalize known std type aliases.
-
-    - `io::Result<T>` / `std::io::Result<T>` -> `Result<T,io::Error>`.
-    - `std::io::Error` -> `io::Error`.
-    """
-    if "std::" in t:
-        t = _STD_PATH.sub(lambda m: STANDARD_TYPES.get(m.group(), m.group()), t)
-    if "fmt::" in t:
-        t = re.sub(r"(?<![\w:])fmt::Formatter\b", "Formatter", t)
-        t = re.sub(r"(?<![\w:])fmt::Result\b", "Result<(),fmt::Error>", t)
-    if t == "std::io::Error":
-        return "io::Error"
-    for prefix in ("io::Result<", "std::io::Result<"):
-        if t.startswith(prefix) and t.endswith(">"):
-            inner = t[len(prefix):-1]
-            if len(split_args(inner)) == 1:
-                return f"Result<{inner},io::Error>"
-    for prefix in ("vec::IntoIter<", "std::vec::IntoIter<", "IntoIter<"):
-        if t.startswith(prefix) and t.endswith(">"):
-            inner = t[len(prefix):-1]
-            if len(split_args(inner)) == 1:
-                return f"Iter<{inner}>"
-    for prefix in ("iter::Once<", "std::iter::Once<"):
-        if t.startswith(prefix) and t.endswith(">"):
-            inner = t[len(prefix):-1]
-            if len(split_args(inner)) == 1:
-                return f"Once<{inner}>"
-    return t
+    """Canonicalize std names and result aliases even inside container types."""
+    if "::" not in t and "IntoIter<" not in t:
+        return t
+    node = _parsed(t)
+    if node is None:
+        return t
+    result = _normalize_node(node)
+    return _format_compact(result) if result is not node else t
 
 
 _HASH_PRIMS = frozenset({
@@ -376,53 +341,38 @@ def satisfies_builtin_trait(trait_name, t):
     return False
 
 
+def _compatible(e, a):
+    # Preserve the checker's existing auto-deref and string coercions.
+    # More restrictive contexts check borrowing and value shape separately.
+    e, a = _ir.strip_refs(e), _ir.strip_refs(a)
+    holes = (_ir.UnknownType, _ir.WildcardType, _ir.InferVar)
+    if e == a or isinstance(e, holes) or isinstance(a, holes) or a == _ir.NEVER:
+        return True
+    if isinstance(e, _ir.FnType) or isinstance(a, _ir.FnType):
+        # Argument coercions at a call site do not change a pointer's ABI.
+        return _ir.InferCtx(coerce_never=False).unify(e, a)[0]
+    if e in _STRINGS and a in _STRINGS:
+        return True
+    if isinstance(e, _ir.SliceType):
+        if isinstance(a, (_ir.ArrayType, _ir.SliceType)):
+            return _compatible(e.elem, a.elem)
+        if isinstance(a, _ir.NamedType) and a.name == "Vec" and len(a.args) == 1:
+            return _compatible(e.elem, a.args[0])
+        return e.elem in (_ir.PrimType("char"), _ir.PrimType("str")) and a in _STRINGS
+    return (_ir.same_constructor(e, a)
+            and all(_compatible(x, y) for x, y in zip(_ir.children(e), _ir.children(a))))
+
+
+_STRINGS = (_ir.PrimType("str"), _ir.NamedType("String"))
+
+
 def compat(expected, actual):
-    """Loose compatibility: references are auto-dereffed, str/String mix."""
-    e = normalize_type_alias(_strip_all_refs(expected))
-    a = normalize_type_alias(_strip_all_refs(actual))
-    if e in ("?", "_") or a in ("?", "_") or is_infer_var(e) or is_infer_var(a) or a == "!":
+    """Directional structural compatibility, distinct from exact unification."""
+    if expected == actual or actual in ("?", "_", "!") or expected in ("?", "_"):
         return True
-    if e == a:
-        return True
-    if e in ("str", "String") and a in ("str", "String"):
-        return True
-    # unsized slices: `&[T]` / `&mut [T]` (references already stripped by base).
-    # Arrays, Vec<T> and other slices coerce to `[T]`; slices never coerce back.
-    se = slice_elem(e)
-    if se is not None:
-        sa = slice_elem(a)
-        if sa is not None:
-            return compat(se, sa)
-        ap = array_parts(a)
-        if ap is not None:
-            return compat(se, ap[0])
-        ve = _ir.unwrap_generic(a, "Vec")
-        if ve is not None:
-            return compat(se, ve)
-        if se in ("char", "str") and a in ("String", "str"):
-            return True
-        return False
-    if is_tuple(e) and is_tuple(a):
-        ee, aa = tuple_elems(e), tuple_elems(a)
-        return len(ee) == len(aa) and all(compat(x, y) for x, y in zip(ee, aa))
-    ape, apa = array_parts(e), array_parts(a)
-    if ape is not None or apa is not None:
-        if ape is None or apa is None:
-            return False
-        return ape[1] == apa[1] and compat(ape[0], apa[0])
-    for ctor in ("Vec", "Option", "Iter", "Once"):
-        p = ctor + "<"
-        if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
-            return compat(e[len(p):-1], a[len(p):-1])
-    p = "Result<"
-    if e.startswith(p) and a.startswith(p) and e.endswith(">") and a.endswith(">"):
-        ee, aa = split_args(e[len(p):-1]), split_args(a[len(p):-1])
-        if len(ee) == 2 and len(aa) == 2:
-            return compat(ee[0], aa[0]) and compat(ee[1], aa[1])
-    he, ha = type_head(e), type_head(a)
-    if he[1] is not None and ha[1] is not None and he[0] == ha[0] and len(he[1]) == len(ha[1]):
-        return all(compat(x, y) for x, y in zip(he[1], ha[1]))
-    return False
+    e = _parsed(normalize_type_alias(_strip_all_refs(expected)))
+    a = _parsed(normalize_type_alias(_strip_all_refs(actual)))
+    return e is not None and a is not None and _compatible(e, a)
 
 
 def unknown(t):
@@ -432,6 +382,12 @@ def unknown(t):
         return _ir.contains_unknown(_ir.parse_type(t))
     except ValueError:
         return "?" in t
+
+
+def infer_slots(t):
+    """Return the named holes that a later constraint can solve."""
+    node = _parsed(t) if t and "?" in t else None
+    return {f"?{slot}" for slot in _ir.free_infer_vars(node)} if node else set()
 
 
 def is_infer_var(t):
@@ -452,6 +408,7 @@ class InferCtx:
 
     def __init__(self, *, coerce_never: bool = True):
         self._inner = _ir.InferCtx(coerce_never=coerce_never)
+        self.pending_calls = []  # (call node, bounds) awaiting later constraints
 
     def fresh(self) -> str:
         return _format_compact(self._inner.fresh())
@@ -478,7 +435,7 @@ class InferCtx:
         ok, result = self._inner.unify(left, right)
         return _format_compact(self._inner.resolve(result)) if ok else None
 
-    def unify(self, a: str, b: str) -> bool:
+    def unify(self, a: str, b: str, *, coerce_never=None) -> bool:
         """Record a constraint `a == b`, binding inference variables when possible."""
         if a == b:
             return True
@@ -487,7 +444,7 @@ class InferCtx:
             tb = _ir.parse_type(b)
         except ValueError:
             return a == "?" or b == "?"
-        ok, _ = self._inner.unify(ta, tb)
+        ok, _ = self._inner.unify(ta, tb, coerce_never=coerce_never)
         return ok
 
 
@@ -535,7 +492,7 @@ class FnInfo:
 @dataclass
 class Borrow:
     name: str
-    kind: str                 # 'shared' | 'mut'
+    kind: str                 # 'shared' | 'mut' | 'reserved' (two-phase method borrow)
     depth: int
     span: object
     holder: Optional[str] = None   # reference variable that carries this borrow, if any
@@ -547,3 +504,6 @@ class Borrow:
     region_depth: int = 0
     temporary: bool = False
     extended: bool = False
+    holder_path: tuple = ()  # field within the holder, distinct from the owner's path
+    owner_depth: Optional[int] = None  # independent of holder's scope; zero for a reborrow
+    until_drop: bool = False  # a guard's destructor still needs the borrowed place

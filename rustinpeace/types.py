@@ -7,7 +7,8 @@ manipulation in the checker while bridging cleanly to/from legacy type strings.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Collection, Mapping, Optional
+from functools import lru_cache
+from typing import Callable, Collection, Iterator, Mapping, Optional
 
 
 # Canonical primitive type names recognized by the RustInPeace compiler.
@@ -509,7 +510,14 @@ def parse_type(s: str, *, type_params: Optional[Collection[str]] = None) -> Type
     if not stripped:
         raise ValueError("Cannot parse empty type string")
     tparams = frozenset(type_params) if type_params else frozenset()
-    return _TypeParser(stripped, type_params=tparams).parse()
+    return _parse_cached(stripped, tparams)
+
+
+@lru_cache(maxsize=2048)
+def _parse_cached(src: str, type_params: frozenset[str]) -> Type:
+    # Immutable trees are safe to share. Parameter scope is part of the key:
+    # T::Item may be a module path or a projection in different signatures.
+    return _TypeParser(src, type_params=type_params).parse()
 
 
 # ------------------------------------------------------------------ Predicates & Transforms
@@ -609,140 +617,108 @@ def make_vec(elem: str) -> str:
     return f"Vec<{elem}>"
 
 
+def children(t: Type) -> tuple[Type, ...]:
+    """Immediate type arguments, independent of lifetimes, lengths and names."""
+    if isinstance(t, RefType):
+        return (t.inner,)
+    if isinstance(t, TupleType):
+        return t.elems
+    if isinstance(t, (ArrayType, PendingArrayType, SliceType)):
+        return (t.elem,)
+    if isinstance(t, NamedType):
+        return t.args
+    if isinstance(t, AssocType):
+        return (t.base,)
+    if isinstance(t, FnType):
+        return t.params + (t.ret,)
+    return ()
+
+
+def walk(t: Type) -> Iterator[Type]:
+    """Visit each occurrence in source order, including repeated placeholders."""
+    yield t
+    for child in children(t):
+        yield from walk(child)
+
+
+def map_children(t: Type, visit: Callable[[Type], Type]) -> Type:
+    """Rebuild one level only when a child changes. Each occurrence is visited."""
+    old = children(t)
+    if not old:
+        return t
+    return _with_children(t, tuple(visit(child) for child in old))
+
+
+def _with_children(t: Type, new: tuple[Type, ...]) -> Type:
+    if children(t) == new:
+        return t
+    if isinstance(t, RefType):
+        return RefType(new[0], t.mut)
+    if isinstance(t, TupleType):
+        return TupleType(new)
+    if isinstance(t, (ArrayType, PendingArrayType)):
+        return type(t)(new[0], t.length)
+    if isinstance(t, SliceType):
+        return SliceType(new[0])
+    if isinstance(t, NamedType):
+        return NamedType(t.name, new)
+    if isinstance(t, AssocType):
+        return AssocType(new[0], t.name, t.trait)
+    if isinstance(t, FnType):
+        return FnType(new[:-1], new[-1])
+    raise TypeError(f"Unsupported Type node: {type(t).__name__}")
+
+
+def same_constructor(a: Type, b: Type) -> bool:
+    """Match a type's outer constructor and arity, leaving children unconstrained."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, NamedType):
+        return a.name == b.name and len(a.args) == len(b.args)
+    if isinstance(a, RefType):
+        return a.mut == b.mut
+    if isinstance(a, (ArrayType, PendingArrayType)):
+        return a.length == b.length
+    if isinstance(a, SliceType):
+        return True
+    if isinstance(a, AssocType):
+        return a.name == b.name and a.trait == b.trait
+    if isinstance(a, (TupleType, FnType)):
+        return len(children(a)) == len(children(b))
+    return a == b
+
+
 def free_infer_vars(t: Type) -> set[int]:
-    """Collect the IDs of all `InferVar` nodes occurring in `t`."""
-    out: set[int] = set()
-    _collect_infer_vars(t, out)
-    return out
-
-
-def _collect_infer_vars(t: Type, out: set[int]) -> None:
-    if isinstance(t, InferVar):
-        out.add(t.id)
-    elif isinstance(t, RefType):
-        _collect_infer_vars(t.inner, out)
-    elif isinstance(t, TupleType):
-        for e in t.elems:
-            _collect_infer_vars(e, out)
-    elif isinstance(t, (ArrayType, SliceType)):
-        _collect_infer_vars(t.elem, out)
-    elif isinstance(t, NamedType):
-        for a in t.args:
-            _collect_infer_vars(a, out)
-    elif isinstance(t, AssocType):
-        _collect_infer_vars(t.base, out)
-    elif isinstance(t, FnType):
-        for p in t.params:
-            _collect_infer_vars(p, out)
-        _collect_infer_vars(t.ret, out)
+    """Collect the IDs of all InferVar nodes occurring in t."""
+    return {part.id for part in walk(t) if isinstance(part, InferVar)}
 
 
 def contains_unknown(t: Type) -> bool:
-    """Return True if `t` contains any `UnknownType`, `WildcardType`, or `InferVar`."""
-    if isinstance(t, (UnknownType, WildcardType, InferVar)):
-        return True
-    if isinstance(t, RefType):
-        return contains_unknown(t.inner)
-    if isinstance(t, TupleType):
-        return any(contains_unknown(e) for e in t.elems)
-    if isinstance(t, (ArrayType, SliceType)):
-        return contains_unknown(t.elem)
-    if isinstance(t, NamedType):
-        return any(contains_unknown(a) for a in t.args)
-    if isinstance(t, AssocType):
-        return contains_unknown(t.base)
-    if isinstance(t, FnType):
-        return any(contains_unknown(p) for p in t.params) or contains_unknown(t.ret)
-    return False
+    """Return whether this tree contains an unknown, wildcard or inference slot."""
+    return any(isinstance(part, (UnknownType, WildcardType, InferVar)) for part in walk(t))
 
 
 def subst_type_params(t: Type, mapping: Mapping[str, Type]) -> Type:
-    """Substitute generic type parameters (and bare `Self` / named vars) in `t`."""
+    """Simultaneously substitute named variables, preserving the caller's scope."""
     if not mapping:
         return t
-    if isinstance(t, ParamType):
+    if isinstance(t, ParamType) or isinstance(t, NamedType) and not t.args:
         return mapping.get(t.name, t)
-    if isinstance(t, NamedType):
-        if not t.args and t.name in mapping:
-            return mapping[t.name]
-        if not t.args:
-            return t
-        new_args = tuple(subst_type_params(a, mapping) for a in t.args)
-        if new_args == t.args:
-            return t
-        return NamedType(t.name, new_args)
-    if isinstance(t, RefType):
-        new_inner = subst_type_params(t.inner, mapping)
-        return t if new_inner is t.inner else RefType(new_inner, mut=t.mut)
-    if isinstance(t, TupleType):
-        new_elems = tuple(subst_type_params(e, mapping) for e in t.elems)
-        return t if new_elems == t.elems else TupleType(new_elems)
-    if isinstance(t, (ArrayType, PendingArrayType)):
-        new_elem = subst_type_params(t.elem, mapping)
-        return t if new_elem is t.elem else type(t)(new_elem, t.length)
-    if isinstance(t, SliceType):
-        new_elem = subst_type_params(t.elem, mapping)
-        return t if new_elem is t.elem else SliceType(new_elem)
-    if isinstance(t, AssocType):
-        new_base = subst_type_params(t.base, mapping)
-        return t if new_base is t.base else AssocType(new_base, t.name, t.trait)
-    if isinstance(t, FnType):
-        new_params = tuple(subst_type_params(p, mapping) for p in t.params)
-        new_ret = subst_type_params(t.ret, mapping)
-        if new_params == t.params and new_ret is t.ret:
-            return t
-        return FnType(new_params, new_ret)
-    return t
+    return map_children(t, lambda child: subst_type_params(child, mapping))
 
 
 def subst_assoc(t: Type, assoc_map: Mapping[str, Type]) -> Type:
-    """Substitute associated types (e.g. `Self::Item`) structurally without prefix collisions.
-
-    Keys in `assoc_map` may be:
-    - bare associated type names like `"Item"` (matches `Self::Item` only, exact name)
-    - fully qualified forms like `"Self::Item"` or `"<T as Iterator>::Item"`
-    """
+    """Replace exact projections, allowing bare keys only for Self::Name."""
     if not assoc_map:
         return t
-    if isinstance(t, AssocType):
-        new_base = subst_assoc(t.base, assoc_map)
-        rebuilt = t if new_base is t.base else AssocType(new_base, t.name, t.trait)
-        full_key = format_type(rebuilt)
-        if full_key in assoc_map:
-            return assoc_map[full_key]
-        if (
-            rebuilt.trait is None
-            and isinstance(rebuilt.base, NamedType)
-            and rebuilt.base.name == "Self"
-            and not rebuilt.base.args
-            and rebuilt.name in assoc_map
-        ):
-            return assoc_map[rebuilt.name]
-        return rebuilt
-    if isinstance(t, RefType):
-        new_inner = subst_assoc(t.inner, assoc_map)
-        return t if new_inner is t.inner else RefType(new_inner, mut=t.mut)
-    if isinstance(t, TupleType):
-        new_elems = tuple(subst_assoc(e, assoc_map) for e in t.elems)
-        return t if new_elems == t.elems else TupleType(new_elems)
-    if isinstance(t, ArrayType):
-        new_elem = subst_assoc(t.elem, assoc_map)
-        return t if new_elem is t.elem else ArrayType(new_elem, t.length)
-    if isinstance(t, SliceType):
-        new_elem = subst_assoc(t.elem, assoc_map)
-        return t if new_elem is t.elem else SliceType(new_elem)
-    if isinstance(t, NamedType):
-        if not t.args:
-            return t
-        new_args = tuple(subst_assoc(a, assoc_map) for a in t.args)
-        return t if new_args == t.args else NamedType(t.name, new_args)
-    if isinstance(t, FnType):
-        new_params = tuple(subst_assoc(p, assoc_map) for p in t.params)
-        new_ret = subst_assoc(t.ret, assoc_map)
-        if new_params == t.params and new_ret is t.ret:
-            return t
-        return FnType(new_params, new_ret)
-    return t
+    node = map_children(t, lambda child: subst_assoc(child, assoc_map))
+    if isinstance(node, AssocType):
+        key = format_type(node)
+        if key in assoc_map:
+            return assoc_map[key]
+        if node.trait is None and node.base in (NamedType("Self"), ParamType("Self")):
+            return assoc_map.get(node.name, node)
+    return node
 
 
 # ------------------------------------------------------------------ Unification Engine
@@ -780,33 +756,7 @@ class InferCtx:
             cur = self._bindings[cur.id]
 
         next_active = active | local_seen
-        if isinstance(cur, RefType):
-            new_inner = self._resolve(cur.inner, next_active)
-            return cur if new_inner is cur.inner else RefType(new_inner, mut=cur.mut)
-        if isinstance(cur, TupleType):
-            new_elems = tuple(self._resolve(e, next_active) for e in cur.elems)
-            return cur if new_elems == cur.elems else TupleType(new_elems)
-        if isinstance(cur, ArrayType):
-            new_elem = self._resolve(cur.elem, next_active)
-            return cur if new_elem is cur.elem else ArrayType(new_elem, cur.length)
-        if isinstance(cur, SliceType):
-            new_elem = self._resolve(cur.elem, next_active)
-            return cur if new_elem is cur.elem else SliceType(new_elem)
-        if isinstance(cur, NamedType):
-            if not cur.args:
-                return cur
-            new_args = tuple(self._resolve(a, next_active) for a in cur.args)
-            return cur if new_args == cur.args else NamedType(cur.name, new_args)
-        if isinstance(cur, AssocType):
-            new_base = self._resolve(cur.base, next_active)
-            return cur if new_base is cur.base else AssocType(new_base, cur.name, cur.trait)
-        if isinstance(cur, FnType):
-            new_params = tuple(self._resolve(p, next_active) for p in cur.params)
-            new_ret = self._resolve(cur.ret, next_active)
-            if new_params == cur.params and new_ret is cur.ret:
-                return cur
-            return FnType(new_params, new_ret)
-        return cur
+        return map_children(cur, lambda child: self._resolve(child, next_active))
 
     def unify(
         self,
@@ -863,65 +813,15 @@ class InferCtx:
             if isinstance(rb, NeverType):
                 return True, ra
 
-        if isinstance(ra, RefType) and isinstance(rb, RefType):
-            if ra.mut != rb.mut:
-                return False, ra
-            ok, inner = self._unify(ra.inner, rb.inner, coerce_never=use_never)
-            return (True, RefType(inner, mut=ra.mut)) if ok else (False, ra)
-
-        if isinstance(ra, TupleType) and isinstance(rb, TupleType):
-            if len(ra.elems) != len(rb.elems):
-                return False, ra
-            unified_elems: list[Type] = []
-            for ea, eb in zip(ra.elems, rb.elems):
-                ok, u = self._unify(ea, eb, coerce_never=use_never)
-                if not ok:
-                    return False, ra
-                unified_elems.append(u)
-            return True, TupleType(tuple(unified_elems))
-
-        if isinstance(ra, ArrayType) and isinstance(rb, ArrayType):
-            if ra.length != rb.length:
-                return False, ra
-            ok, elem = self._unify(ra.elem, rb.elem, coerce_never=use_never)
-            return (True, ArrayType(elem, ra.length)) if ok else (False, ra)
-
-        if isinstance(ra, SliceType) and isinstance(rb, SliceType):
-            ok, elem = self._unify(ra.elem, rb.elem, coerce_never=use_never)
-            return (True, SliceType(elem)) if ok else (False, ra)
-
-        if isinstance(ra, NamedType) and isinstance(rb, NamedType):
-            if ra.name != rb.name or len(ra.args) != len(rb.args):
-                return False, ra
-            unified_args: list[Type] = []
-            for aa, ab in zip(ra.args, rb.args):
-                ok, u = self._unify(aa, ab, coerce_never=use_never)
-                if not ok:
-                    return False, ra
-                unified_args.append(u)
-            return True, NamedType(ra.name, tuple(unified_args))
-
-        if isinstance(ra, AssocType) and isinstance(rb, AssocType):
-            if ra.name != rb.name or ra.trait != rb.trait:
-                return False, ra
-            ok, base = self._unify(ra.base, rb.base, coerce_never=use_never)
-            return (True, AssocType(base, ra.name, ra.trait)) if ok else (False, ra)
-
-        if isinstance(ra, FnType) and isinstance(rb, FnType):
-            if len(ra.params) != len(rb.params):
-                return False, ra
-            unified_params: list[Type] = []
-            for pa, pb in zip(ra.params, rb.params):
-                ok, u = self._unify(pa, pb, coerce_never=use_never)
-                if not ok:
-                    return False, ra
-                unified_params.append(u)
-            ok, ret = self._unify(ra.ret, rb.ret, coerce_never=use_never)
+        if not same_constructor(ra, rb):
+            return False, ra
+        merged = []
+        for left, right in zip(children(ra), children(rb)):
+            ok, child = self._unify(left, right, coerce_never=use_never)
             if not ok:
                 return False, ra
-            return True, FnType(tuple(unified_params), ret)
-
-        return False, ra
+            merged.append(child)
+        return True, _with_children(ra, tuple(merged))
 
 
 def visible_from(def_path, visibility, from_path):

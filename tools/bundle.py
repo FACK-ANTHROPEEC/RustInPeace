@@ -64,6 +64,7 @@ def build_bundle(output=DEFAULT):
 # Explicit inputs keep incidental notes, caches and generated files out of the archive.
 EXAMPLES = {
     "leaderboard.rs": ("leaderboard.rs", "data/scores.tsv"),
+    "maze.rs": ("maze.rs", "data/maze.txt"),
     "readings": ("readings/Cargo.toml", "readings/src/main.rs", "readings/src/stats.rs",
                  "readings/src/stats/tests.rs"),
     "word-index": tuple("word-index/" + name for name in (
@@ -74,7 +75,7 @@ EXAMPLES = {
         "rail-time/Cargo.toml", "rail-time/src/lib.rs", "schedule/Cargo.toml",
         "schedule/src/lib.rs", "schedule/src/departures.txt")),
 }
-PROGRAMS = ("leaderboard", "readings", "word-index", "summary", "railboard")
+PROGRAMS = ("leaderboard", "maze", "readings", "word-index", "summary", "railboard")
 
 
 def build_demo(compiler):

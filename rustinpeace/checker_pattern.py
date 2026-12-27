@@ -1,12 +1,51 @@
 """Pattern checking shared by let / for / match / if-let / while-let."""
 from . import ast_nodes as A
 from .diagnostics import CompileError, Label
-from .checker_types import base, compat, is_int, subst_type, tuple_elems, type_head
+from .checker_types import (array_parts, base, compat, int_spec, is_int, slice_elem, subst_type,
+                            tuple_elems, type_head, unknown)
 from .places import place_of
+from .pattern_ir import SliceLayout
 from . import types as _ir
 
 
 class PatternMixin:
+    def _assignment_hint(self, pattern, destinations):
+        """Inspect types without reading a place or executing its index."""
+        def place_type(node):
+            if isinstance(node, A.Ident):
+                var = self.lookup(node.name)
+                if var is not None:
+                    ty = self.resolve_ty(var.type)
+                    return None if unknown(ty) else ty
+            if isinstance(node, A.Unary) and node.op == "*":
+                ty = place_type(node.expr)
+                if ty and _ir.is_ref(ty):
+                    return base(ty)
+            if isinstance(node, (A.Field, A.Index)):
+                ty = place_type(node.recv)
+                if ty and isinstance(node, A.Field):
+                    return self._check_field(node, receiver_type=ty)
+                if ty:
+                    ty = base(ty)
+                    parts = array_parts(ty)
+                    return parts[0] if parts else (slice_elem(ty) or _ir.unwrap_generic(ty, "Vec"))
+            return None
+
+        def hint(p):
+            if isinstance(p, A.PatIdent):
+                return place_type(destinations[p.name])
+            if isinstance(p, A.PatSlice):
+                elem = next((t for t in map(hint, p.items) if t), None)
+                if elem:
+                    return f"[{elem}]" if p.rest_index is not None else f"[{elem};{len(p.items)}]"
+            elif isinstance(p, A.PatTuple):
+                items = [hint(child) for child in p.items]
+                if any(items):
+                    return _ir.compact_tuple(t or "_" for t in items)
+            return None
+
+        return hint(pattern)
+
     def _bind_pattern_var(self, pat, ty, mutable=False):
         name = pat.name
         if name in self.scopes[-1]:
@@ -26,25 +65,42 @@ class PatternMixin:
             self.scopes.pop()
         return refutable, bindings
 
-    def _move_pattern(self, pat, expr, ty):
+    def _move_pattern(self, pat, expr, ty, path=()):
         """Transfer only the projected places bound by a destructuring pattern."""
+        if isinstance(pat, A.PatIdent):
+            pat.loan_path = path
         if _ir.is_ref(ty):
-            return
+            # Explicit reference patterns strip a layer. Structural patterns
+            # do so implicitly, borrowing the fields instead of moving them.
+            if isinstance(pat, (A.PatRef, A.PatTuple, A.PatPath)):
+                target = A.Unary("*", expr, span=pat.span)
+                target.ty = base(ty)
+                sub = pat.sub if isinstance(pat, A.PatRef) else pat
+                return self._move_pattern(sub, target, target.ty, path)
+            if not isinstance(pat, A.PatOr) and not getattr(pat, "borrow_mode", ""):
+                return
         place = place_of(expr)
-        if isinstance(pat, A.PatIdent) and pat.is_ref:
+        if isinstance(pat, A.PatIdent) and getattr(pat, "borrow_mode", ""):
             # A scalar or tuple root has no writable Python field. Keep its
             # storage when lowering this scrutinee, including a temporary.
             root = expr
             while isinstance(root, A.Field):
                 root.pattern_address = True
                 root = root.recv
-            if pat.is_mut:
+            mutable = pat.borrow_mode == "&mut "
+            if mutable:
                 root.pattern_address = True
+                if _ir.is_ref(ty):
+                    # Borrow the slot holding the reference, not its target.
+                    expr.pattern_reference_slot = True
+                if (isinstance(root, A.Unary) and root.op == "*"
+                        and _ir.is_ref(root.expr.ty) and not _ir.is_mut_ref(root.expr.ty)):
+                    self._shared_ref_mut_error(place.root if place else "value", pat.span)
             root.pattern_borrow = True
             if place is not None:
-                borrow = self.borrow_mut if pat.is_mut else self.borrow_shared
+                borrow = self.borrow_mut if mutable else self.borrow_shared
                 through = (isinstance(root, A.Unary) and root.op == "*"
-                           or _ir.is_ref(getattr(root, "ty", "")))
+                           or (root is not expr and _ir.is_ref(getattr(root, "ty", ""))))
                 pat.pattern_loan = borrow(place.root, pat.span, path=place.path, through_ref=through)
             return
         if isinstance(pat, A.PatOr):
@@ -54,15 +110,24 @@ class PatternMixin:
             exits = []
             for alt in pat.alts:
                 entry.restore(self)
-                self._move_pattern(alt, expr, ty)
+                self._move_pattern(alt, expr, ty, path)
                 exits.append(self.snapshot_moved())
             entry.join(*exits).restore(self)
+            return
+        if isinstance(pat, A.PatSlice):
+            # Only structural matching proves that these projections are
+            # disjoint. An ordinary computed index overlaps all of them.
+            for child, index in zip(pat.items, pat.layout.projections()):
+                key = "[..]" if index is None else f"[{index}]"
+                field = A.Field(expr, key, span=child.span)
+                field.ty = pat.layout.projected_type(index)
+                self._move_pattern(child, field, field.ty, path + (key,))
             return
         if isinstance(pat, A.PatTuple):
             for i, (child, field_ty) in enumerate(zip(pat.items, tuple_elems(ty))):
                 field = A.Field(expr, str(i), span=child.span)
                 field.ty = field_ty
-                self._move_pattern(child, field, field_ty)
+                self._move_pattern(child, field, field_ty, path + (str(i),))
             return
         if isinstance(pat, A.PatPath) and pat.sub:
             fields = getattr(pat, "struct_fields", None)
@@ -71,7 +136,7 @@ class PatternMixin:
             for child, (key, field_ty) in zip(pat.sub, fields):
                 field = A.Field(expr, key, span=child.span)
                 field.ty = field_ty
-                self._move_pattern(child, field, field_ty)
+                self._move_pattern(child, field, field_ty, path + (key,))
             return
         if not self._pat_moves(pat):
             return
@@ -87,24 +152,34 @@ class PatternMixin:
         self.scopes[-1].update(bindings)
         self._store_pattern_loans(bindings, expr)
 
+    def _direct_bindings(self, pat):
+        """Bindings in one reference layer. Nested PatRef checks its own layer."""
+        if isinstance(pat, (A.PatIdent, A.PatAt)):
+            if not getattr(pat, "unit_constructor", False):
+                yield pat
+            sub = pat.sub if isinstance(pat, A.PatAt) else pat.subpat
+            if sub is not None:
+                yield from self._direct_bindings(sub)
+        elif isinstance(pat, (A.PatOr, A.PatPath, A.PatTuple)):
+            children = (pat.alts if isinstance(pat, A.PatOr) else
+                        pat.items if isinstance(pat, A.PatTuple) else pat.sub)
+            for child in children:
+                yield from self._direct_bindings(child)
+
     def _pat_moves(self, pat):
         """Does this pattern bind a value by move (so matching moves the scrutinee)?"""
-        if isinstance(pat, A.PatRef):
-            return False        # matching through a reference does not move
-        if isinstance(pat, A.PatIdent):
-            if getattr(pat, "unit_constructor", False):
-                return False
-            ty = getattr(pat, "bound_ty", None)
-            return not pat.is_ref and (not ty or not self.type_is_copy(ty))
-        if isinstance(pat, A.PatAt):
-            return True
-        if isinstance(pat, A.PatOr):
-            return any(self._pat_moves(p) for p in pat.alts)
-        if isinstance(pat, A.PatPath):
-            return any(self._pat_moves(p) for p in pat.sub)
-        if isinstance(pat, A.PatTuple):
-            return any(self._pat_moves(p) for p in pat.items)
-        return False
+        return any(not binding.borrow_mode and not self.type_is_copy(self.resolve_ty(binding.bound_ty))
+                   for binding in self._direct_bindings(pat))
+
+    def _check_borrowed_pattern(self, pat):
+        if not pat.mutable:
+            for binding in self._direct_bindings(pat.sub):
+                if binding.borrow_mode == "&mut ":
+                    self._shared_ref_mut_error(binding.name, binding.span)
+        if self._pat_moves(pat.sub):
+            raise CompileError("cannot move out of a borrowed value in a pattern",
+                               code="E0507", span=pat.span,
+                               help="borrow the payload with a `ref` binding")
 
     def _check_pattern(self, pat, st, ref_mode=""):
         """Returns (refutable, coverage_keys). Binds variables into self.scopes[-1].
@@ -112,7 +187,10 @@ class PatternMixin:
         pattern matched against `&T` / `&mut T` auto-derefs and binds variables
         as `&T` / `&mut T`."""
         pat.matched_ty = st
-        if not isinstance(pat, A.PatRef):
+        # A simple binding captures the matched type as-is. For instance
+        # `Some(x)` on `&mut Option<&mut T>` binds x as `&mut &mut T`.
+        plain_binding = isinstance(pat, A.PatIdent) and pat.name not in self.unit_structs
+        if not isinstance(pat, A.PatRef) and not plain_binding:
             if _ir.is_mut_ref(st):
                 if ref_mode == "":
                     ref_mode = "&mut "
@@ -122,9 +200,17 @@ class PatternMixin:
                     ref_mode = "&"
                 st = base(st)
         if isinstance(pat, A.PatRef):
-            if not _ir.is_ref(st) or (pat.mutable and not _ir.is_mut_ref(st)):
+            if not _ir.is_ref(st) or pat.mutable != _ir.is_mut_ref(st):
                 self.type_mismatch(st, "&mut _" if pat.mutable else "&_", pat.span)
-            return self._check_pattern(pat.sub, _ir.strip_ref_once(st), ref_mode="")
+            result = self._check_pattern(pat.sub, _ir.strip_ref_once(st), ref_mode="")
+            if not self.unsafe_depth:
+                # Iterator predicates can constrain the element type inside
+                # the closure body, after the parameter pattern was checked.
+                if unknown(st):
+                    self.pending_ref_patterns.append(pat)
+                else:
+                    self._check_borrowed_pattern(pat)
+            return result
         if isinstance(pat, A.PatWild):
             return False, []
         if isinstance(pat, A.PatIdent):
@@ -137,10 +223,8 @@ class PatternMixin:
             is_mut = getattr(pat, "is_mut", False)
             if is_ref and is_mut and ref_mode == "&":
                 self._shared_ref_mut_error(pat.name, pat.span)
-            if is_ref:
-                bty = ("&mut " if is_mut else "&") + base(st)
-            else:
-                bty = ref_mode + st if ref_mode else st
+            pat.borrow_mode = ("&mut " if is_mut else "&") if is_ref else ref_mode
+            bty = pat.borrow_mode + st
             pat.bound_ty = bty
             subpat = getattr(pat, "subpat", None)
             if subpat is not None:
@@ -151,10 +235,27 @@ class PatternMixin:
             return False, []
         if isinstance(pat, A.PatAt):
             bty = ref_mode + st if ref_mode else st
+            pat.borrow_mode = ref_mode
             pat.bound_ty = bty
             r, keys = self._check_pattern(pat.sub, st, ref_mode)
             self._bind_pattern_var(pat, bty)
             return r, keys
+        if isinstance(pat, A.PatSlice):
+            array = array_parts(st)
+            elem, width = array if array is not None else (slice_elem(st), None)
+            if elem is None:
+                raise CompileError(f"expected an array or slice, found `{st}`",
+                                   code="E0529", span=pat.span)
+            layout = pat.layout = SliceLayout.build(pat, elem, width)
+            refutable = width is None and (not layout.has_rest or layout.minimum != 0)
+            for child, index in zip(pat.items, layout.projections()):
+                if (index is None and width is None and not ref_mode
+                        and isinstance(child, A.PatIdent) and not child.is_ref):
+                    raise CompileError("a slice rest binding requires a reference",
+                                       span=child.span, help="use `ref name @ ..`")
+                test, _ = self._check_pattern(child, layout.projected_type(index), ref_mode)
+                refutable |= test
+            return refutable, []
         if isinstance(pat, A.PatTuple):
             bt = base(st)
             if not (bt.startswith("(") and bt.endswith(")")):
@@ -205,11 +306,28 @@ class PatternMixin:
             for _, k, _ in results:
                 keys.extend(k)
             return refut, keys
+        if isinstance(pat, A.PatRange):
+            for endpoint in (pat.start, pat.end):
+                if endpoint is not None:
+                    self._check_pattern(endpoint, st)
+            if not pat.start and pat.end and not pat.inclusive:
+                spec = int_spec(base(st))
+                minimum = (-(1 << (spec[0] - 1)) if spec[1] else 0) if spec else chr(0)
+                if pat.end.value == minimum:
+                    raise CompileError("exclusive upper bound cannot be the minimum value",
+                                       code="E0579", span=pat.span)
+            if pat.start and pat.end:
+                a, b = pat.start.value, pat.end.value
+                if type(a) is not type(b) or a > b or (a == b and not pat.inclusive):
+                    raise CompileError("empty pattern range", code="E0030", span=pat.span)
+            return True, []
         if isinstance(pat, A.PatLit):
             if pat.kind == "int":
                 bt = base(st)
-                if getattr(pat, "byte", False) and bt != "u8":
-                    self.type_mismatch("u8", bt, pat.span)
+                suffix = getattr(pat, "suffix", "")
+                if suffix and bt != suffix:
+                    self.type_mismatch(suffix, bt, pat.span)
+                self._check_int_range(pat.value, bt, pat.span)
                 if not (is_int(bt) or compat("i64", st)):
                     self.type_mismatch("i64", bt, pat.span)
             else:
@@ -288,7 +406,7 @@ class PatternMixin:
                     if pat.sub:
                         raise CompileError(
                             f"variant `{parts[0]}::{vn}` has no fields", code="E0023", span=pat.span)
-                    return True, [vn]
+                    return len(variants) > 1, [vn]
                 if len(pat.sub) != len(fts):
                     raise CompileError(
                         f"this pattern has {len(pat.sub)} field{'s' if len(pat.sub) != 1 else ''}, "
@@ -300,9 +418,11 @@ class PatternMixin:
                     sargs = st_args if st_args is not None else ["?" for _ in decl_tps]
                     if len(sargs) == len(decl_tps):
                         subst = {tp.name: a for tp, a in zip(decl_tps, sargs)}
+                refutable = len(variants) > 1
                 for sub, ft in zip(pat.sub, fts):
-                    self._check_pattern(sub, subst_type(ft, subst), ref_mode)
-                return True, [vn]
+                    test, _ = self._check_pattern(sub, subst_type(ft, subst), ref_mode)
+                    refutable |= test
+                return refutable, [vn]
             raise CompileError(
                 f"cannot find path `{'::'.join(parts)}` in this scope", code="E0433", span=pat.span)
         raise CompileError(f"unsupported pattern: {type(pat).__name__}", span=getattr(pat, "span", None))

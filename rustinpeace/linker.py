@@ -45,6 +45,7 @@ def _assemble(units, index):
     sources = dict(root.sources)
     assets = dict.fromkeys(root.info.assets)
     program = A.Program(list(root.program.items))
+    program.no_std = getattr(root.program, "no_std", False)
     # Keep internal module names out of the ordinary module lookup tree.
     # Only this crate's direct imports enter its external crate prelude.
     reserved = {item.name for item in program.items if isinstance(item, A.ModDecl)}
@@ -60,7 +61,9 @@ def _assemble(units, index):
         names[child] = name
         sources.update(unit.sources)
         assets.update(dict.fromkeys(unit.info.assets))
-        program.items.append(A.ModDecl(name, unit.program.items, visibility="pub"))
+        module = A.ModDecl(name, unit.program.items, visibility="pub")
+        module.no_std = getattr(unit.program, "no_std", False)
+        program.items.append(module)
     program.assets = tuple(assets)
     program.external_crates = set(names.values())
     program.extern_prelude = {}
@@ -89,7 +92,10 @@ def link_project(project, config, analyze):
     def load(entry, manifest, options, imports):
         nonlocal offset
         entry, manifest = display(entry), display(manifest)
-        program, sources, filename = load_program(entry, config=options, source_offset=offset)
+        macros = {alias: getattr(units[child].program, "macro_exports", {})
+                  for alias, child in imports.items()}
+        program, sources, filename = load_program(entry, config=options, source_offset=offset,
+                                                   macro_imports=macros)
         offset += len(sources)
         info = CrateInfo(filename, str(manifest) if manifest else None, options,
                          imports, tuple(sources), program.assets)

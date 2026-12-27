@@ -64,6 +64,8 @@ class BundleTests(unittest.TestCase):
         for name, args, expected in [
             ("railboard", ["08:15"], b"Harbour"),
             ("leaderboard", [], b"Mira"),
+            ("maze", [], b"46 steps"),
+            ("maze", [str(folder / "examples/data/maze.txt")], b"46 steps"),
             ("readings", ["10", "-2", "5", "-4"], b"median=-2"),
             ("word-index", [sample], b"rust"),
             ("summary", [sample], b"bytes=57 lines=3 words=5 word_lines=8"),

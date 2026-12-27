@@ -8,12 +8,13 @@ into an immutable `HirProgram`.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, is_dataclass
 from typing import TYPE_CHECKING, Optional
 
 from . import ast_nodes as A
 from .cfg import Cfg, build_cfg, validate_cfg
 from .trait_resolve import TraitResolver
+from .pattern_ir import SliceLayout
 
 if TYPE_CHECKING:
     from .checker import Checker
@@ -39,9 +40,10 @@ class HirProgram:
     call_kinds: dict[int, str]
     cfgs: dict[str, Cfg] = field(default_factory=dict)
     trait_resolver: Optional[TraitResolver] = None
+    slice_patterns: dict[int, SliceLayout] = field(default_factory=dict)
 
 
-def _walk_ast(node: object, seen: set[int], node_types: dict[int, str], call_kinds: dict[int, str]) -> None:
+def _walk_ast(node: object, seen: set[int], node_types: dict[int, str], call_kinds: dict[int, str], layouts) -> None:
     """Recursively snapshot `ty` and `call_kind` annotations from AST nodes."""
     if node is None or isinstance(node, (int, float, str, bool, bytes)):
         return
@@ -52,15 +54,17 @@ def _walk_ast(node: object, seen: set[int], node_types: dict[int, str], call_kin
 
     if isinstance(node, (list, tuple)):
         for item in node:
-            _walk_ast(item, seen, node_types, call_kinds)
+            _walk_ast(item, seen, node_types, call_kinds, layouts)
         return
     if isinstance(node, dict):
         for val in node.values():
-            _walk_ast(val, seen, node_types, call_kinds)
+            _walk_ast(val, seen, node_types, call_kinds, layouts)
         return
     if not is_dataclass(node) or isinstance(node, type):
         return
 
+    if isinstance(node, A.PatSlice) and hasattr(node, "layout"):
+        layouts[nid] = node.layout
     ty = getattr(node, "ty", None)
     if isinstance(ty, str) and ty:
         node_types[nid] = ty
@@ -68,10 +72,8 @@ def _walk_ast(node: object, seen: set[int], node_types: dict[int, str], call_kin
     if isinstance(ck, str) and ck:
         call_kinds[nid] = ck
 
-    for f in fields(node):
-        if f.name == "span":
-            continue
-        _walk_ast(getattr(node, f.name), seen, node_types, call_kinds)
+    for name in A.node_fields(type(node)):
+        _walk_ast(getattr(node, name), seen, node_types, call_kinds, layouts)
 
 
 def lower_to_hir(checker: Checker) -> HirProgram:
@@ -101,7 +103,8 @@ def lower_to_hir(checker: Checker) -> HirProgram:
     node_types: dict[int, str] = {}
     call_kinds: dict[int, str] = {}
     program = getattr(checker, "program", None)
-    _walk_ast(program, set(), node_types, call_kinds)
+    layouts: dict[int, SliceLayout] = {}
+    _walk_ast(program, set(), node_types, call_kinds, layouts)
 
     traits = {t: dict(ms) for t, ms in getattr(checker, "traits", {}).items()}
     trait_impls = {
@@ -142,6 +145,7 @@ def lower_to_hir(checker: Checker) -> HirProgram:
         glob_variants=glob_variants,
         iter_items=dict(getattr(checker, "iter_items", {})),
         node_types=node_types,
+        slice_patterns=layouts,
         call_kinds=call_kinds,
         cfgs=cfgs,
         trait_resolver=trait_resolver,
@@ -186,6 +190,12 @@ def validate_hir(hir: HirProgram) -> list[str]:
     for nid, ty in hir.node_types.items():
         if not isinstance(nid, int) or not isinstance(ty, str) or not ty:
             errors.append(f"invalid node_types entry: {nid!r} -> {ty!r}")
+
+    for nid, layout in hir.slice_patterns.items():
+        if not isinstance(layout, SliceLayout) or not layout.element or min(layout.prefix, layout.suffix) < 0:
+            errors.append(f"invalid slice pattern layout: {layout!r}")
+        elif layout.width is not None and not layout.accepts(layout.width):
+            errors.append(f"impossible slice pattern width: {layout.width}")
 
     for nid, ck in hir.call_kinds.items():
         if not isinstance(nid, int) or not isinstance(ck, str) or not ck:

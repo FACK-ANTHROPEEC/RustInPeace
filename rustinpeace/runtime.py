@@ -6,9 +6,10 @@ import struct as _rp_struct
 import copy as _rp_copy
 import os as _rp_os
 import math as _rp_math
-import itertools as _rp_itertools
 import functools as _rp_functools
 import io as _rp_io
+import collections as _rp_collections
+import unicodedata as _rp_unicode
 
 
 def _rp_init_stdio():
@@ -33,17 +34,23 @@ class _RpDescending:
         return self.key > other.key
 
 
+def _rp_fields(value):
+    """Only the active variant's fields participate in value operations."""
+    cls = type(value)
+    return getattr(cls, "_rp_variant_fields", cls.__slots__)
+
+
 def _rp_order_key(value):
     """Rust lexicographic order, including Option, Result and derived records."""
     if value is None:
         return (0,)
-    if isinstance(value, (tuple, list)):
+    if isinstance(value, (tuple, list, _rp_collections.deque)):
         return tuple(_rp_order_key(v) for v in value)
     if getattr(type(value), "_rp_reverse_order", False):
         return _RpDescending(_rp_order_key(value.f0))
     rank = getattr(type(value), "_rp_rank", None)
     if rank is not None:
-        return (rank, *(_rp_order_key(getattr(value, slot)) for slot in type(value).__slots__))
+        return (rank, *(_rp_order_key(getattr(value, slot)) for slot in _rp_fields(value)))
     if isinstance(value, _RpBTreeMap):
         return tuple((_rp_order_key(k), _rp_order_key(v)) for k, v in value.items())
     return value
@@ -143,7 +150,27 @@ class _RpListKey(list):
         return hash(tuple(_rp_key(v) for v in self))
 
 
+class _RpDeque(_rp_collections.deque):
+    """Deque operations stay O(1) at both ends, including after conversion."""
+    def __eq__(self, other):
+        if isinstance(other, list):
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
+        return super().__eq__(other)
+
+    def __ne__(self, other):
+        equal = self.__eq__(other)
+        return NotImplemented if equal is NotImplemented else not equal
+
+
+class _RpDequeKey(_RpDeque):
+    """Deque map keys are accessed only through shared references."""
+    def __hash__(self):
+        return hash(tuple(_rp_key(v) for v in self))
+
+
 def _rp_key(value):
+    if isinstance(value, _rp_collections.deque) and not isinstance(value, _RpDequeKey):
+        return _RpDequeKey(value)
     if isinstance(value, list) and not isinstance(value, _RpListKey):
         return _RpListKey(value)
     if isinstance(value, tuple):
@@ -152,7 +179,7 @@ def _rp_key(value):
 
 
 def _rp_record_hash(value):
-    return hash((type(value), *(_rp_key(getattr(value, k)) for k in type(value).__slots__)))
+    return hash((type(value), *(_rp_key(getattr(value, k)) for k in _rp_fields(value))))
 
 
 class _RpSome:
@@ -222,7 +249,9 @@ def _rp_escape_char(s, for_str=False):
     if not for_str and s == "'":
         return "\\'"
     o = ord(s)
-    if not s.isprintable():
+    # Rust Debug escapes extending marks even when they follow a base
+    # character. Python considers nonspacing and enclosing marks printable.
+    if not s.isprintable() or (o >= 0x300 and _rp_unicode.category(s) in ("Mn", "Me")):
         return f"\\u{{{o:x}}}"
     return s
 
@@ -251,7 +280,7 @@ def _rp_debug(val):
         return repr(val)
     if isinstance(val, str):
         return '"' + "".join(_rp_escape_char(c, for_str=True) for c in val) + '"'
-    if isinstance(val, list):
+    if isinstance(val, (list, _rp_collections.deque)):
         return "[" + ", ".join(_rp_debug(x) for x in val) + "]"
     if isinstance(val, tuple):
         inner = ", ".join(_rp_debug(x) for x in val)
@@ -325,7 +354,7 @@ def _rp_debug_detail(val, kind="?", ty="", pretty=False, level=0):
     if isinstance(val, (_RpSome, _RpOk, _RpErr)):
         name = {_RpSome: "Some", _RpOk: "Ok", _RpErr: "Err"}[type(val)]
         return join(name + "(", [nested(val.value, int(isinstance(val, _RpErr)))], ")")
-    if isinstance(val, list):
+    if isinstance(val, (list, _rp_collections.deque)):
         return join("[", [nested(v) for v in val], "]")
     if isinstance(val, tuple):
         return join("(", [nested(v, i) for i, v in enumerate(val)], ")", len(val) == 1)
@@ -339,7 +368,15 @@ def _rp_debug_detail(val, kind="?", ty="", pretty=False, level=0):
     shape = getattr(type(val), "_rp_shape", None)
     if shape:
         name, labels = shape
-        values = [nested(getattr(val, slot)) for slot in val.__slots__]
+        def resolve(field):
+            if isinstance(field, tuple):
+                return tuple(resolve(t) for t in field)
+            if isinstance(field, int):
+                return children[field] if field < len(children) else ""
+            return field
+
+        children = tuple(resolve(t) for t in getattr(type(val), "_rp_debug_types", ()))
+        values = [nested(getattr(val, slot), i) for i, slot in enumerate(_rp_fields(val))]
         if not values:
             return name
         if labels is None:
@@ -422,7 +459,7 @@ def _rp_render(args, index, kind, ty, fill=" ", align="", sign="", alt=False,
     numeric = type(value) in (int, float)
     prefix = ""
     if kind.endswith("?") and not numeric:
-        if isinstance(value, (str, tuple, list, dict, set)) or getattr(type(value), "_rp_shape", None):
+        if isinstance(value, (str, tuple, list, dict, set, _rp_collections.deque)) or getattr(type(value), "_rp_shape", None):
             return _rp_debug_detail(value, kind, ty, alt)
         text = _rp_debug_detail(value, kind, ty, alt)
     elif numeric:
@@ -570,7 +607,7 @@ def _rp_cp(x):
     cls = type(x)
     if getattr(cls, "_rp_copy", False):
         new = cls.__new__(cls)
-        for slot in cls.__slots__:
+        for slot in _rp_fields(x):
             setattr(new, slot, _rp_cp(getattr(x, slot)))
         return new
     if isinstance(x, list):
@@ -983,11 +1020,56 @@ def _rp_contains(haystack, needle):
     return (_rp_to_string(needle) if isinstance(haystack, str) else needle) in haystack
 
 
-def _rp_split(s, sep, loc=None):
+def _rp_div_ceil(n, d, loc=None):
+    if d == 0:
+        _rp_panic("attempt to divide by zero", loc)
+    return -(-n // d)
+
+
+def _rp_is_multiple_of(n, d):
+    return n == 0 if d == 0 else n % d == 0
+
+
+def _rp_split(s, sep, mode="split"):
     sep = _rp_to_string(sep)
-    if sep == "":
-        _rp_panic("cannot split by an empty separator in this compiler", loc)
-    return _RpListIter(s.split(sep))
+    reverse = mode.startswith("r")
+    # Empty patterns match at every scalar boundary, including both ends.
+    # Starting at the right matters for overlapping matches such as "aaa"/"aa".
+    if not sep:
+        parts = ["", *s, ""]
+    elif reverse:
+        parts = s.rsplit(sep)
+    else:
+        parts = s.split(sep)
+    if mode == "split_inclusive":
+        for i in range(len(parts) - 1):
+            parts[i] += sep
+    if mode not in ("split", "rsplit") and parts[-1] == "":
+        parts.pop()
+    if reverse:
+        parts.reverse()
+    return _RpListIter(parts)
+
+
+def _rp_is_char_boundary(data, i):
+    return i == len(data) or (0 <= i < len(data) and data[i] & 0xC0 != 0x80)
+
+
+def _rp_str_split_at(text, i, checked, loc=None):
+    data = text.encode("utf-8")
+    if checked and not _rp_is_char_boundary(data, i):
+        return None
+    _rp_str_boundary(text, i, loc, data=data)
+    pair = data[:i].decode("utf-8"), data[i:].decode("utf-8")
+    return _RpSome(pair) if checked else pair
+
+
+def _rp_string_truncate(slot, n, loc=None):
+    text = slot[0]
+    data = text.encode("utf-8")
+    if n < len(data):
+        _rp_str_boundary(text, n, loc, data=data)
+        slot[0] = data[:n].decode("utf-8")
 
 
 def _rp_string_push(slot, suffix):
@@ -1129,6 +1211,21 @@ def _rp_parse_i64(s):
 
 
 # iterator adapters: lazy stateful iterators (Rust's Iterator model)
+def _rp_drop_iter(it):
+    # Drop the remaining *storage*, never poll a lazy adapter to exhaustion.
+    # Native Python iterators and reborrowed cursors have no owned storage.
+    dispose = getattr(it, "_rp_dispose", None)
+    if dispose is not None:
+        dispose()
+
+
+def _rp_consume(fn, it, *args, **kwargs):
+    try:
+        return fn(it, *args, **kwargs)
+    finally:
+        _rp_drop_iter(it)
+
+
 class _RpIterBase:
     __slots__ = ()
 
@@ -1138,27 +1235,139 @@ class _RpIterBase:
     def __next__(self):
         raise StopIteration
 
+    def _rp_dispose(self):
+        _rp_drop_iter(getattr(self, "_it", None))
 
-class _RpListIter(_RpIterBase):
-    __slots__ = ("_seq", "_i")
 
-    def __init__(self, seq):
-        self._seq = seq if isinstance(seq, (list, tuple)) else list(seq)
-        self._i = 0
+_RP_USIZE_MAX = (1 << 64) - 1
+
+
+def _rp_bounds(it):
+    """Rust size hints use None for an unknown or overflowing upper bound.
+
+    Only known exact Python cursors expose their length. An arbitrary
+    __length_hint__ may be an estimate and must never justify skipping polls.
+    """
+    bounds = getattr(it, "_rp_bounds", None)
+    if bounds is not None:
+        lo, hi = bounds()
+        return min(lo, _RP_USIZE_MAX), hi if hi is None or hi <= _RP_USIZE_MAX else None
+    if isinstance(it, (type(iter(())), type(iter([])), type(iter(range(0))))):
+        n = it.__length_hint__()
+        return n, n
+    return 0, None
+
+
+def _rp_size_hint(it):
+    lo, hi = _rp_bounds(it)
+    return (lo, _RpSome(hi) if hi is not None else None)
+
+
+class _RpOneToOne(_RpIterBase):
+    __slots__ = ()
+
+    def _rp_bounds(self):
+        return _rp_bounds(self._it)
+
+
+class _RpAtMostOne(_RpIterBase):
+    __slots__ = ()
+
+    def _rp_bounds(self):
+        return (0, _rp_bounds(self._it)[1])
+
+
+class _RpByRef(_RpIterBase):
+    __slots__ = ("_borrowed",)
+
+    def __init__(self, it):
+        self._borrowed = it
+
+    def _rp_bounds(self):
+        return _rp_bounds(self._borrowed)
 
     def __next__(self):
-        if self._i >= len(self._seq):
+        return next(self._borrowed)
+
+    def _rp_nth(self, n, drop):
+        return _rp_pull_nth(self._borrowed, n, drop)
+
+    def _rp_fold_next(self):
+        return _rp_fold_next(self._borrowed)
+
+
+class _RpOwnedCursor(_RpOneToOne):
+    """A user-defined iterator may own fields or implement Drop itself."""
+    __slots__ = ("_it", "_drop")
+
+    def __init__(self, source, drop):
+        self._it = source
+        self._drop = drop
+
+    def __next__(self):
+        return next(self._it)
+
+    def _rp_dispose(self):
+        value, self._it = self._it, None
+        self._drop(value)
+
+
+class _RpAdapter(_RpIterBase):
+    """A generator also owns its source before the first poll."""
+    __slots__ = ("_it", "_out")
+
+    def __init__(self, it, out):
+        self._it = it
+        self._out = out
+
+    def __next__(self):
+        return next(self._out)
+
+    def _rp_dispose(self):
+        try:
+            _rp_drop_iter(self._it)
+        finally:
+            self._out.close()
+
+
+class _RpListIter(_RpIterBase):
+    __slots__ = ("_seq", "_i", "_end", "_rev", "_drop")
+
+    def __init__(self, seq, drop=None):
+        self._seq = seq if isinstance(seq, (list, tuple)) else list(seq)
+        self._i = 0
+        self._end = len(self._seq)
+        self._rev = False
+        self._drop = drop
+
+    def _rp_bounds(self):
+        n = self._end - self._i
+        return n, n
+
+    def __next__(self):
+        if self._i >= self._end:
             raise StopIteration
+        if self._rev:
+            self._end -= 1
+            return self._seq[self._end]
         v = self._seq[self._i]
         self._i += 1
         return v
 
+    def _rp_dispose(self):
+        if self._drop:
+            # IntoIter drops the live slice in storage order, even after rev().
+            while self._i < self._end:
+                self._i += 1
+                self._drop(self._seq[self._i - 1])
+
 
 def _rp_iter_clone(it):
     if isinstance(it, _RpListIter):
-        new = _RpListIter.__new__(_RpListIter)
-        new._seq = it._seq
-        new._i = it._i
+        new = _rp_copy.copy(it)
+        if it._drop:
+            new._seq = [_rp_clone(x) for x in it._seq[it._i:it._end]]
+            new._i, new._end = 0, len(new._seq)
         return new
     try:
         return _rp_copy.deepcopy(it)
@@ -1178,7 +1387,34 @@ def _rp_args_os():
     return _RpArgsOs(_rp_sys.argv)
 
 
-def _rp_nth(it, i, loc=None):
+def _rp_pull_nth(it, n, drop):
+    """Pull an indexed item and release all skipped owned values."""
+    advance = getattr(it, "_rp_nth", None)
+    if advance is not None:
+        return advance(n, drop)
+    for _ in range(n):
+        skipped = next(it)
+        if drop:
+            drop(skipped)
+    return next(it)
+
+
+def _rp_fold_next(it):
+    """A short-circuiting fold advances by delivered items, not poll attempts."""
+    pull = getattr(it, "_rp_fold_next", None)
+    return pull() if pull is not None else next(it)
+
+
+def _rp_fold_items(it):
+    it = iter(it)
+    while True:
+        try:
+            yield _rp_fold_next(it)
+        except StopIteration:
+            return
+
+
+def _rp_nth(it, i, loc=None, drop=None):
     if isinstance(it, _RpArgsOs):
         if 0 <= i < len(it._args):
             return _RpSome(it._args[i])
@@ -1186,13 +1422,8 @@ def _rp_nth(it, i, loc=None):
     if i < 0:
         return None
     if isinstance(it, _RpIterBase) or hasattr(it, "__next__"):
-        for _ in range(i):
-            try:
-                next(it)
-            except StopIteration:
-                return None
         try:
-            return _RpSome(next(it))
+            return _RpSome(_rp_pull_nth(it, i, drop))
         except StopIteration:
             return None
     raise TypeError("nth requires an iterator or std::env::args_os()")
@@ -1215,7 +1446,19 @@ def _rp_replace_temporary(slot, new, drop):
     return slot[0]
 
 
-def _rp_option_insert(slot, value, lazy, boxed, drop):
+def _rp_option_take_if(slot, predicate, boxed):
+    current = slot[0]
+    if current is None:
+        return None
+    payload = _RpAttrRef(current, "value") if boxed else current.value
+    return _rp_mem_replace(slot, None) if predicate(payload) else None
+
+
+def _rp_option_insert(slot, value, lazy, boxed, drop, overwrite=False):
+    if overwrite and slot[0] is not None:
+        if drop:
+            drop(slot[0].value)
+        slot[0] = None
     if slot[0] is None:
         slot[0] = _RpSome(value() if lazy else value)
     elif not lazy and drop:
@@ -1236,6 +1479,30 @@ def _rp_value_filter(value, pred, drop):
     if drop:
         drop(value.value)
     return None
+
+
+def _rp_value_choose(left, right, operation, drop_left, drop_right):
+    success = isinstance(left, (_RpSome, _RpOk))
+    if operation == "xor" and success == (right is not None):
+        if drop_left:
+            drop_left(left)
+        if drop_right:
+            drop_right(right)
+        return None
+    if (operation == "and") == success:
+        if drop_left:
+            drop_left(left)
+        return right
+    if drop_right:
+        drop_right(right)
+    return left
+
+
+def _rp_value_inspect(value, callback, error):
+    selected = isinstance(value, _RpErr) if error else isinstance(value, (_RpOk, _RpSome))
+    if selected:
+        callback(value.value)
+    return value
 
 
 def _rp_value_or_else(value, f):
@@ -1323,11 +1590,11 @@ def _rp_result_ok(r):
     return None
 
 
-def _rp_option_copy(opt, clone, boxed):
-    if opt is None:
-        return None
-    item = opt.value[0] if boxed else opt.value
-    return _RpSome(_rp_clone(item) if clone else _rp_cp(item))
+def _rp_value_copy(value, clone, boxed):
+    if value is None or isinstance(value, _RpErr):
+        return value
+    item = value.value[0] if boxed else value.value
+    return type(value)(_rp_clone(item) if clone else _rp_cp(item))
 
 
 def _rp_option_ok_or(opt, err, lazy=False, drop=None):
@@ -1358,6 +1625,21 @@ def _rp_and_then(opt, f):
     return f(opt.value)
 
 
+def _rp_integral_float(value, mode):
+    """IEEE integral rounding, retaining signed zero and exceptional values."""
+    if not _rp_math.isfinite(value) or value == 0.0:
+        return value
+    fraction, integral = _rp_math.modf(value)
+    if mode == "round":
+        increment = abs(fraction) >= 0.5
+    elif mode == "round_ties_even":
+        increment = abs(fraction) > 0.5 or (abs(fraction) == 0.5 and integral % 2 != 0)
+    else:
+        increment = ((mode == "floor" and fraction < 0) or
+                     (mode == "ceil" and fraction > 0))
+    return integral + _rp_math.copysign(1.0, value) if increment else integral
+
+
 def _rp_fsqrt(x):
     return _rp_math.sqrt(x) if x >= 0 else float("nan")
 
@@ -1384,16 +1666,26 @@ def _rp_split_at_mut(v, i, loc=None):
 
 
 class _RpChars(_RpIterBase):
-    __slots__ = ("_it",)
+    __slots__ = ("_s", "_i", "_end")
 
     def __init__(self, s):
-        self._it = iter(s)
+        self._s = s
+        self._i = 0
+        self._end = len(s)
+
+    def _rp_bounds(self):
+        # UTF-8 encodes a scalar in one to four bytes.
+        n = len(self._s[self._i:self._end].encode("utf-8"))
+        return (n + 3) // 4, n
 
     def __next__(self):
-        return _RpChar(next(self._it))
+        if self._i >= self._end:
+            raise StopIteration
+        self._i += 1
+        return _RpChar(self._s[self._i - 1])
 
 
-class _RpMap(_RpIterBase):
+class _RpMap(_RpOneToOne):
     __slots__ = ("_it", "_f")
 
     def __init__(self, it, f):
@@ -1403,22 +1695,39 @@ class _RpMap(_RpIterBase):
     def __next__(self):
         return self._f(next(self._it))
 
+    def _rp_fold_next(self):
+        return self._f(_rp_fold_next(self._it))
 
-class _RpFilter(_RpIterBase):
-    __slots__ = ("_it", "_f")
 
-    def __init__(self, it, f):
+class _RpFilter(_RpAtMostOne):
+    __slots__ = ("_it", "_f", "_drop")
+
+    def __init__(self, it, f, drop=None):
         self._it = iter(it)
         self._f = f
+        self._drop = drop
 
     def __next__(self):
+        return self._poll(_rp_fold_next)
+
+    def _poll(self, pull):
         while True:
-            x = next(self._it)
-            if self._f(x):
+            x = pull(self._it)
+            if _rp_keep(x, self._f, self._drop):
                 return x
 
 
-class _RpFilterMap(_RpIterBase):
+def _rp_keep(x, pred, drop, invert=False):
+    keep = False
+    try:
+        keep = bool(pred(x)) != invert
+        return keep
+    finally:
+        if not keep and drop:
+            drop(x)
+
+
+class _RpFilterMap(_RpAtMostOne):
     __slots__ = ("_it", "_f")
 
     def __init__(self, it, f):
@@ -1426,8 +1735,11 @@ class _RpFilterMap(_RpIterBase):
         self._f = f
 
     def __next__(self):
+        return self._poll(_rp_fold_next)
+
+    def _poll(self, pull):
         while True:
-            r = self._f(next(self._it))
+            r = self._f(pull(self._it))
             if r is not None:
                 return r.value
 
@@ -1439,6 +1751,16 @@ class _RpRange(_RpIterBase):
         self._cur = start
         self._end = end
         self._incl = incl
+
+    def _rp_bounds(self):
+        if self._end is None:
+            return _RP_USIZE_MAX, None
+        n = max(0, self._end + int(self._incl) - self._cur)
+        return n, n
+
+    def _rp_nth(self, n, drop):
+        self._cur += n
+        return next(self)
 
     def __next__(self):
         if self._end is not None:
@@ -1466,53 +1788,160 @@ class _RpChain(_RpIterBase):
         self._b = iter(b)
         self._first = True
 
+    def _rp_bounds(self):
+        b, hi_b = _rp_bounds(self._b)
+        if not self._first:
+            return b, hi_b
+        a, hi_a = _rp_bounds(self._a)
+        return a + b, None if hi_a is None or hi_b is None else hi_a + hi_b
+
     def __next__(self):
         if self._first:
             try:
                 return next(self._a)
             except StopIteration:
                 self._first = False
+                _rp_drop_iter(self._a)
         return next(self._b)
 
+    def _rp_dispose(self):
+        if self._first:
+            _rp_drop_iter(self._a)
+        _rp_drop_iter(self._b)
 
-class _RpScan(_RpIterBase):
-    __slots__ = ("_it", "_f", "_state", "_done")
 
-    def __init__(self, it, init, f):
+class _RpPeekable(_RpIterBase):
+    """One lookahead poll, including a cached gap from a non-fused cursor."""
+    __slots__ = ("_it", "_cached", "_item", "_drop")
+
+    def __init__(self, it, drop=None):
         self._it = iter(it)
-        self._f = f
-        if isinstance(init, tuple):
-            self._state = tuple([x] for x in init)
-        else:
-            self._state = [init]
-        self._done = False
+        self._cached = False
+        self._item = None
+        self._drop = drop
+
+    def _rp_bounds(self):
+        if self._cached and self._item is None:
+            return 0, 0
+        lo, hi = _rp_bounds(self._it)
+        extra = int(self._cached)
+        return lo + extra, None if hi is None else hi + extra
+
+    def _fill(self):
+        if not self._cached:
+            self._item = _rp_next(self._it)
+            self._cached = True
+        return self._item
+
+    def _take(self):
+        item, self._item = self._item, None
+        self._cached = False
+        return item
 
     def __next__(self):
-        if self._done:
+        if not self._cached:
+            return next(self._it)
+        item = self._take()
+        if item is None:
+            raise StopIteration
+        return item.value
+
+    def _rp_peek(self, boxed):
+        # The reference must alias the cached slot, including when the
+        # producer computed the item and has no addressable backing array.
+        return _rp_value_view(self._fill(), boxed, False)
+
+    def _rp_next_if(self, test, equality):
+        item = self._fill()
+        if item is not None:
+            if (item.value == test if equality else test(item.value)):
+                return self._take()
+        return None
+
+    def _rp_dispose(self):
+        try:
+            _rp_drop_iter(self._it)
+        finally:
+            item = self._take()
+            if self._drop and item is not None:
+                self._drop(item.value)
+
+
+class _RpFuse(_RpIterBase):
+    """Turn the first gap into permanent exhaustion."""
+    __slots__ = ("_it",)
+
+    def __init__(self, it):
+        self._it = iter(it)
+
+    def _rp_bounds(self):
+        return (0, 0) if self._it is None else _rp_bounds(self._it)
+
+    def __next__(self):
+        return self._poll(next)
+
+    def _poll(self, pull):
+        if self._it is None:
             raise StopIteration
         try:
-            x = next(self._it)
+            return pull(self._it)
         except StopIteration:
-            self._done = True
+            exhausted, self._it = self._it, None
+            _rp_drop_iter(exhausted)
             raise
-        r = self._f(self._state, x)
+
+
+class _RpMapWhile(_RpAtMostOne):
+    __slots__ = ("_it", "_f")
+
+    def __init__(self, it, f):
+        self._it = iter(it)
+        self._f = f
+
+    def __next__(self):
+        result = self._f(next(self._it))
+        if result is None:
+            raise StopIteration
+        return result.value
+
+
+class _RpScan(_RpAtMostOne):
+    __slots__ = ("_it", "_f", "_state", "_drop", "_boxed")
+
+    def __init__(self, it, init, f, drop, boxed):
+        self._it = iter(it)
+        self._f = f
+        self._drop = drop
+        self._boxed = boxed
+        self._state = [init] if boxed else init
+
+    def _rp_dispose(self):
+        _rp_drop_iter(self._it)
+        if self._drop:
+            self._drop(self._state[0] if self._boxed else self._state)
+            self._drop = None
+
+    def __next__(self):
+        # A callback returning None only terminates this poll. A later
+        # next() may resume unless the caller explicitly chose fuse().
+        r = self._f(self._state, next(self._it))
         if r is None:
-            self._done = True
             raise StopIteration
         return r.value
 
 
-class _RpEnumerate(_RpIterBase):
-    __slots__ = ("_it", "_i")
+class _RpEnumerate(_RpOneToOne):
+    __slots__ = ("_it", "_i", "_step")
 
     def __init__(self, it):
         self._it = iter(it)
         self._i = 0
+        self._step = 1
 
     def __next__(self):
         x = next(self._it)
         i = self._i
-        self._i = i + 1
+        self._i = i + self._step
         return (i, x)
 
 
@@ -1523,74 +1952,218 @@ class _RpTake(_RpIterBase):
         self._it = iter(it)
         self._n = n if n > 0 else 0
 
+    def _rp_bounds(self):
+        lo, hi = _rp_bounds(self._it)
+        return min(self._n, lo), self._n if hi is None else min(self._n, hi)
+
     def __next__(self):
         if self._n <= 0:
             raise StopIteration
         self._n -= 1
         return next(self._it)
 
+    def _rp_fold_next(self):
+        if self._n <= 0:
+            raise StopIteration
+        item = _rp_fold_next(self._it)
+        self._n -= 1
+        return item
+
+    def _rp_nth(self, n, drop):
+        remaining = self._n
+        self._n = max(0, remaining - n - 1)
+        if n < remaining:
+            return _rp_pull_nth(self._it, n, drop)
+        if remaining:
+            last = _rp_pull_nth(self._it, remaining - 1, drop)
+            if drop:
+                drop(last)
+        raise StopIteration
+
 
 class _RpSkip(_RpIterBase):
-    __slots__ = ("_it", "_n", "_skipped")
+    __slots__ = ("_it", "_n", "_skipped", "_drop")
 
-    def __init__(self, it, n):
+    def __init__(self, it, n, drop=None):
         self._it = iter(it)
         self._n = n if n > 0 else 0
         self._skipped = False
+        self._drop = drop
+
+    def _rp_bounds(self):
+        lo, hi = _rp_bounds(self._it)
+        left = 0 if self._skipped else self._n
+        return max(0, lo - left), None if hi is None else max(0, hi - left)
 
     def __next__(self):
+        if self._skipped or not self._n:
+            return next(self._it)
+        return self._rp_nth(0, self._drop)
+
+    def _rp_nth(self, n, drop):
         if not self._skipped:
             self._skipped = True
-            for _ in range(self._n):
-                try:
-                    next(self._it)
-                except StopIteration:
-                    break
-        return next(self._it)
+            n += self._n
+        return _rp_pull_nth(self._it, n, drop)
+
+    def _rp_fold_next(self):
+        if not self._skipped and self._n:
+            self._skipped = True
+            last = _rp_pull_nth(self._it, self._n - 1, self._drop)
+            if self._drop:
+                self._drop(last)
+        return _rp_fold_next(self._it)
 
 
-class _RpRev(_RpIterBase):
+def _rp_remaining(it):
+    if isinstance(it, _RpListIter):
+        return it._end - it._i
+    if isinstance(it, (type(iter(())), type(iter([])))):
+        return it.__length_hint__()
+    if isinstance(it, _RpRange) and it._end is not None:
+        return max(0, it._end + int(it._incl) - it._cur)
+    if isinstance(it, (_RpMap, _RpEnumerate)):
+        return _rp_remaining(it._it)
+    if isinstance(it, _RpByRef):
+        return _rp_remaining(it._borrowed)
+    return None
+
+
+def _rp_reverse_take(it, length, drop):
+    remaining = length - it._n
+    src = it._it
+    def values():
+        if remaining > 0 and isinstance(src, _RpListIter) and not src._rev:
+            # IntoIter::nth_back discards the suffix in storage order.
+            end = src._end
+            src._end -= remaining
+            if src._drop:
+                for i in range(src._end, end):
+                    src._drop(src._seq[i])
+            yield from _rp_reversed_source(src, drop)
+        else:
+            cursor = _rp_reversed_source(src, drop)
+            yield from _RpSkip(cursor, remaining, drop)
+    return _RpAdapter(src, values())
+
+
+class _RpReverse(_RpOneToOne):
+    """Borrowing a reverse view must leave its source facing forward."""
     __slots__ = ("_it",)
 
     def __init__(self, it):
-        self._it = _rp_reversed_source(it)
+        self._it = it
 
     def __next__(self):
-        return next(self._it)
+        return _rp_pull_back(self._it)
 
 
-def _rp_reversed_source(it):
-    # Pull a double-ended source from the back. In particular, rev().take(1)
-    # should not evaluate a map closure on every preceding element.
+def _rp_double_ended(it):
+    while True:
+        if isinstance(it, _RpByRef):
+            it = it._borrowed
+        elif isinstance(it, (_RpMap, _RpInspect, _RpFilter, _RpFilterMap, _RpPeekable, _RpFuse)):
+            it = it._it
+        else:
+            return it is None or isinstance(it, (_RpListIter, _RpChars, _RpOnce, _RpReverse,
+                                                   _RpRange))
+
+
+def _rp_pull_back(it):
+    # Backward polling shares the live storage bounds with forward polling;
+    # dropping an incomplete reverse view never polls the rest of the input.
+    if isinstance(it, _RpByRef):
+        return _rp_pull_back(it._borrowed)
+    if isinstance(it, _RpReverse):
+        return next(it._it)
     if isinstance(it, _RpListIter):
-        return (it._seq[i] for i in range(len(it._seq) - 1, it._i - 1, -1))
-    if isinstance(it, _RpRange) and it._end is not None:
-        return reversed(range(it._cur, it._end + int(it._incl)))
+        if it._i >= it._end:
+            raise StopIteration
+        if it._rev:
+            it._i += 1
+            return it._seq[it._i - 1]
+        it._end -= 1
+        return it._seq[it._end]
+    if isinstance(it, _RpRange):
+        if it._end is None:
+            _rp_panic("cannot reverse an unbounded range", None)
+        if it._cur >= it._end + int(it._incl):
+            raise StopIteration
+        it._end -= 1
+        return it._end + int(it._incl)
+    if isinstance(it, _RpChars):
+        if it._i >= it._end:
+            raise StopIteration
+        it._end -= 1
+        return _RpChar(it._s[it._end])
+    if isinstance(it, _RpOnce):
+        return next(it)
+    if isinstance(it, _RpMap):
+        return it._f(_rp_pull_back(it._it))
+    if isinstance(it, _RpPeekable):
+        if it._cached and it._item is None:
+            raise StopIteration
+        try:
+            return _rp_pull_back(it._it)
+        except StopIteration:
+            if not it._cached:
+                raise
+            return it._take().value
+    return it._poll(_rp_pull_back)
+
+
+def _rp_reversed_source(it, drop=None):
+    if _rp_double_ended(it):
+        return _RpReverse(it)
+    if isinstance(it, (_RpTake, _RpSkip, _RpEnumerate)):
+        length = _rp_remaining(it._it)
+        if length is not None:
+            if isinstance(it, _RpTake):
+                return _rp_reverse_take(it, length, drop)
+            if isinstance(it, _RpSkip):
+                n = length if it._skipped else length - it._n
+                return _RpTake(_rp_reversed_source(it._it, drop), n)
+            it._it = _rp_reversed_source(it._it)
+            it._i += it._step * (length - 1)
+            it._step = -it._step
+            return it
     if isinstance(it, (_RpMap, _RpFilter, _RpFilterMap)):
-        return type(it)(_rp_reversed_source(it._it), it._f)
+        it._it = _rp_reversed_source(it._it)
+        return it
     if isinstance(it, _RpChain):
         if not it._first:
-            return _rp_reversed_source(it._b)
-        return _RpChain(_rp_reversed_source(it._b), _rp_reversed_source(it._a))
-    return reversed(list(it))
+            return _rp_reversed_source(it._b, drop)
+        return _RpChain(_rp_reversed_source(it._b, drop), _rp_reversed_source(it._a, drop))
+    # Adapters without a double-ended implementation still need separate
+    # cleanup of their source and of any buffered, unyielded elements.
+    try:
+        buffered = _RpListIter(list(it), drop)
+    finally:
+        _rp_drop_iter(it)
+    buffered._rev = True
+    return buffered
 
 
-def _rp_into_iter(x):
+def _rp_into_iter(x, drop=None, drop_error=None):
     if x is None or isinstance(x, _RpErr):
+        if drop_error and x is not None:
+            drop_error(x.value)
         return iter(())
     if isinstance(x, (_RpSome, _RpOk)):
-        return iter((x.value,))
+        x = (x.value,)
     if isinstance(x, dict):
-        return iter(x.items())
+        x = x.items()
+    if drop and not hasattr(x, "__next__"):
+        return _RpListIter(x, drop)
     return iter(x)
 
 
-def _rp_iter(x):
+def _rp_iter(x, drop=None):
     if isinstance(x, _RpIterBase):
         return x
     if hasattr(x, "__next__"):
         return x
-    return _RpListIter(x)
+    return _RpListIter(x, drop)
 
 
 def _rp_chars(s):
@@ -1603,6 +2176,10 @@ class _RpOnce(_RpIterBase):
     def __init__(self, val):
         self._val = val
         self._done = False
+
+    def _rp_bounds(self):
+        n = int(not self._done)
+        return n, n
 
     def __next__(self):
         if self._done:
@@ -1617,7 +2194,9 @@ class _RpOnce(_RpIterBase):
         return _RpSome(self._val)
 
 
-def _rp_iter_once(x):
+def _rp_iter_once(x, drop=None):
+    if drop:
+        return _RpListIter((x,), drop)
     return _RpOnce(x)
 
 
@@ -1625,12 +2204,12 @@ def _rp_once(x):
     return _RpOnce(x)
 
 
-def _rp_chain(a, b):
-    return _RpChain(a, _rp_into_iter(b))
+def _rp_chain(a, b, drop=None):
+    return _RpChain(a, _rp_into_iter(b, drop))
 
 
-def _rp_scan(it, init, f):
-    return _RpScan(it, init, f)
+def _rp_scan(it, init, f, drop=None, boxed=True):
+    return _RpScan(it, init, f, drop, boxed)
 
 
 def _rp_repeat(s, n):
@@ -1645,17 +2224,18 @@ def _rp_is_ascii_digit(c):
 
 def _rp_char_is_alphabetic(c):
     s = str(c)
-    return len(s) == 1 and s.isalpha()
+    # Python's isalpha covers the letter categories but omits letter numbers.
+    return len(s) == 1 and (s.isalpha() or _rp_unicode.category(s) == "Nl")
 
 
 def _rp_char_is_alphanumeric(c):
-    s = str(c)
-    return len(s) == 1 and s.isalnum()
+    return _rp_char_is_alphabetic(c) or _rp_char_is_numeric(c)
 
 
 def _rp_char_is_numeric(c):
     s = str(c)
-    return len(s) == 1 and s.isnumeric()
+    # Numeric_Value also exists on some letters. Rust uses General_Category=N.
+    return len(s) == 1 and _rp_unicode.category(s).startswith("N")
 
 
 def _rp_char_is_uppercase(c):
@@ -1670,7 +2250,8 @@ def _rp_char_is_lowercase(c):
 
 def _rp_char_is_whitespace(c):
     s = str(c)
-    return len(s) == 1 and s.isspace()
+    # Python also treats the ASCII information separators as whitespace.
+    return len(s) == 1 and s.isspace() and not "\x1c" <= s <= "\x1f"
 
 
 def _rp_char_is_control(c):
@@ -1699,8 +2280,8 @@ def _rp_map(it, f):
     return _RpMap(it, f)
 
 
-def _rp_filter(it, f):
-    return _RpFilter(it, f)
+def _rp_filter(it, f, drop=None):
+    return _RpFilter(it, f, drop)
 
 
 def _rp_filter_map(it, f):
@@ -1760,43 +2341,151 @@ def _rp_reduce_number(it, product, bits, signed, loc):
     return result
 
 
-def _rp_flatten(it, f=None):
-    for x in it:
-        yield from _rp_into_iter(f(x) if f else x)
+def _rp_flatten(it, f=None, drop=None, drop_error=None):
+    def values():
+        for x in it:
+            inner = _rp_into_iter(f(x) if f else x, drop, drop_error)
+            try:
+                yield from inner
+            finally:
+                _rp_drop_iter(inner)
+    return _RpAdapter(it, values())
 
 
-def _rp_inspect(it, f):
-    for x in it:
-        f(x)
-        yield x
+class _RpInspect(_RpOneToOne):
+    __slots__ = ("_it", "_f", "_drop")
+
+    def __init__(self, it, f, drop):
+        self._it = iter(it)
+        self._f = f
+        self._drop = drop
+
+    def __next__(self):
+        return self._poll(next)
+
+    def _rp_fold_next(self):
+        return self._poll(_rp_fold_next)
+
+    def _poll(self, pull):
+        x = pull(self._it)
+        try:
+            self._f(x)
+        except BaseException:
+            if self._drop:
+                self._drop(x)
+            raise
+        return x
+
+
+def _rp_inspect(it, f, drop=None):
+    return _RpInspect(it, f, drop)
+
+
+class _RpWhile(_RpIterBase):
+    __slots__ = ("_it", "_pred", "_drop", "_skip", "_testing")
+
+    def __init__(self, it, pred, skip, drop):
+        self._it = iter(it)
+        self._pred = pred
+        self._skip = skip
+        self._drop = drop
+        self._testing = True
+
+    def _rp_bounds(self):
+        if not self._testing and not self._skip:
+            return 0, 0
+        # Rust exposes a conservative lower bound even after the skip
+        # predicate has stopped inspecting the stream.
+        return 0, _rp_bounds(self._it)[1]
+
+    def __next__(self):
+        # A gap in the input must not be mistaken for a failed predicate.
+        if self._skip:
+            while True:
+                x = _rp_fold_next(self._it)
+                if not self._testing or _rp_keep(x, self._pred, self._drop, True):
+                    self._testing = False
+                    return x
+        if self._testing:
+            x = next(self._it)
+            if _rp_keep(x, self._pred, self._drop):
+                return x
+            self._testing = False
+        raise StopIteration
+
+
+def _rp_while(it, pred, skip, drop=None):
+    return _RpWhile(it, pred, skip, drop)
 
 
 def _rp_cycle(it):
-    # Clone the initial cursor, so adapters execute again on each pass.
-    while True:
-        yielded = False
-        for x in _rp_iter_clone(it):
-            yielded = True
-            yield x
-        if not yielded:
-            return
+    def values():
+        # Clone the initial cursor, so adapters execute again on each pass.
+        while True:
+            yielded = False
+            cursor = _rp_iter_clone(it)
+            try:
+                for x in cursor:
+                    yielded = True
+                    yield x
+            finally:
+                _rp_drop_iter(cursor)
+            if not yielded:
+                return
+    return _RpAdapter(it, values())
 
 
-def _rp_step_by(it, n, loc):
+class _RpStepBy(_RpIterBase):
+    __slots__ = ("_it", "_step", "_first", "_drop")
+
+    def __init__(self, it, step, drop):
+        self._it = iter(it)
+        self._step = step
+        self._drop = drop
+        self._first = True
+
+    def _rp_bounds(self):
+        lo, hi = _rp_bounds(self._it)
+        offset = self._step - 1 if self._first else 0
+        return (lo + offset) // self._step, None if hi is None else (hi + offset) // self._step
+
+    def __next__(self):
+        offset = 0 if self._first else self._step - 1
+        self._first = False
+        return _rp_pull_nth(self._it, offset, self._drop)
+
+    def _rp_nth(self, n, drop):
+        if self._first:
+            self._first = False
+            if not n:
+                return next(self._it)
+            try:
+                first = next(self._it)
+            except StopIteration:
+                pass
+            else:
+                if drop:
+                    drop(first)
+            n -= 1
+        return _rp_pull_nth(self._it, (n + 1) * self._step - 1, drop)
+
+
+def _rp_step_by(it, n, loc, drop=None):
     if n <= 0:
+        _rp_drop_iter(it)
         _rp_panic("assertion failed: step != 0", loc)
-    return _rp_itertools.islice(it, 0, None, n)
+    return _RpStepBy(it, n, drop)
 
 
-def _rp_iter_find(it, pred):
-    for x in it:
-        if pred(x):
+def _rp_iter_find(it, pred, drop=None):
+    for x in _rp_fold_items(it):
+        if _rp_keep(x, pred, drop):
             return _RpSome(x)
     return None
 
 
 def _rp_iter_find_map(it, f):
-    for x in it:
+    for x in _rp_fold_items(it):
         result = f(x)
         if result is not None:
             return result
@@ -1804,7 +2493,7 @@ def _rp_iter_find_map(it, f):
 
 
 def _rp_iter_position(it, pred):
-    for i, x in enumerate(it):
+    for i, x in enumerate(_rp_fold_items(it)):
         if pred(x):
             return _RpSome(i)
     return None
@@ -1857,6 +2546,9 @@ def _rp_collect_try(it, result, finish, drop):
         complete = True
         return _RpOk(value) if result else _RpSome(value)
     finally:
+        # Short-circuiting consumes the input iterator before discarding
+        # the already collected successes.
+        _rp_drop_iter(it)
         if not complete and drop is not None:
             for item in items:
                 drop(item)
@@ -1867,18 +2559,35 @@ def _rp_collect_string(it):
 
 
 class _RpZip(_RpIterBase):
-    __slots__ = ("_a", "_b")
+    __slots__ = ("_a", "_b", "_drop")
 
-    def __init__(self, a, b):
+    def __init__(self, a, b, drop=None):
         self._a = iter(a)
         self._b = iter(b)
+        self._drop = drop
+
+    def _rp_bounds(self):
+        a, hi_a = _rp_bounds(self._a)
+        b, hi_b = _rp_bounds(self._b)
+        hi = hi_b if hi_a is None else hi_a if hi_b is None else min(hi_a, hi_b)
+        return min(a, b), hi
 
     def __next__(self):
-        return (next(self._a), next(self._b))
+        first = next(self._a)
+        try:
+            return (first, next(self._b))
+        except BaseException:
+            if self._drop:
+                self._drop(first)
+            raise
+
+    def _rp_dispose(self):
+        _rp_drop_iter(self._a)
+        _rp_drop_iter(self._b)
 
 
-def _rp_zip(a, b):
-    return _RpZip(a, _rp_into_iter(b))
+def _rp_zip(a, b, drop_a=None, drop_b=None):
+    return _RpZip(a, _rp_into_iter(b, drop_b), drop_a)
 
 
 def _rp_collect_map(it):
@@ -1906,44 +2615,92 @@ def _rp_set_contains(s, x):
 
 
 def _rp_iter_all(it, pred):
-    for x in it:
+    for x in _rp_fold_items(it):
         if not pred(x):
             return False
     return True
 
 
 def _rp_iter_any(it, pred):
-    for x in it:
+    for x in _rp_fold_items(it):
         if pred(x):
             return True
     return False
 
 
-def _rp_iter_last(it):
+def _rp_iter_last(it, drop=None):
     found = False
     last = None
     for x in it:
+        if found and drop:
+            drop(last)
         found = True
         last = x
     return _RpSome(last) if found else None
 
 
-def _rp_iter_eq(it1, it2):
+def _rp_iter_eq(it1, it2, drop_a=None, drop_b=None):
     a = iter(it1)
-    b = iter(it2)
+    b = _rp_into_iter(it2, drop_b)
     sentinel = object()
-    while True:
-        x = next(a, sentinel)
-        y = next(b, sentinel)
-        if x is sentinel and y is sentinel:
-            return True
-        if x is sentinel or y is sentinel or x != y:
+    try:
+        # Mismatched exact lengths need no polls, including map closures.
+        left, right = _rp_remaining(a), _rp_remaining(b)
+        if left is not None and right is not None and left != right:
             return False
+        while True:
+            x = next(a, sentinel)
+            y = sentinel
+            try:
+                y = next(b, sentinel)
+                if x is sentinel or y is sentinel:
+                    return x is y
+                if x != y:
+                    return False
+            finally:
+                if drop_b and y is not sentinel:
+                    drop_b(y)
+                if drop_a and x is not sentinel:
+                    drop_a(x)
+    finally:
+        _rp_drop_iter(b)
 
 
 def _rp_iter_for_each(it, f):
     for x in it:
         f(x)
+
+
+def _rp_deque_pop(v, front):
+    if v:
+        return _RpSome(v.popleft() if front else v.pop())
+    return None
+
+
+def _rp_deque_remove(v, index, op):
+    if not 0 <= index < len(v):
+        return None
+    if op == "remove":
+        value = v[index]
+        del v[index]
+        return _RpSome(value)
+    front = op == "swap_remove_front"
+    end = 0 if front else -1
+    v[index], v[end] = v[end], v[index]
+    return _rp_deque_pop(v, front)
+
+
+def _rp_split_off(v, at, loc):
+    if not 0 <= at <= len(v):
+        _rp_panic(f"`at` split index (is {at}) should be <= len (is {len(v)})", loc)
+    if isinstance(v, _rp_collections.deque):
+        result = _RpDeque()
+        for _ in range(len(v) - at):
+            result.appendleft(v.pop())
+        return result
+    result = v[at:]
+    del v[at:]
+    return result
 
 
 def _rp_vec_insert(v, index, value, loc):
@@ -1964,6 +2721,13 @@ def _rp_vec_remove(v, index, swap, loc):
 
 
 def _rp_vec_truncate(v, n, drop):
+    if isinstance(v, _rp_collections.deque):
+        if n < len(v):
+            tail = _rp_split_off(v, n, None)
+            if drop:
+                for item in tail:
+                    drop(item)
+        return
     removed = v[n:] if drop else ()
     del v[n:]
     for value in removed:
@@ -2003,6 +2767,16 @@ def _rp_vec_repeat(value, count, drop):
 def _rp_vec_append(dest, source):
     dest.extend(source)
     source.clear()
+
+
+def _rp_deque_retain(v, predicate, boxed, drop):
+    # Compact a temporary list to keep iteration linear even for long queues.
+    items = list(v)
+    try:
+        _rp_vec_retain(items, predicate, boxed, drop)
+    finally:
+        v.clear()
+        v.extend(items)
 
 
 def _rp_vec_retain(v, predicate, boxed, drop):
@@ -2046,6 +2820,11 @@ def _rp_vec_drain(v, start=None, end=None, loc=None):
         _rp_panic("range end index " + str(e) + " out of range for slice of length " + str(n), loc)
     if s > e:
         _rp_panic("slice index starts at " + str(s) + " but ends at " + str(e), loc)
+    if isinstance(v, _rp_collections.deque):
+        v.rotate(-s)
+        out = [v.popleft() for _ in range(e - s)]
+        v.rotate(s)
+        return out
     out = list(v[s:e])
     del v[s:e]
     return out
@@ -2056,7 +2835,21 @@ def _rp_vec_extend(v, it, copied=False):
     v.extend(map(_rp_cp, source) if copied else source)
 
 
-class _RpTupleRef:
+class _RpSlot:
+    """Projections and address-taken locals compare by the referent value."""
+    __slots__ = ()
+
+    def __eq__(self, other):
+        # Scalar locals and temporary loans use a one-element list.
+        if isinstance(other, _RpSlot) or (type(other) is list and len(other) == 1):
+            return self[0] == other[0]
+        return NotImplemented
+
+    def __repr__(self):
+        return _rp_debug(self[0])
+
+
+class _RpTupleRef(_RpSlot):
     """Project a field of a tuple while keeping the owning place addressable."""
     __slots__ = ("parent", "field")
 
@@ -2085,11 +2878,20 @@ def _rp_assign_referent(dest, value):
     """Aggregate references use the mutable Python object as their storage."""
     if isinstance(dest, list):
         dest[:] = value
+    elif isinstance(dest, _rp_collections.deque):
+        dest.clear()
+        dest.extend(value)
     elif isinstance(dest, (dict, set)):
         dest.clear()
         dest.update(value)
     else:
-        for field in type(dest).__slots__:
+        if type(dest) is not type(value) and hasattr(type(dest), "_rp_variant_fields"):
+            # Variant classes share the base enum's slots. Discard stale
+            # payloads before switching to a smaller or fieldless variant.
+            for field in _rp_fields(dest):
+                delattr(dest, field)
+            dest.__class__ = type(value)
+        for field in _rp_fields(dest):
             setattr(dest, field, getattr(value, field))
 
 
@@ -2108,7 +2910,7 @@ class _RpAggregateRef:
         _rp_assign_referent(self.value, value)
 
 
-class _RpAttrRef:
+class _RpAttrRef(_RpSlot):
     """The same one-element reference interface as an address-taken local."""
     __slots__ = ("owner", "field")
 
@@ -2131,7 +2933,7 @@ def _rp_index_ref(seq, index, loc):
     return _RpMapRef(seq, index)
 
 
-class _RpMapRef:
+class _RpMapRef(_RpSlot):
     """One-element mutable ref box (`box[0]`) backed directly by `m[key]`."""
     __slots__ = ("_map", "_key")
 
@@ -2201,9 +3003,9 @@ def _rp_entry(m, key):
     return _RpEntry(m, _rp_key(key))
 
 
-def _rp_map_iter(m, sorted_keys=False, boxed=False):
+def _rp_map_iter(m, sorted_keys=False, boxed=False, drop=None):
     keys = sorted(m, key=_rp_order_key) if sorted_keys else m
-    return _RpListIter([(k, _RpMapRef(m, k) if boxed else m[k]) for k in keys])
+    return _RpListIter([(k, _RpMapRef(m, k) if boxed else m[k]) for k in keys], drop)
 
 
 def _rp_map_insert(m, key, value):
@@ -2325,6 +3127,149 @@ def _rp_io_error(exc_or_msg):
         msg = exc_or_msg.strerror or str(exc_or_msg)
         return _RpIoError(msg, exc_or_msg.errno)
     return _RpIoError(str(exc_or_msg), None)
+
+
+@_rp_functools.total_ordering
+class _RpPath:
+    """UTF-8 host paths. Keep spelling for display, including an empty parent."""
+    __slots__ = ("raw",)
+
+    def __init__(self, value=""):
+        self.raw = str(value)
+
+    def __str__(self):
+        return self.raw
+
+    def __repr__(self):
+        return _rp_debug(self.raw)
+
+    def _parts(self):
+        drive, tail = _rp_os.path.splitdrive(self.raw)
+        sep = _rp_os.sep
+        if _rp_os.altsep:
+            tail = tail.replace(_rp_os.altsep, sep)
+        parts = []
+        if tail.startswith(sep):
+            parts.append(sep)
+        for part in tail.split(sep):
+            if part and (part != "." or not parts):
+                parts.append(part)
+        return drive, tuple(parts)
+
+    def __eq__(self, other):
+        return isinstance(other, _RpPath) and self._parts() == other._parts()
+
+    def __lt__(self, other):
+        return self._parts() < other._parts()
+
+    def __hash__(self):
+        return hash(self._parts())
+
+    def as_path(self):
+        return self
+
+    def to_path_buf(self):
+        return _RpPath(self.raw)
+
+    def display(self):
+        return self.raw
+
+    def as_os_str(self):
+        return self.raw
+
+    def to_str(self):
+        return _RpSome(self.raw)
+
+    def join(self, other):
+        return _RpPath(_rp_os.path.join(self.raw, str(other)))
+
+    def push(self, other):
+        self.raw = self.join(other).raw
+
+    def clear(self):
+        self.raw = ""
+
+    @staticmethod
+    def _trimmed(raw):
+        # Parent and file name ignore internal "." and trailing separators.
+        while raw:
+            head, tail = _rp_os.path.split(raw)
+            if head == raw or (tail and (tail != "." or not head)):
+                break
+            raw = head
+        return raw
+
+    def parent(self):
+        raw = self._trimmed(self.raw)
+        parent = _rp_os.path.dirname(raw)
+        return None if parent == raw else _RpSome(_RpPath(self._trimmed(parent)))
+
+    def pop(self):
+        parent = self.parent()
+        if parent is None:
+            return False
+        self.raw = parent.value.raw
+        return True
+
+    def file_name(self):
+        name = _rp_os.path.basename(self._trimmed(self.raw))
+        return _RpSome(name) if name not in ("", ".", "..") else None
+
+    def file_stem(self):
+        name = self.file_name()
+        if name is None:
+            return None
+        stem, _, _ = name.value.rpartition(".")
+        return _RpSome(stem or name.value)
+
+    def extension(self):
+        name = self.file_name()
+        if name is None:
+            return None
+        stem, _, ext = name.value.rpartition(".")
+        return _RpSome(ext) if stem else None
+
+    def set_file_name(self, name):
+        if self.file_name() is not None:
+            self.pop()
+        self.push(name)
+
+    def with_file_name(self, name):
+        result = self.to_path_buf()
+        result.set_file_name(name)
+        return result
+
+    def set_extension(self, ext):
+        if _rp_os.sep in ext or (_rp_os.altsep and _rp_os.altsep in ext):
+            _rp_panic("extension cannot contain path separators", None)
+        stem = self.file_stem()
+        if stem is None:
+            return False
+        raw = self._trimmed(self.raw)
+        self.raw = raw[:-len(_rp_os.path.basename(raw))] + stem.value + ("." + ext if ext else "")
+        return True
+
+    def with_extension(self, ext):
+        result = self.to_path_buf()
+        result.set_extension(ext)
+        return result
+
+    def is_absolute(self):
+        if _rp_os.name == "nt" and not _rp_os.path.splitdrive(self.raw)[0]:
+            return False
+        return _rp_os.path.isabs(self.raw)
+
+    def is_relative(self):
+        return not self.is_absolute()
+
+    def exists(self):
+        return _rp_os.path.exists(self.raw)
+
+    def is_file(self):
+        return _rp_os.path.isfile(self.raw)
+
+    def is_dir(self):
+        return _rp_os.path.isdir(self.raw)
 
 
 def _rp_file_open(path, loc=None):
@@ -2589,9 +3534,11 @@ def _rp_file_read_to_string(handle, buf):
     return _rp_read_into(handle, buf)
 
 
-def _rp_count(it):
+def _rp_count(it, drop=None):
     n = 0
-    for _ in it:
+    for x in it:
+        if drop:
+            drop(x)
         n += 1
     return n
 
@@ -2600,12 +3547,12 @@ def _rp_take(it, n):
     return _RpTake(it, n)
 
 
-def _rp_skip(it, n):
-    return _RpSkip(it, n)
+def _rp_skip(it, n, drop=None):
+    return _RpSkip(it, n, drop)
 
 
-def _rp_rev(it):
-    return _RpRev(it)
+def _rp_rev(it, drop=None):
+    return _rp_reversed_source(it, drop)
 
 
 def _rp_next(it, loc=None):
@@ -2620,15 +3567,27 @@ def _rp_next(it, loc=None):
 def _rp_index(v, i, loc=None):
     n = len(v)
     if i < 0 or i >= n:
+        if isinstance(v, _rp_collections.deque):
+            _rp_panic("Out of bounds access", loc)
         _rp_panic("index out of bounds: the len is " + str(n) + " but the index is " + str(i), loc)
     return v[i]
 
 
 def _rp_set_index(v, i, val, loc=None):
-    n = len(v)
-    if i < 0 or i >= n:
-        _rp_panic("index out of bounds: the len is " + str(n) + " but the index is " + str(i), loc)
+    _rp_index(v, i, loc)
     v[i] = val
+
+
+class _RpRangeRef:
+    """Invalidate only the middle elements moved by an owned rest binding."""
+    __slots__ = ("seq", "start", "end")
+
+    def __init__(self, seq, start, end):
+        self.seq, self.start, self.end = seq, start, end
+
+    def __setitem__(self, index, value):
+        for i in range(self.start, self.end):
+            self.seq[i] = value
 
 
 class _RpSlice(list):
@@ -2704,6 +3663,9 @@ def _rp_slice_swap(v, i, j, loc=None):
 def _rp_rotate(v, n, right, loc=None):
     if n < 0 or n > len(v):
         _rp_panic("assertion failed: " + ("k" if right else "mid") + " <= self.len()", loc)
+    if isinstance(v, _rp_collections.deque):
+        v.rotate(n if right else -n)
+        return
     split = len(v) - n if right else n
     items = list(v)
     for i, value in enumerate(items[split:] + items[:split]):
@@ -2736,6 +3698,23 @@ def _rp_split_end(seq, last, boxed):
     item = _RpMapRef(seq, index) if boxed else seq[index]
     rest = _RpSlice(seq, 0, n - 1) if last else _RpSlice(seq, 1, n)
     return _RpSome((item, rest))
+
+
+def _rp_range_contains(start, end, inclusive, value):
+    return ((start is None or start <= value) and
+            (end is None or (value <= end if inclusive else value < end)))
+
+
+def _rp_as_chunks(seq, size, reverse, loc):
+    if not size:
+        _rp_panic("chunk size must be non-zero", loc)
+    n = len(seq)
+    rem = n % size
+    start, stop = (rem, n) if reverse else (0, n - rem)
+    groups = [_RpSlice(seq, i, i + size) for i in range(start, stop, size)]
+    if reverse:
+        return _RpSlice(seq, 0, rem), groups
+    return groups, _RpSlice(seq, stop, n)
 
 
 def _rp_chunks(seq, size, op, loc):
@@ -2781,7 +3760,7 @@ def _rp_str_boundary(s, idx, loc=None, *, side="start", data=None):
     n = len(data)
     if idx < 0 or idx > n:
         _rp_panic(f"{side} byte index {idx} is out of bounds for string of length {n}", loc)
-    if idx == n or (data[idx] & 0xC0) != 0x80:
+    if _rp_is_char_boundary(data, idx):
         return
     start = idx
     while (data[start] & 0xC0) == 0x80:
@@ -2802,6 +3781,17 @@ def _rp_slice_str(s, start, end, incl, loc=None):
     if start > end:
         _rp_panic("slice index starts at " + str(start) + " but ends at " + str(end), loc)
     return data[start:end].decode("utf-8")
+
+
+def _rp_into_option(value):
+    # Nested Option targets need a concrete conversion witness and are
+    # rejected by the checker. The other two input shapes are disjoint.
+    return value if value is None or isinstance(value, _RpSome) else _RpSome(value)
+
+
+def _rp_as_slice(value):
+    """String AsRef<[u8]> uses UTF-8, sequence AsRef<[T]> borrows storage."""
+    return _rp_as_bytes(value) if isinstance(value, str) else value
 
 
 def _rp_as_bytes(s):
@@ -2899,9 +3889,9 @@ def _rp_char_is_ascii_hex(c):
 
 
 def _rp_char_is_ascii_ws(c):
-    return str(c) in " \t\n\r\x0b\x0c"
+    return str(c) in " \t\n\r\x0c"
 
 
 def _rp_char_is_ascii_punct(c):
     s = str(c)
-    return len(s) == 1 and s.isascii() and not (s.isalnum() or s.isspace() or s == "")
+    return len(s) == 1 and "!" <= s <= "~" and not s.isalnum()

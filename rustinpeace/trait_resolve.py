@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from typing import Any, Collection, Mapping, Optional, Union
 
 from .builtin_traits import supports
-from .checker_types import subst_assoc, subst_type, type_head
-from .types import NamedType, format_type, parse_type, strip_all_refs, strip_refs
+from .checker_types import _format_compact, subst_assoc, subst_type, type_head
+from .types import ParamType, children, is_ref, parse_type, same_constructor, strip_all_refs, strip_refs
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,8 @@ class ImplRecord:
     methods: Mapping[str, Any] = field(default_factory=dict)
     assoc: Mapping[str, str] = field(default_factory=dict)
     where_bounds: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Substitutions from declaration parameters to the impl's type namespace.
+    trait_args: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -45,64 +47,32 @@ def _match_target(pattern: str, concrete: str, tparam_names: frozenset[str]) -> 
 
     Returns a type-parameter substitution dict on match, or `None` on mismatch.
     """
-    pat = strip_all_refs(pattern)
-    con = strip_all_refs(concrete)
-    if pat in tparam_names:
-        return {pat: con}
-    if pat == con:
-        return {}
     try:
-        pn = strip_refs(parse_type(pat))
-        cn = strip_refs(parse_type(con))
-        if isinstance(pn, NamedType) and isinstance(cn, NamedType) and pn.name == cn.name:
-            if not pn.args and not cn.args:
-                return {}
-            if len(pn.args) == len(cn.args):
-                out: dict[str, str] = {}
-                for pa, ca in zip(pn.args, cn.args):
-                    sub = _match_target(format_type(pa), format_type(ca), tparam_names)
-                    if sub is None:
-                        return None
-                    for k, v in sub.items():
-                        if k in out and out[k] != v:
-                            return None
-                        out[k] = v
-                return out
-        return None
+        pat = strip_refs(parse_type(pattern, type_params=tparam_names))
+        con = strip_refs(parse_type(concrete))
     except ValueError:
-        pass
-    ph, pargs = type_head(pat)
-    ch, cargs = type_head(con)
-    if ph == ch and pargs is None and cargs is None:
-        return {}
-    if ph == ch and pargs is not None and cargs is not None and len(pargs) == len(cargs):
-        out = {}
-        for pa, ca in zip(pargs, cargs):
-            sub = _match_target(pa, ca, tparam_names)
-            if sub is None:
+        return {} if pattern == concrete else None
+    # Autoderef applies to the receiver, never to arguments inside Wrapper<&T>.
+    env = {}
+    pending = [(pat, con)]
+    while pending:
+        p, c = pending.pop()
+        if isinstance(p, ParamType):
+            if env.setdefault(p.name, c) != c:
                 return None
-            for k, v in sub.items():
-                if k in out and out[k] != v:
-                    return None
-                out[k] = v
-        return out
-    return None
-
-
-def _extract_tparam_names(fn_info: Any) -> frozenset[str]:
-    tps = getattr(fn_info, "tparams", None) or ()
-    return frozenset(tp.name if hasattr(tp, "name") else str(tp) for tp in tps)
+        elif same_constructor(p, c):
+            pending.extend(zip(children(p), children(c)))
+        else:
+            return None
+    return {name: _format_compact(value) for name, value in env.items()}
 
 
 def _apply_substs(ty: str, subst: Mapping[str, str], assoc_map: Mapping[str, str]) -> str:
     if not ty:
         return ty
-    out = subst_assoc(ty, assoc_map) if assoc_map else ty
-    if subst:
-        out = subst_type(out, subst)
-    if assoc_map and "Self::" in out:
-        out = subst_assoc(out, assoc_map)
-    return out
+    # Expand the raw associated definition before replacing Self and
+    # parameters. Applying the substitution twice can capture caller names.
+    return subst_type(subst_assoc(ty, assoc_map), subst)
 
 
 class TraitResolver:
@@ -157,19 +127,21 @@ class TraitResolver:
         trait_records: list[ImplRecord] = []
         for trait_name, by_target in getattr(checker, "trait_impls", {}).items():
             for target, methods in by_target.items():
-                tps: tuple[Any, ...] = ()
-                for fn_info in methods.values():
-                    if getattr(fn_info, "tparams", None):
-                        tps = tuple(fn_info.tparams)
-                        break
-                assoc = dict(trait_assoc_map.get((trait_name, target), {}) or {})
+                key = (trait_name, target)
+                assoc = dict(trait_assoc_map.get(key, {}) or {})
+                # Preserve specializations, nested arguments and conditional
+                # bounds even for marker traits with no declared methods.
+                pattern, tps = getattr(checker, "impl_patterns", {}).get(key, (target, ()))
                 trait_records.append(
                     ImplRecord(
-                        target=target,
+                        target=pattern,
                         trait_name=trait_name,
                         tparams=tps,
                         methods=dict(methods),
                         assoc=assoc,
+                        trait_args={tp.name: arg for tp, arg in zip(
+                            getattr(checker, "trait_params", {}).get(trait_name, ()),
+                            getattr(checker, "impl_trait_args", {}).get(key, ()))},
                     )
                 )
 
@@ -192,11 +164,15 @@ class TraitResolver:
         subst = dict(tmap)
         subst["Self"] = receiver_ty
         assoc_map = {k: subst_type(v, subst) for k, v in rec.assoc.items()}
-        ret_type = _apply_substs(getattr(fn_info, "ret", "()"), subst, assoc_map)
-        params = tuple(
-            _apply_substs(p.ty, subst, assoc_map)
-            for p in (getattr(fn_info, "params", None) or ())
-        )
+        def instantiate(ty):
+            if getattr(fn_info, "trait_default_of", None):
+                # Only default methods still use the trait declaration's
+                # parameter names. Do this before resolving associated types,
+                # whose definitions already live in the impl's namespace.
+                ty = subst_type(ty, rec.trait_args)
+            return _apply_substs(ty, subst, rec.assoc)
+        ret_type = instantiate(getattr(fn_info, "ret", "()"))
+        params = tuple(instantiate(p.ty) for p in (getattr(fn_info, "params", None) or ()))
         return ResolvedMethod(
             fn_info=fn_info,
             trait_name=rec.trait_name,
@@ -207,11 +183,11 @@ class TraitResolver:
             param_types=params,
         )
 
-    def _match_record(self, rec: ImplRecord, receiver_ty: str, fn_info: Any) -> Optional[dict[str, str]]:
+    def _match_record(self, rec: ImplRecord, receiver_ty: str) -> Optional[dict[str, str]]:
         con = strip_all_refs(receiver_ty)
         tparam_names = frozenset(
             tp.name if hasattr(tp, "name") else str(tp) for tp in rec.tparams
-        ) | _extract_tparam_names(fn_info)
+        )
         # First try full structural match (supports `Wrapper<T>` vs `Wrapper<i64>`).
         tmap = _match_target(rec.target, con, tparam_names)
         if tmap is not None:
@@ -245,7 +221,7 @@ class TraitResolver:
             fn_info = rec.methods.get(method_name)
             if fn_info is None:
                 continue
-            tmap = self._match_record(rec, con, fn_info)
+            tmap = self._match_record(rec, con)
             if tmap is not None:
                 return self._build_resolved(rec, fn_info, con, tmap)
 
@@ -262,7 +238,7 @@ class TraitResolver:
             fn_info = rec.methods.get(method_name)
             if fn_info is None:
                 continue
-            tmap = self._match_record(rec, con, fn_info)
+            tmap = self._match_record(rec, con)
             if tmap is not None:
                 seen_traits.add(rec.trait_name)
                 hits.append(self._build_resolved(rec, fn_info, con, tmap))
@@ -273,34 +249,44 @@ class TraitResolver:
             return hits[0]
         return hits
 
-    def resolve_assoc(self, trait_name: str, target_ty: str, assoc_name: str) -> Optional[str]:
-        """Resolve associated type `<target_ty as trait_name>::assoc_name`."""
-        con = strip_all_refs(target_ty)
+    def match_impl(self, trait_name: str, target_ty: str):
+        """Find the explicit impl and its type arguments before checking bounds."""
+        trait, args = type_head(trait_name)
         for rec in self.trait_impls:
-            if rec.trait_name != trait_name or assoc_name not in rec.assoc:
+            if rec.trait_name != trait or is_ref(rec.target) != is_ref(target_ty):
                 continue
-            dummy = rec.methods.values()
-            sample_fn = next(iter(dummy), None)
-            tmap = self._match_record(rec, con, sample_fn) if sample_fn is not None else _match_target(
-                rec.target, con, frozenset(tp.name if hasattr(tp, "name") else str(tp) for tp in rec.tparams)
-            )
-            if tmap is not None:
-                subst = dict(tmap)
-                subst["Self"] = con
-                return subst_type(rec.assoc[assoc_name], subst)
+            if args:
+                if len(args) != len(rec.trait_args):
+                    continue
+                # Solve the receiver and all trait arguments in one namespace:
+                # impl<X> Transform<X, X> for Wrap<X> must agree in all slots.
+                pattern = "(" + ",".join([rec.target, *rec.trait_args.values()]) + ")"
+                concrete = "(" + ",".join([target_ty, *args]) + ")"
+                names = frozenset(getattr(tp, "name", tp) for tp in rec.tparams)
+                env = _match_target(pattern, concrete, names)
+            else:
+                env = self._match_record(rec, target_ty)
+            if env is not None:
+                return rec, env
         return None
+
+    def resolve_assoc(self, trait_name: str, target_ty: str, assoc_name: str) -> Optional[str]:
+        """Resolve associated type <target_ty as trait_name>::assoc_name."""
+        match = self.match_impl(trait_name, target_ty)
+        if match is None:
+            return None
+        rec, env = match
+        if assoc_name not in rec.assoc:
+            return None
+        env["Self"] = strip_all_refs(target_ty)
+        return subst_type(rec.assoc[assoc_name], env)
 
     def _satisfies_single_bound(self, ty: str, bound: str) -> bool:
         con = strip_all_refs(ty)
         head, _ = type_head(con)
 
-        # Explicit trait impl wins first.
-        for rec in self.trait_impls:
-            if rec.trait_name != bound:
-                continue
-            tparam_names = frozenset(tp.name if hasattr(tp, "name") else str(tp) for tp in rec.tparams)
-            if _match_target(rec.target, con, tparam_names) is not None or rec.target == head:
-                return True
+        if self.match_impl(bound, ty) is not None:
+            return True
 
         if bound == "Default":
             return bound in (self.struct_derives.get(head, set()) | self.enum_derives.get(head, set()))

@@ -5,12 +5,11 @@ substitute type arguments structurally, and rewrite only type positions and
 qualified owners. Keep the value namespace (including tuple constructors)
 independent. Unresolved array lengths keep their source keys until const eval.
 """
-from dataclasses import fields, is_dataclass, replace
+from dataclasses import fields, is_dataclass
 
 from . import ast_nodes as A
 from . import types as ir
 from .checker_types import STANDARD_TYPES, _format_compact, fn_bound_type, is_fn_bound, type_head
-from .declarations import _children
 from .diagnostics import CompileError
 
 
@@ -46,7 +45,7 @@ class Aliases:
         for _ in range(16384):
             if not stack:
                 return ty
-            stack.extend(_children(stack.pop()))
+            stack.extend(ir.children(stack.pop()))
         raise CompileError("type alias expands to an excessively large type", span=span)
 
     def _definition(self, name):
@@ -86,17 +85,7 @@ class Aliases:
                 result = ir.subst_type_params(body, {p.name: a for p, a in zip(item.tparams, args)})
                 return self._bounded(result, span)
             return ir.NamedType(STANDARD_TYPES.get(ty.name, ty.name), args)
-        if isinstance(ty, ir.RefType):
-            return replace(ty, inner=visit(ty.inner))
-        if isinstance(ty, (ir.ArrayType, ir.PendingArrayType, ir.SliceType)):
-            return replace(ty, elem=visit(ty.elem))
-        if isinstance(ty, ir.TupleType):
-            return ir.TupleType(tuple(visit(t) for t in ty.elems))
-        if isinstance(ty, ir.FnType):
-            return ir.FnType(tuple(visit(p) for p in ty.params), visit(ty.ret))
-        if isinstance(ty, ir.AssocType):
-            return replace(ty, base=visit(ty.base))
-        return ty
+        return ir.map_children(ty, visit)
 
     def _parse(self, text, span, params):
         try:
@@ -128,6 +117,11 @@ class Aliases:
                 return text
             return _format_compact(self._parse(text, node.span, params))
 
+        def expand_bound(bound):
+            if is_fn_bound(bound):
+                return bound[:bound.index("(")] + expand(fn_bound_type(bound))[2:]
+            return expand(bound) if "<" in bound else bound
+
         if isinstance(node, A.TypeAlias):
             node.ty = _format_compact(self._definition(node.name))
         elif isinstance(node, (A.Param, A.ClosureParam, A.Let, A.Cast, A.ConstDecl, A.StaticDecl)):
@@ -136,8 +130,13 @@ class Aliases:
             self._signature(node)
             node.ret = expand(node.ret)
         elif isinstance(node, A.TypeParam):
-            node.bounds = [b[:b.index("(")] + expand(fn_bound_type(b))[2:]
-                           if is_fn_bound(b) else b for b in node.bounds]
+            node.bounds = [expand_bound(b) for b in node.bounds]
+            node.equalities = [(expand_bound(b), key, expand(t)) for b, key, t in node.equalities]
+            node.predicates = {s: [expand_bound(b) for b in bs] for s, bs in node.predicates.items()}
+        elif isinstance(node, A.TraitDecl):
+            node.supertraits = [expand_bound(b) for b in node.supertraits]
+            node.assoc_bounds = {k: [expand_bound(b) for b in bounds]
+                                 for k, bounds in node.assoc_bounds.items()}
         elif isinstance(node, A.Closure):
             node.return_type = expand(node.return_type)
         elif isinstance(node, A.StructDecl):

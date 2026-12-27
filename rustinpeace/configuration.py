@@ -5,13 +5,35 @@ import os
 import platform
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 
 from . import ast_nodes as A
 from .diagnostics import CompileError
 
 
+@lru_cache(maxsize=1)
+def _host_target():
+    """Use the same native host model for Cargo selectors and source cfg."""
+    family = "windows" if os.name == "nt" else "unix"
+    host = {"win32": "windows", "darwin": "macos"}.get(sys.platform, sys.platform)
+    machine = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64", "i386": "x86",
+            "i686": "x86", "armv7l": "arm"}.get(machine, machine)
+    vendor = {"windows": "pc", "macos": "apple"}.get(host, "unknown")
+    env = ""
+    if host == "windows":
+        env = "gnu" if "gcc" in sys.version.lower() else "msvc"
+    elif host == "linux":
+        env = "musl" if "musl" in getattr(sys.implementation, "_multiarch", "") else "gnu"
+    return {"target_os": host, "target_arch": arch, "target_family": family,
+            "target_endian": sys.byteorder, "target_pointer_width": str(64 if sys.maxsize > 2**32 else 32),
+            "target_vendor": vendor, "target_env": env}
+
+
 @dataclass(frozen=True)
 class BuildConfig:
+    TARGET_KEYS = frozenset(("target_os", "target_arch", "target_family", "target_endian",
+                             "target_pointer_width", "target_vendor", "target_env"))
     test: bool = False
     release: bool = False
     features: frozenset[str] = frozenset()
@@ -23,8 +45,13 @@ class BuildConfig:
         # Only expose package metadata, without reading the host environment.
         if not self.package:
             return None
-        return {"CARGO_PKG_NAME": self.package, "CARGO_PKG_VERSION": self.version,
-                "CARGO_CRATE_NAME": self.crate}.get(name)
+        version, _, pre = self.version.partition("+")[0].partition("-")
+        parts = version.split(".")
+        values = {"CARGO_PKG_NAME": self.package, "CARGO_PKG_VERSION": self.version,
+                  "CARGO_CRATE_NAME": self.crate, "CARGO_PKG_VERSION_PRE": pre}
+        values.update(("CARGO_PKG_VERSION_" + key, value)
+                      for key, value in zip(("MAJOR", "MINOR", "PATCH"), parts))
+        return values.get(name)
 
     def matches(self, predicate):
         key, args, value = predicate.name, predicate.args, predicate.value
@@ -44,12 +71,7 @@ class BuildConfig:
             return {"test": self.test, "debug_assertions": not self.release,
                     "windows": os.name == "nt", "unix": os.name == "posix",
                     "true": True, "false": False}.get(key, False)
-        family = "windows" if os.name == "nt" else "unix"
-        host = {"win32": "windows", "darwin": "macos"}.get(sys.platform, sys.platform)
-        machine = platform.machine().lower()
-        arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-        return {"target_os": host, "target_arch": arch, "target_family": family,
-                "target_endian": sys.byteorder, "target_pointer_width": "64"}.get(key) == value
+        return _host_target().get(key) == value
 
     def enabled(self, attrs):
         for attr in attrs:

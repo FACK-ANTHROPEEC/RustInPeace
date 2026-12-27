@@ -6,11 +6,44 @@ and argument checking, even though the generated Python uses one definition.
 """
 from . import ast_nodes as A
 from . import types as _ir
+from .call_constraints import ArgumentHints, applied_type, function_type
 from .checker_types import (
-    array_parts, base, compat, is_fn_bound, is_infer_var, is_tuple, mentions_typevar,
-    slice_elem, subst_type, tuple_elems, type_head, unknown,
+    _format_compact, _parsed, base, compat, fn_bound_type, is_fn_bound, is_fn_type,
+    is_infer_var, mentions_typevar, subst_assoc, subst_type, type_head, unknown,
 )
 from .diagnostics import CompileError, Label
+
+
+def _same_argument(expected, actual):
+    """One type parameter denotes the same type even inside containers.
+
+    The checker spells a string literal as str and its annotated type as
+    &str. Keep that representation detail local to string references.
+    """
+    if expected == actual:
+        return True
+    text = _ir.PrimType("str")
+    if expected in (text, _ir.RefType(text)) and actual in (text, _ir.RefType(text)):
+        return True
+    return (_ir.same_constructor(expected, actual)
+            and all(_same_argument(x, y) for x, y in zip(_ir.children(expected), _ir.children(actual))))
+
+
+def _coerces_argument(expected, actual):
+    if _same_argument(expected, actual):
+        return True
+    if not isinstance(expected, _ir.RefType) or not isinstance(actual, _ir.RefType):
+        return False
+    if expected.mut and not actual.mut:
+        return False
+    if _same_argument(expected.inner, actual.inner):
+        return True
+    if isinstance(expected.inner, _ir.SliceType):
+        if isinstance(actual.inner, _ir.ArrayType):
+            return _same_argument(expected.inner.elem, actual.inner.elem)
+        if isinstance(actual.inner, _ir.NamedType) and actual.inner.name == "Vec" and len(actual.inner.args) == 1:
+            return _same_argument(expected.inner.elem, actual.inner.args[0])
+    return expected.inner == _ir.PrimType("str") and actual.inner == _ir.NamedType("String")
 
 
 class GenericMixin:
@@ -32,15 +65,16 @@ class GenericMixin:
 
     def _type_bindings(self, name, tparams, args, span, hint=None):
         """Concrete arguments constrain inference. A wildcard leaves its slot open."""
+        tparams = [p for p in tparams if not p.anonymous]
         actual = self._type_arguments(name, args, len(tparams), span)
-        env = {tp.name: arg for tp, arg in zip(tparams, actual) if arg != "_"}
+        env = {tp.name: self._replace_wildcards(arg)
+               for tp, arg in zip(tparams, actual) if arg != "_"}
         if tparams and hint:
             hh, hargs = type_head(base(hint))
             if hh == name and hargs and len(hargs) == len(tparams):
                 names = [tp.name for tp in tparams]
                 for key, ty in zip(names, hargs):
-                    if not unknown(ty):
-                        self.unify(key, ty, env, names, span)
+                    self.unify(key, ty, env, names, span)
         return env
 
     def _constructor_args(self, head, args, count, span, hint):
@@ -59,7 +93,8 @@ class GenericMixin:
         return node.turbofish
 
     def _check_generic_call(self, fn, args, e, selfmap=None, hint=None):
-        e.borrow_signature = getattr(fn.body, "borrow_signature", None)
+        e.borrow_signature = self._call_regions(fn)
+        e.outlives = getattr(fn.body, "outlives", ())
         selfmap = selfmap or {}
         target = e.callee if isinstance(e, A.Call) else e
         n = fn.impl_param_count
@@ -71,95 +106,325 @@ class GenericMixin:
         if len(args) != len(fn.params):
             self._arity(len(fn.params), args, e, f"function `{fn.name}`")
         ret_raw = subst_type(fn.ret, selfmap)
-        # A contextual return type can pin both T in -> T and U in -> Vec<U>.
-        if hint and not unknown(hint) and mentions_typevar(ret_raw, tnames):
-            hh, hargs = type_head(base(hint))
-            rh, rargs = type_head(base(ret_raw))
-            if ret_raw in tnames or (hh == rh and hargs and rargs) or (
-                    is_tuple(ret_raw) and is_tuple(hint)):
-                self.unify(ret_raw, hint, tmap, tnames, e.span)
-        for p, a in zip(fn.params, self._operands(args)):
-            pat = subst_type(p.ty, selfmap)
-            concrete = subst_type(pat, tmap)
-            remaining = [key for key in tnames if key not in tmap]
-            hint_p = None if mentions_typevar(concrete, remaining) else concrete
+        # One slot per parameter, shared by all occurrences in this call.
+        for key in tnames:
+            if key not in tmap:
+                tmap[key] = self.fresh_infer()
+        if hint and mentions_typevar(ret_raw, tnames):
+            self.unify(ret_raw, hint, tmap, tnames, e.span, contextual=True)
+        callbacks = {tp.name: fn_bound_type(b) for tp in fn.tparams
+                     for b in tp.bounds if is_fn_bound(b)}
+        patterns = [subst_type(p.ty, selfmap) for p in fn.params]
+        formal = [subst_type(callbacks.get(p, p), tmap) for p in patterns]
+        hints = ArgumentHints(self, formal, args)
+        literals = []
+        for pattern, a in zip(patterns, self._operands(args)):
+            # An associated type is determined by its owner, even when the
+            # owner is a later argument. Do not infer an owner from its item.
+            owners = {k: hints.resolve(t) for k, t in tmap.items()} if "::" in pattern else tmap
+            pat = self._project_type(pattern, fn.tparams, owners)
+            concrete = self.resolve_ty(subst_type(pat, tmap))
+            signature = callbacks.get(pat)
+            hint_p = hints.resolve(subst_type(signature, tmap) if signature else concrete)
+            if is_infer_var(hint_p):
+                hint_p = None
+            # Into<Option<U>> has two disjoint builtin input forms when U
+            # is non-optional. Give literals their width before defaulting.
             if hint_p is None and pat in tnames:
-                for tp in fn.tparams:
-                    if tp.name != pat:
-                        continue
-                    bound = next((b for b in tp.bounds if is_fn_bound(b)), None)
-                    if bound:
-                        hint_p = "fn" + self._subst_bound(bound, tmap)[bound.index("("):]
-                    break
+                tp = fn.tparams[tnames.index(pat)]
+                options = [type_head(self._subst_bound(b, tmap))[1][0] for b in tp.bounds
+                           if b.startswith("Into<Option<") and "Into" not in self.traits]
+                if len(options) == 1 and not unknown(options[0]):
+                    if self._is_unsuffixed_int_lit(a):
+                        hint_p = _ir.unwrap_generic(options[0], "Option")
+                    elif (isinstance(a, A.Ident) and a.name == "None"
+                          or isinstance(a, A.Call) and getattr(a.callee, "name", None) == "Some"):
+                        hint_p = options[0]
             borrowed = _ir.is_ref(concrete)
             t = self.check_expr(a, hint=hint_p, access="borrow" if borrowed else "read")
             if borrowed or hint_p:
                 self._check_ref_shape(concrete, t, a)
-            self.unify(pat, t, tmap, tnames, a.span)
+            if signature and is_fn_type(t):
+                # Fn(T) -> U contributes constraints in both directions, e.g.
+                # an input argument fixes T and the closure body fixes U.
+                self.unify(signature, t, tmap, tnames, a.span)
+            if is_infer_var(concrete) and (self._is_unsuffixed_int_lit(a)
+                                           or isinstance(a, A.FloatLit) and not a.suffix):
+                # A later argument can select a different width for this slot.
+                literals.append((concrete, a, t))
+            else:
+                self.unify(pat, t, tmap, tnames, a.span)
             if borrowed:
                 self._reborrow_argument(a, concrete)
             else:
                 self.move_if_needed(a)
-        self.check_tp_bounds(fn.tparams, tmap, e.span)
-        missing = [n for n in tnames if n not in tmap]
-        if missing:
-            names = ", ".join(f"`{m}`" for m in missing)
-            raise CompileError(
-                "type annotations needed", code="E0282", span=e.span,
-                labels=[Label(e.span, f"cannot infer type parameter {names}", True)],
-                help="supply explicit type arguments or annotate the binding")
-        e.type_bindings = tmap
-        return subst_type(ret_raw, tmap)
+        for slot, arg, default in literals:
+            if is_infer_var(self.resolve_ty(slot)):
+                self.unify_ty(slot, default)
+            self._set_inferred_literal(arg, self.resolve_ty(slot), default)
+        self._check_bindings(e, fn.tparams, tmap)
+        self._instantiate_outlives(fn, e)
+        result = self._project_type(ret_raw, fn.tparams, e.type_bindings)
+        return subst_type(result, e.type_bindings)
 
-    def unify(self, pat, act, tmap, tnames, span):
-        """Match a (possibly type-variable-containing) pattern type against an
-        actual type, binding type variables in `tmap`."""
-        if pat in tnames:
-            if pat in tmap:
-                if not (compat(tmap[pat], act) or compat(act, tmap[pat])):
-                    self.type_mismatch(tmap[pat], base(act), span)
-                return
-            if act not in ("?", "_", "!"):
-                tmap[pat] = act
+    def _check_bindings(self, expr, params, env):
+        # Item equalities constrain both an inferred collection element
+        # and otherwise unconstrained parameters appearing only in a bound.
+        for param in params:
+            for bound in param.bounds:
+                if bound.startswith("Into<Option<") and "Into" not in self.traits:
+                    owner = self.resolve_ty(env.get(param.name, "?"))
+                    if owner.startswith("Option<") and unknown(owner):
+                        self.unify_ty(owner, type_head(self._subst_bound(bound, env))[1][0])
+                    continue
+                if bound.startswith("AsRef<[") and "AsRef" not in self.traits:
+                    owner = self.resolve_ty(env.get(param.name, "?"))
+                    if not unknown(owner) and not self._slice_as_ref(owner, self._subst_bound(bound, env)):
+                        raise CompileError(f"the trait bound `{owner}: {bound}` is not satisfied",
+                                           code="E0277", span=expr.span)
+                    continue
+                if not bound.startswith(("Iterator<", "IntoIterator<")):
+                    continue
+                owner = self.resolve_ty(env.get(param.name, "?"))
+                if is_infer_var(owner) or owner == "?":
+                    continue
+                trait, args = type_head(self._subst_bound(bound, env))
+                actual = self._required_item(owner, trait, expr.span)
+                if not self._same_item(actual, args[0]):
+                    self.type_mismatch(args[0], actual, expr.span)
+        # Associated outputs may feed another trait's input in either order.
+        pending = [tp for tp in params if tp.equalities or tp.predicates]
+        for _ in range(len(pending)):
+            before = tuple(self.resolve_ty(value) for value in env.values())
+            for tp in pending:
+                self._check_equalities(tp, env, expr.span)
+                self._check_predicates(tp, params, env, expr.span)
+            if before == tuple(self.resolve_ty(value) for value in env.values()):
+                break
+        expr.type_bindings = {key: self.resolve_ty(value) for key, value in env.items()}
+        self.check_tp_bounds(params, expr.type_bindings, expr.span)
+        if any(unknown(value) for value in expr.type_bindings.values()):
+            self.infer.pending_calls.append((expr, params))
+
+    def _callable_item(self, expr, name, params, explicit, inputs, output, hint):
+        # Each occurrence of a function or variant gets its own instantiation.
+        # Storing that value in a variable preserves the same slots for every
+        # subsequent call, including its delayed trait obligations.
+        signature = function_type(inputs, output)
+        env = self._type_bindings(name, params, explicit, expr.span)
+        if not params:
+            return signature
+        names = [tp.name for tp in params]
+        for key in names:
+            if key not in env:
+                env[key] = self.fresh_infer()
+        if hint and is_fn_type(hint):
+            self.unify(signature, hint, env, names, expr.span, contextual=True)
+        self._check_bindings(expr, params, env)
+        return subst_type(signature, expr.type_bindings)
+
+    def _function_item_type(self, expr, fn, hint):
+        return self._callable_item(expr, expr.name, fn.tparams, expr.turbofish,
+                                   [p.ty for p in fn.params], fn.ret, hint)
+
+    def _constructor_item(self, expr, name, params, explicit, inputs, hint):
+        output = applied_type(name, params, {p.name: p.name for p in params})
+        return self._callable_item(expr, name, params, explicit, inputs, output, hint)
+
+    def _constructor_constraints(self, name, params, explicit, span, hint, fields, args):
+        env = self._type_bindings(name, params, explicit, span, hint)
+        for tp in params:
+            if tp.name not in env:
+                env[tp.name] = self.fresh_infer()
+        hints = ArgumentHints(self, [subst_type(t, env) for t in fields], args)
+        return env, hints
+
+    def _check_constructor(self, e, name, params, explicit, fields, hint):
+        env, hints = self._constructor_constraints(name, params, explicit, e.span,
+                                                   hint, fields, e.args)
+        names = [p.name for p in params]
+        for field, arg in zip(fields, self._operands(e.args)):
+            self._check_constructor_field(field, arg, env, names, hints)
+        self._check_bindings(e, params, env)
+        self._constructor_regions(e, name, params, fields)
+        return applied_type(name, params, e.type_bindings)
+
+    def _check_constructor_field(self, field, arg, env, names, hints):
+        expected = self.resolve_ty(subst_type(field, env))
+        hint = hints.resolve(expected)
+        ty = self.check_expr(arg, hint=None if is_infer_var(hint) else hint)
+        self._check_ref_shape(expected, ty, arg)
+        self.unify(field, ty, env, names, arg.span)
+        if not self._reborrow_argument(arg, expected):
+            self.move_if_needed(arg)
+        return ty
+
+    def _finish_generic_calls(self):
+        """A later use may constrain a result. Never skip the delayed bounds."""
+        for call, params in self.infer.pending_calls:
+            env = {key: self.resolve_ty(ty) for key, ty in call.type_bindings.items()}
+            missing = [key for key, ty in env.items() if unknown(ty)]
+            if missing:
+                names = ", ".join(f"`{m}`" for m in missing)
+                raise CompileError(
+                    "type annotations needed", code="E0282", span=call.span,
+                    labels=[Label(call.span, f"cannot infer type parameter {names}", True)],
+                    help="supply explicit type arguments or annotate the binding")
+            call.type_bindings = env
+            self.check_tp_bounds(params, env, call.span)
+
+    def _check_predicates(self, tp, params, env, span):
+        for subject, bounds in tp.predicates.items():
+            if unknown(self.resolve_ty(env[tp.name])):
+                continue
+            projected = self._project_type(subject, params, env)
+            actual = self.resolve_ty(subst_type(projected, env))
+            for bound in bounds:
+                needed = self.resolve_ty(self._subst_bound(bound, env))
+                if unknown(needed) and not needed.startswith(("IntoIterator<", "Iterator<")):
+                    continue
+                if not self.satisfies_bound(actual, needed):
+                    raise CompileError(f"the trait bound `{actual}: {needed}` is not satisfied",
+                                       code="E0277", span=span, note=f"required by `{subject}: {bound}`")
+
+    def _associated_value(self, owner, trait, key):
+        if type_head(trait)[0] in ("Iterator", "IntoIterator"):
+            trait = type_head(trait)[0]
+        if owner in self.cur_tbounds:
+            if trait in ("Iterator", "IntoIterator") and key == "Item":
+                return self._bound_item(owner, iterator=trait == "Iterator")
+            return getattr(self, "cur_equalities", {}).get((owner, trait, key))
+        if trait in ("Iterator", "IntoIterator") and key == "Item":
+            return self._required_item(owner, trait, None)
+        return self._trait_resolver().resolve_assoc(trait, owner, key)
+
+    def _check_equalities(self, tp, env, span):
+        for bound, key, rhs in tp.equalities:
+            owner = self.resolve_ty(env[tp.name])
+            trait = self.resolve_ty(self._subst_bound(bound, env))
+            if unknown(owner) or unknown(trait):
+                continue
+            actual = self._associated_value(owner, trait, key)
+            expected = self.resolve_ty(subst_type(rhs, env))
+            if actual is None or not self.unify_ty(expected, actual):
+                raise CompileError(f"type mismatch resolving `<{owner} as {trait}>::{key}`",
+                                   code="E0271", span=span,
+                                   note=f"expected `{expected}`, found `{actual or 'unconstrained'}`")
+
+    def _projections(self, text, params):
+        """Find each generic projection and the bounds declaring its name."""
+        if "::" not in text or not params:
             return
-        if _ir.is_ref(pat):
-            self.unify(base(pat), base(act), tmap, tnames, span)
+        bounds = {tp.name: tp.bounds for tp in params}
+        try:
+            parsed = _ir.parse_type(text, type_params=bounds)
+        except ValueError:
             return
-        ps = slice_elem(pat)
-        if ps is not None:
-            aa = base(act)
-            as_ = slice_elem(aa)
-            if as_ is not None:
-                self.unify(ps, as_, tmap, tnames, span)
-                return
-            ap = array_parts(aa)
-            if ap is not None:
-                self.unify(ps, ap[0], tmap, tnames, span)
-                return
-            vec_elem = _ir.unwrap_generic(aa, "Vec")
-            if vec_elem is not None:
-                self.unify(ps, vec_elem, tmap, tnames, span)
-                return
-            self.type_mismatch(base(pat), aa, span)
+        for node in _ir.walk(parsed):
+            if not isinstance(node, _ir.AssocType) or not isinstance(node.base, _ir.ParamType):
+                continue
+            matches = set()
+            for bound in self._expanded_bounds(bounds[node.base.name], node.base.name):
+                if node.trait is not None and node.trait != bound:
+                    continue
+                if node.name in self.trait_assoc.get(type_head(bound)[0], ()):
+                    matches.add(bound)
+            yield node, sorted(matches)
+
+    def _check_projections(self, fn, params):
+        positions = [(p.ty, p.span) for p in fn.params]
+        for text, span in [*positions, (fn.ret, fn.span)]:
+            for node, matches in self._projections(text, params):
+                if not matches:
+                    raise CompileError(
+                        f"associated type `{node.name}` not found for `{node.base}`",
+                        code="E0220", span=span,
+                        help=f"add a bound declaring the associated type `{node.name}`")
+                if len(matches) > 1:
+                    raise CompileError(
+                        f"ambiguous associated type `{node.name}` in bounds of `{node.base}`",
+                        code="E0221", span=span,
+                        note="defined by " + ", ".join(matches))
+
+    def _project_type(self, text, params, env):
+        """Resolve P::Item through the declared bound once P is known."""
+        replacements = {}
+        for node, matches in self._projections(text, params):
+            owner = self.resolve_ty(env[node.base.name])
+            if unknown(owner) or len(matches) != 1:
+                continue
+            bound = self._subst_bound(matches[0], env)
+            resolved = self._associated_value(owner, bound, node.name)
+            if resolved:
+                replacements[str(node)] = resolved
+        return subst_assoc(text, replacements)
+
+    def unify(self, pat, act, tmap, tnames, span, *, contextual=False):
+        """Constrain one signature tree against an actual type, in source order."""
+        try:
+            pattern = _ir.parse_type(pat, type_params=tnames)
+            actual = _ir.parse_type(self.resolve_ty(act))
+        except ValueError:
+            if not contextual and not compat(subst_type(pat, tmap), act):
+                self.type_mismatch(pat, act, span)
             return
-        if is_tuple(pat) or is_tuple(act):
-            pe, ae = tuple_elems(pat) if is_tuple(pat) else None, tuple_elems(act) if is_tuple(act) else None
-            if pe is None or ae is None or len(pe) != len(ae):
-                if act == "?":
-                    return
-                self.type_mismatch(base(pat), base(act), span)
-            for p, a in zip(pe, ae):
-                self.unify(p, a, tmap, tnames, span)
-            return
-        ph, pargs = type_head(pat)
-        ah, aargs = type_head(act)
-        if pargs is not None:
-            if ah != ph or aargs is None or len(pargs) != len(aargs):
-                if compat(pat, act):
-                    return
-                self.type_mismatch(pat, base(act), span)
-            for p, a in zip(pargs, aargs):
-                self.unify(p, a, tmap, tnames, span)
-            return
-        if not compat(pat, act):
-            self.type_mismatch(base(pat), base(act), span)
+        pending = [(pattern, actual)]
+        while pending:
+            p, a = pending.pop()
+            if isinstance(a, (_ir.UnknownType, _ir.WildcardType, _ir.NeverType)):
+                continue
+            if isinstance(p, _ir.ParamType):
+                ty = _format_compact(a)
+                if p.name in tmap:
+                    prev = self.resolve_ty(tmap[p.name])
+                    joined = self.infer.join(prev, ty)
+                    if joined is None:
+                        if not _coerces_argument(_parsed(prev), a):
+                            self.type_mismatch(prev, ty, span)
+                        continue
+                    ty = joined
+                tmap[p.name] = ty
+                continue
+            if contextual and not _ir.same_constructor(p, a):
+                # In particular a projection cannot identify its owner.
+                # The enclosing expression checks the final result type.
+                continue
+            if isinstance(p, _ir.FnType):
+                # Function signatures match structurally. Coercing individual
+                # parameters (notably &mut T to &T) would change the callee.
+                names = {part.name for part in _ir.walk(p) if isinstance(part, _ir.ParamType)}
+                for name in sorted(names):
+                    if name not in tmap:
+                        tmap[name] = self.fresh_infer()
+                want, have = subst_type(_format_compact(p), tmap), _format_compact(a)
+                if not self.infer.unify(want, have, coerce_never=False):
+                    self.type_mismatch(self.resolve_ty(want), have, span)
+                for name in names:
+                    tmap[name] = self.resolve_ty(tmap[name])
+                continue
+            if isinstance(p, _ir.RefType):
+                if _coerces_argument(p, a):
+                    continue
+                if isinstance(a, _ir.RefType):
+                    if p.mut and not a.mut:
+                        self.type_mismatch(_format_compact(p), _format_compact(a), span)
+                    pending.append((p.inner, a.inner))
+                    continue
+                if not p.mut and (a == _ir.PrimType("str") or isinstance(a, _ir.SliceType)):
+                    pending.append((p.inner, a))
+                    continue
+            if isinstance(p, _ir.SliceType):
+                if isinstance(a, (_ir.ArrayType, _ir.SliceType)):
+                    pending.append((p.elem, a.elem))
+                    continue
+                if isinstance(a, _ir.NamedType) and a.name == "Vec" and len(a.args) == 1:
+                    pending.append((p.elem, a.args[0]))
+                    continue
+            if _ir.same_constructor(p, a):
+                pending.extend(reversed(list(zip(_ir.children(p), _ir.children(a)))))
+                continue
+            want, have = subst_type(_format_compact(p), tmap), _format_compact(a)
+            if isinstance(a, _ir.InferVar) and self.unify_ty(want, have):
+                continue
+            if not _coerces_argument(p, a):
+                self.type_mismatch(want, have, span)

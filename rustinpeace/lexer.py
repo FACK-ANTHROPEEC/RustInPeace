@@ -44,6 +44,7 @@ KEYWORDS = {
 # longest first
 MULTI = ["..=", "->", "=>", "::", "..", "==", "!=", "<=", ">=", "&&", "||",
          "+=", "-=", "*=", "/=", "%=", "<<=", "<<", "&=", "|=", "^="]
+_MULTI_BY_FIRST = {c: tuple(op for op in MULTI if op[0] == c) for c in {op[0] for op in MULTI}}
 SINGLE = set("(){}[],;:+-*/%=<>!&.|?@#^")
 
 _ESCAPES = {
@@ -359,18 +360,20 @@ class _Scanner:
         while j < n and (src[j].isalnum() or src[j] == "_"):
             j += 1
         word = src[self.i:j]
-        self._advance(j - self.i)
+        # The scan above cannot cross a line boundary.
+        self.col += j - self.i
+        self.i = j
         kind = KEYWORDS.get(word, "IDENT")
         self._emit(kind, word, word if kind == "IDENT" else None, sl, sc)
 
     def _lex_operator(self, sl, sc):
         src, i = self.src, self.i
-        for op in MULTI:
+        c = src[i]
+        for op in _MULTI_BY_FIRST.get(c, ()):
             if src.startswith(op, i):
                 self._advance(len(op))
                 self._emit(op, op, op, sl, sc)
                 return
-        c = src[i]
         if c == "$":
             self._advance()
             self._emit("DOLLAR", "$", "$", sl, sc)

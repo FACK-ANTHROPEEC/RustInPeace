@@ -8,17 +8,31 @@ from .types import is_ref, unwrap_generic, unwrap_generic_args
 
 
 class ValueMixin:
-    def _check_option_copy(self, e, elem):
+    def _check_value_copy(self, e, elem, error, rt):
         self._arity(0, e.args, e, f"method `{e.name}`")
         if not is_ref(elem):
-            self.no_method(e.name, "Option<" + elem + ">", e.span)
+            self.no_method(e.name, rt, e.span)
         target = base(elem)
         bound = "Copy" if e.name == "copied" else "Clone"
         if not self.satisfies_bound(target, bound):
             raise CompileError(f"the trait bound `{target}: {bound}` is not satisfied",
                                code="E0277", span=e.span)
         e.by_value = True
-        return f"Option<{target}>"
+        return f"Option<{target}>" if error is None else f"Result<{target},{error}>"
+
+    def _binary_value(self, e, inner, error):
+        """Eager combinators share a type slot across the two operands.
+
+        AND preserves the error, OR preserves the payload, XOR requires
+        identical payloads. The other slot is allowed to change type.
+        """
+        arg = e.args[0]
+        success = self.fresh_infer() if e.name == "and" else inner
+        failure = self.fresh_infer() if e.name == "or" and error is not None else error
+        ty = f"Option<{success}>" if error is None else f"Result<{success},{failure}>"
+        ty = self._value_argument(arg, ty)
+        e.value_args = [self.resolve_ty(t) for t in e.value_args]
+        return ty
 
     def _value_callback(self, arg, inputs, output=None):
         """Supply contextual parameter types to a closure or function item."""
@@ -38,9 +52,10 @@ class ValueMixin:
         for p, expected in zip(params, inputs):
             if not compat(expected, p):
                 self.type_mismatch(expected, p, arg.span)
-        if output and not compat(output, result):
-            self.type_mismatch(output, result, arg.span)
-        return result
+        if output:
+            if not self.unify_ty(output, result) and not compat(output, result):
+                self.type_mismatch(output, result, arg.span)
+        return self.resolve_ty(result)
 
     def _value_argument(self, arg, expected):
         other = self.check_expr(arg, hint=expected)
@@ -83,27 +98,42 @@ class ValueMixin:
                 self.require_mut_borrow(e.recv)
             prefix = "&mut " if name == "as_mut" else "&"
             return head + "<" + ",".join(prefix + t for t in args) + ">"
-        if opt and name in ("take", "replace", "get_or_insert", "get_or_insert_with"):
+        if opt and name in ("take", "replace", "insert", "get_or_insert",
+                            "get_or_insert_with", "get_or_insert_default", "take_if"):
+            e.slot_operation = True
+            e.returns_slot = name == "insert" or name.startswith("get_or_")
             self.require_mut_borrow(e.recv)
             place = place_of(e.recv)
             var = self.lookup(place.root) if place else None
             e.temporary_slot = var is None and not is_ref(e.recv.ty) and e.recv.ty != "Self"
             if var is not None and getattr(var, "declaration", None) is not None:
                 var.declaration.address_taken = True
-            arity(0 if name == "take" else 1)
-            if name == "get_or_insert_with":
+            arity(0 if name in ("take", "get_or_insert_default") else 1)
+            if name == "get_or_insert_default":
+                e.default = default_for(self, inner, e.span)
+            elif name == "take_if":
+                self._value_callback(a[0], ["&mut " + inner], "bool")
+            elif name == "get_or_insert_with":
                 actual = self._value_callback(a[0], [], inner)
                 self.unify_ty(inner, actual)
                 inner = self.resolve_ty(inner)
             elif a:
                 inner = self._value_argument(a[0], inner)
             e.value_args = [inner]
-            return "&mut " + inner if name.startswith("get_or_") else f"Option<{inner}>"
+            return "&mut " + inner if e.returns_slot else f"Option<{inner}>"
 
         # These methods take self. A Copy payload makes the wrapper Copy too.
         e.by_value = True
-        if name in ("copied", "cloned") and opt:
-            return self._check_option_copy(e, inner)
+        if name in ("copied", "cloned"):
+            return self._check_value_copy(e, inner, error, rt)
+        if name in ("and", "or") or (opt and name == "xor"):
+            arity(1)
+            return self._binary_value(e, inner, error)
+        if name == "inspect" or (not opt and name == "inspect_err"):
+            arity(1)
+            observed = inner if name == "inspect" else error
+            self._value_callback(a[0], ["&" + observed], "()")
+            return rt
         if name == "into_iter":
             arity(0)
             return f"Iter<{inner}>"
@@ -154,13 +184,14 @@ class ValueMixin:
             oh, oa = type_head(out)
             if oh != head or not oa or len(oa) != len(args):
                 self.type_mismatch(rt, out, a[0].span)
+            # The unchanged variant constrains the callback signature too.
+            # A compatible but unresolved slot must not survive to finalization.
             if name == "or_else":
-                if not compat(inner, oa[0]):
+                if not self.unify_ty(inner, oa[0]) and not compat(inner, oa[0]):
                     self.type_mismatch(inner, oa[0], a[0].span)
-                return rt if opt else f"Result<{inner},{oa[1]}>"
-            if not opt and not compat(error, oa[1]):
+            elif not opt and not self.unify_ty(error, oa[1]) and not compat(error, oa[1]):
                 self.type_mismatch(error, oa[1], a[0].span)
-            return out if opt else f"Result<{oa[0]},{error}>"
+            return self.resolve_ty(out)
         if name in ("map_or", "map_or_else"):
             arity(2)
             if name == "map_or_else":
@@ -186,11 +217,14 @@ class ValueMixin:
                 self.type_mismatch("Option<_>", other, a[0].span)
             self.move_if_needed(a[0])
             return f"Option<({inner},{item})>"
-        if opt and name == "flatten":
+        if name == "flatten":
             arity(0)
-            if unwrap_generic(inner, "Option") is None:
+            nested = unwrap_generic_args(inner, head)
+            if not nested or len(nested) != len(args):
                 self.no_method(name, rt, e.span)
-            return inner
+            if not opt and not self.unify_ty(error, nested[1]):
+                self.type_mismatch(error, nested[1], e.span)
+            return self.resolve_ty(inner)
         if name == "transpose":
             arity(0)
             if opt:

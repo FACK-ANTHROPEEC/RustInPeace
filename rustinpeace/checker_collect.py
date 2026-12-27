@@ -10,9 +10,9 @@ from .defaults import default_for, validate_default
 from .builtin_traits import STRUCTURAL, SUPERTRAITS, supports
 from .const_eval import ConstEvaluator
 from . import types as _ir
-from .diagnostics import CompileError, Label
+from .diagnostics import CompileError, Label, name_hint
 from .checker_types import (
-    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, array_parts, base, compat, fn_bound_type, fn_type_parts, is_fn_bound, is_float,
+    BUILTIN_BOUNDS, COPY_PRIMS, FnInfo, _format_compact, array_parts, base, compat, fn_bound_type, fn_type_parts, is_fn_bound, is_float,
     is_fn_type, is_int, is_numeric, is_tuple, mentions_typevar, normalize_type_alias, slice_elem,
     satisfies_builtin_trait, split_args, subst_assoc, subst_type, tuple_elems, type_head, unknown,
 )
@@ -25,52 +25,24 @@ class CollectMixin:
 
     # ------------------------------------------------------ const / static
     def norm_type(self, t):
-        """Resolve const names used as array lengths: `[Planet;N]` -> `[Planet;5]`.
-
-        Handles nested arrays (`[[bool; N]; M]`) and slice types `[T]`."""
+        """Evaluate array length expressions after names and aliases are known."""
         if not t:
             return t
         t = normalize_type_alias(t)
-        if "[" not in t:
+        if "@" not in t:
             return t
-        out = []
-        i = 0
-        while i < len(t):
-            ch = t[i]
-            if ch != "[":
-                out.append(ch)
-                i += 1
-                continue
-            depth = 1
-            j = i + 1
-            while j < len(t) and depth:
-                if t[j] == "[":
-                    depth += 1
-                elif t[j] == "]":
-                    depth -= 1
-                j += 1
-            inner = t[i + 1:j - 1]
-            depth2, semi = 0, -1
-            for k, c in enumerate(inner):
-                if c in "<([":
-                    depth2 += 1
-                elif c in ">)]":
-                    depth2 -= 1
-                elif c == ";" and depth2 == 0:
-                    semi = k
-                    break
-            if semi >= 0:
-                elem = self.norm_type(inner[:semi])
-                n = inner[semi + 1:].strip()
-                if n.startswith("@") and n in self.constants.lengths:
-                    n = str(self.constants.length(n))
-                elif n in self.consts:
-                    n = str(self.consts[n][1])
-                out.append(f"[{elem};{n}]")
-            else:
-                out.append(f"[{self.norm_type(inner)}]")
-            i = j
-        return "".join(out)
+
+        def evaluate(node):
+            node = _ir.map_children(node, evaluate)
+            if isinstance(node, _ir.PendingArrayType) and node.length in self.constants.lengths:
+                return _ir.ArrayType(node.elem, self.constants.length(node.length))
+            return node
+
+        try:
+            parsed = _ir.parse_type(t)
+        except ValueError:
+            return t
+        return _format_compact(evaluate(parsed))
 
     def _collect_consts(self):
         self.consts = {}
@@ -180,9 +152,41 @@ class CollectMixin:
                 raise CompileError(f"the name `{tp.name}` is already used for a generic parameter",
                                    code="E0403", span=tp.span)
             declared.add(tp.name)
-            for b in tp.bounds:
-                if (b not in BUILTIN_BOUNDS and b not in self.EXTRA_BUILTIN_BOUNDS
-                        and b not in self.traits and not is_fn_bound(b)):
+            seen = set()
+            for trait, key, rhs in tp.equalities:
+                if (trait, key) in seen:
+                    raise CompileError(f"associated type `{key}` is already specified",
+                                       code="E0719", span=tp.span)
+                seen.add((trait, key))
+                if key not in self.trait_assoc.get(type_head(trait)[0], ()):
+                    raise CompileError(f"associated type `{key}` not found for `{trait}`",
+                                       code="E0220", span=tp.span)
+                self.declarations.validate(rhs, tp.span, {p.name for p in tparams} | {"Self"},
+                                           signature=True)
+            predicates = []
+            for subject, bounds in tp.predicates.items():
+                if "::" in subject:
+                    matches = list(self._projections(subject, tparams))
+                    if not matches or not matches[0][1]:
+                        raise CompileError(f"associated type `{subject}` not found", code="E0220", span=tp.span)
+                    if len(matches[0][1]) > 1:
+                        raise CompileError(f"ambiguous associated type `{subject}`", code="E0221", span=tp.span)
+                predicates.extend(bounds)
+            for b in [*tp.bounds, *predicates]:
+                if is_fn_bound(b):
+                    continue
+                name, args = type_head(b)
+                if b in ("AsRef<str>", "Into<Cow<str>>", "Into<String>") and name not in self.traits:
+                    continue
+                if (name == "Into" and name not in self.traits and args and len(args) == 1
+                        and _ir.unwrap_generic(args[0], "Option")):
+                    self.declarations.validate(args[0], tp.span, {p.name for p in tparams}, signature=True)
+                    continue
+                if name == "AsRef" and name not in self.traits and args and len(args) == 1 and slice_elem(args[0]):
+                    self.declarations.validate(args[0], tp.span, {p.name for p in tparams}, signature=True)
+                    continue
+                if (name not in BUILTIN_BOUNDS and name not in self.EXTRA_BUILTIN_BOUNDS
+                        and name not in self.traits):
                     known = ", ".join(f"`{x}`" for x in self.traits)
                     extra = f" or a trait declared here ({known})" if known else ""
                     raise CompileError(
@@ -190,6 +194,38 @@ class CollectMixin:
                         labels=[Label(tp.span, "not found in this scope", True)],
                         note="this compiler knows the built-in bounds `Copy`, `Clone`, `PartialOrd`, `Ord`, `Eq`, `Display` and `Hash`"
                              + extra)
+                if name not in ("Iterator", "IntoIterator") or not args:
+                    self._trait_bindings(name, args or (), tp.span)
+                for arg in args or ():
+                    self.declarations.validate(arg, tp.span, {p.name for p in tparams} | {"Self"},
+                                               signature=True)
+
+    def _trait_bindings(self, name, args, span):
+        params = self.trait_params.get(name, ())
+        if len(params) != len(args):
+            raise CompileError(
+                f"trait `{name}` expects {len(params)} type arguments, found {len(args)}",
+                code="E0107", span=span)
+        return {tp.name: arg for tp, arg in zip(params, args)}
+
+    def _expanded_bounds(self, bounds, owner):
+        """Expand supertraits with their local substitutions, preserving diamond joins."""
+        pending, seen = [(b, frozenset()) for b in bounds], set()
+        while pending:
+            bound, ancestors = pending.pop()
+            name, args = type_head(bound)
+            # Also bound recovery after an earlier error interrupted collection.
+            if bound in seen or name in ancestors:
+                continue
+            seen.add(bound)
+            yield bound
+            params = self.trait_params.get(name, ())
+            if len(params) != len(args or ()):
+                continue
+            env = {tp.name: arg for tp, arg in zip(params, args or ())}
+            env["Self"] = owner
+            pending.extend((self._subst_bound(b, env), ancestors | {name})
+                           for b in self.trait_supertraits.get(name, ()))
 
     def _self_kind(self, ty):
         if ty == "&Self":
@@ -202,6 +238,17 @@ class CollectMixin:
 
     def _collect_traits(self):
         """First pass: trait declarations (so later bounds/impls can refer to them)."""
+        self.trait_params = {}
+        self.impl_trait_args = {}
+        self.trait_assoc_bounds = {}
+        self.marker_impls = {}
+        # The default Error implementation has no required methods,
+        # but its two supertrait obligations still apply.
+        error = "std::error::Error"
+        self.traits[error] = {}
+        self.trait_params[error] = []
+        self.trait_assoc_bounds[error] = {}
+        self.trait_supertraits[error] = ["Debug", "Display"]
         # `Drop` is built in: `trait Drop { fn drop(&mut self); }`
         if "Drop" not in self.traits:
             self.traits["Drop"] = {
@@ -233,6 +280,8 @@ class CollectMixin:
                 continue
             if item.name in self.traits or item.name in BUILTIN_BOUNDS or item.name in self.EXTRA_BUILTIN_BOUNDS:
                 self.dup_error(item.name, item.span)
+            self.trait_params[item.name] = list(item.tparams)
+            self.trait_assoc_bounds[item.name] = item.assoc_bounds
             sig = {}
             for m in item.methods:
                 if m.name in sig:
@@ -245,8 +294,10 @@ class CollectMixin:
                         labels=[Label(m.span, "trait methods here must take `self`, `&self` or `&mut self`", True)])
                 kind = self._self_kind(m.params[0].ty)
                 info = FnInfo(m.name, list(m.params[1:]), m.ret,
-                              self_kind=kind, body=m.body, tparams=[],
-                              target="Self", self_type="Self", span=m.span)
+                              self_kind=kind, body=m.body, tparams=[*item.tparams, *m.tparams],
+                              impl_param_count=len(item.tparams),
+                              target="Self", self_type="Self", span=m.span,
+                              allows=m.allows, module=getattr(item, "_rp_module", ()) or ())
                 sig[m.name] = info
                 if m.body is not None:
                     info.trait_default_of = item.name
@@ -255,19 +306,36 @@ class CollectMixin:
             self.trait_assoc[item.name] = list(getattr(item, "assoc", []) or [])
             self.trait_supertraits[item.name] = list(getattr(item, "supertraits", []) or [])
         for tname, sups in self.trait_supertraits.items():
-            for sup in sups:
+            for bound in sups:
+                sup, args = type_head(bound)
                 if sup not in self.traits and sup not in BUILTIN_BOUNDS and sup not in self.EXTRA_BUILTIN_BOUNDS:
                     raise CompileError(
                         f"cannot find trait `{sup}` in this scope", code="E0405",
                         span=next((it.span for it in self.program.items
                                    if isinstance(it, A.TraitDecl) and it.name == tname), None),
                         labels=[])
+                self._trait_bindings(sup, args or (), next((
+                    it.span for it in self.program.items if isinstance(it, A.TraitDecl) and it.name == tname), None))
+        # Cycles must be detected by declaration, before expanding type
+        # arguments. A: B<Vec<T>> and B: A<Vec<T>> never repeat an application.
+        for name in self.trait_params:
+            seen, todo = set(), list(self.trait_supertraits[name])
+            while todo:
+                head, _ = type_head(todo.pop())
+                if head == name:
+                    self.trait_supertraits.clear()
+                    raise CompileError(f"cycle detected in supertraits of `{name}`", code="E0391",
+                                       span=next(it.span for it in self.program.items
+                                                 if isinstance(it, A.TraitDecl) and it.name == name))
+                if head not in seen:
+                    seen.add(head)
+                    todo.extend(self.trait_supertraits.get(head, ()))
         # Supertrait obligations for concrete impls are checked after all impls
         # are registered (declaration order should not matter).
         self._pending_supertrait_checks = True
 
-    def _collect_use(self, item):
-        module = getattr(item, "_rp_module", ())
+    def _collect_use(self, item, scope=None):
+        module = getattr(item, "_rp_module", ()) if scope is None else scope
         imports = self.module_imports.setdefault(module, {})
         path = tuple(item.path)
         if len(path) >= 2 and path[-1] == "self":
@@ -294,6 +362,7 @@ class CollectMixin:
             raise CompileError(
                 f"unresolved import `{'::'.join(path)}`", code="E0432", span=item.span,
                 labels=[Label(item.span, "no such item in this compiler's mini-std", True)],
+                help=name_hint(path[-1], (p[-1] for p in self.MINI_STD if p[:-1] == path[:-1])),
                 note="available standard library modules: " + ", ".join(
                     sorted("::".join(p) for p in self.MINI_STD if len(p) == 2)))
         local = import_name(item)
@@ -303,10 +372,26 @@ class CollectMixin:
         self.use_decls.append((module, local, path, item.span, list(item.allows or [])))
 
     def collect(self):
-        for item in self.program.items:
-            if isinstance(item, A.TraitDecl):
-                continue
+        # Resolve once per declaration, even for blocks checked repeatedly
+        # during flow analysis. A lexical scope is distinct from its module.
+        for scope, imports in getattr(self.program, "block_imports", {}).items():
+            for item in imports:
+                try:
+                    self._collect_use(item, scope)
+                except CompileError as error:
+                    self.errors.append(error)
+        # Nominal targets and their parameter lists must exist before
+        # collection of any impl, regardless of source or module order.
+        for item in sorted(self.program.items, key=lambda it: isinstance(it, A.ImplBlock)):
             try:
+                if isinstance(item, A.TraitDecl):
+                    self._validate_tparams(item.tparams)
+                    for name, bounds in item.assoc_bounds.items():
+                        self._validate_tparams([*item.tparams, A.TypeParam(f"Self::{name}", bounds, item.span)])
+                    for method in item.methods:
+                        if method.tparams:
+                            self._validate_tparams([*item.tparams, *method.tparams])
+                    continue
                 self._collect_one(item)
             except CompileError as e:
                 self.errors.append(e)
@@ -317,17 +402,78 @@ class CollectMixin:
                 except CompileError as e:
                     self.errors.append(e)
         self._validate_into_iterators()
+        for item in self.program.items:
+            if not hasattr(item, "tparams"):
+                continue
+            try:
+                self._check_header_bounds(item)
+            except CompileError as error:
+                self.errors.append(error)
         if getattr(self, "_pending_supertrait_checks", False):
             self._pending_supertrait_checks = False
             for tname, sups in self.trait_supertraits.items():
                 for target in list(self.trait_impls.get(tname, {}).keys()):
-                    for sup in sups:
-                        if not self.satisfies_bound(target, sup):
-                            self.errors.append(CompileError(
-                                f"the trait bound `{target}: {sup}` is not satisfied",
-                                code="E0277",
-                                labels=[Label(self.trait_impl_spans.get((tname, target)), f"required by the supertrait `{tname}: {sup}`", True)],
-                                note=f"`{tname}` requires `{target}` to implement `{sup}`"))
+                    key = (tname, target)
+                    self_ty, params = self.impl_patterns[key]
+                    span = self.trait_impl_spans[key]
+                    actual = self.impl_trait_args[key]
+                    mapping = self._trait_bindings(tname, actual, span)
+                    mapping["Self"] = self_ty
+                    previous = self.cur_tbounds
+                    self.cur_tbounds = {tp.name: tp.bounds for tp in params}
+                    try:
+                        self.check_tp_bounds(self.trait_params[tname], mapping, span)
+                        for name, bounds in self.trait_assoc_bounds[tname].items():
+                            associated = self.trait_impl_assoc[key][name]
+                            for constraint in bounds:
+                                self.require_bound(associated, self._subst_bound(constraint, mapping), span)
+                        for bound in sups:
+                            sup = self._subst_bound(bound, mapping)
+                            if not self.satisfies_bound(self_ty, sup):
+                                self.errors.append(CompileError(
+                                    f"the trait bound `{self_ty}: {sup}` is not satisfied",
+                                    code="E0277", span=span,
+                                    labels=[Label(span, f"required by the supertrait `{tname}: {sup}`", True)],
+                                    note=f"`{tname}` requires `{self_ty}` to implement `{sup}`"))
+                    except CompileError as exc:
+                        self.errors.append(exc)
+                    finally:
+                        self.cur_tbounds = previous
+
+    def _check_header_bounds(self, item):
+        """Discharge obligations only after all impls, including later ones, are known.
+
+        In particular the type's declaration bounds are obligations of an
+        impl, never extra assumptions the impl can silently inherit.
+        """
+        previous = self.cur_tbounds
+        self.cur_tbounds = {p.name: p.bounds for p in item.tparams}
+        try:
+            if isinstance(item, A.ImplBlock):
+                self.check_type_bounds(item.target, item.args, item.span)
+            for tp in item.tparams:
+                for bound in tp.bounds:
+                    name, args = type_head(bound)
+                    required = self.trait_params.get(name, ())
+                    if not required:
+                        continue
+                    mapping = self._trait_bindings(name, args or (), tp.span)
+                    mapping["Self"] = tp.name
+                    self.check_tp_bounds(required, mapping, tp.span)
+            if isinstance(item, A.FnDecl):
+                for text in [item.ret, *(arg.ty for arg in item.params)]:
+                    if "<" not in text:
+                        continue
+                    try:
+                        ty = _ir.parse_type(text, type_params=self.cur_tbounds)
+                    except ValueError:
+                        continue
+                    for part in _ir.walk(ty):
+                        if isinstance(part, _ir.NamedType) and part.args:
+                            self.check_type_bounds(part.name, [_format_compact(a) for a in part.args],
+                                                   item.span)
+        finally:
+            self.cur_tbounds = previous
 
     def _validate_into_iterators(self):
         # Associated types may point at an Iterator impl declared later.
@@ -368,6 +514,7 @@ class CollectMixin:
                     or item.name in ("Some", "Ok", "Err")):
                 self.dup_error(item.name, item.span)
             self._validate_tparams(item.tparams)
+            self._check_projections(item, item.tparams)
             self.fns[item.name] = FnInfo(
                 item.name, [p for p in item.params], item.ret, body=item.body,
                 tparams=list(item.tparams), span=item.span,
@@ -410,16 +557,14 @@ class CollectMixin:
                 names = [tp.name for tp in decl_tps]
                 own = [tp.name for tp in item.tparams]
                 targs = [base(a) for a in item.args]
-                if own != names or targs != names:
+                if len(own) != len(names) or targs != own:
                     raise CompileError(
                         f"impl of generic type `{item.target}` must be written "
                         f"`impl<{', '.join(names)}> {item.target}<{', '.join(names)}>`",
                         span=item.span,
                         labels=[Label(item.span, "unsupported generic impl form in this compiler", True)])
-                decl_bounds = {tp.name: list(tp.bounds) for tp in decl_tps}
-                impl_tps = [A.TypeParam(tp.name, tp.bounds or decl_bounds.get(tp.name, []),
-                                        tp.span) for tp in item.tparams]
-                self_type = f"{item.target}<{','.join(names)}>"
+                impl_tps = list(item.tparams)
+                self_type = f"{item.target}<{','.join(own)}>"
             else:
                 if item.tparams or item.args:
                     raise CompileError(
@@ -430,6 +575,7 @@ class CollectMixin:
                 self_type = item.target
             for m in item.methods:
                 self._validate_tparams([*impl_tps, *m.tparams])
+                self._check_projections(m, [*impl_tps, *m.tparams])
                 has_self = bool(m.params) and m.params[0].name == "self"
                 if has_self:
                     st = m.params[0].ty
@@ -471,7 +617,14 @@ class CollectMixin:
                 code="E0393", span=item.span,
                 labels=[Label(item.span, "expected exactly one type argument: `From<Src>`", True)])
         src = self.norm_type(targs[0])
-        dst = self.norm_type(target)
+        self._validate_tparams(item.tparams)
+        dst = self.norm_type(f"{target}<{','.join(item.args)}>" if item.args else target)
+        names = {p.name for p in item.tparams}
+        for ty in (src, dst):
+            self.declarations.validate(ty, item.span, names, signature=True)
+        for p in item.tparams:
+            if not any(mentions_typevar(ty, {p.name}) for ty in (src, dst)):
+                raise CompileError(f"unconstrained type parameter `{p.name}`", code="E0207", span=p.span)
         if item.methods and any(m.name != "from" for m in item.methods):
             bad = next(m for m in item.methods if m.name != "from")
             raise CompileError(
@@ -495,7 +648,7 @@ class CollectMixin:
                 "method `from` has an incompatible type for trait `From`",
                 code="E0053", span=m.params[0].span,
                 labels=[Label(m.params[0].span, f"expected `{src}`, found `{pty}`", True)])
-        ret = self.norm_type(m.ret)
+        ret = self.norm_type(subst_type(m.ret, {"Self": dst}))
         if not (compat(dst, ret) and compat(ret, dst)):
             raise CompileError(
                 "mismatched types", code="E0308", span=m.span,
@@ -507,8 +660,8 @@ class CollectMixin:
                 code="E0119", span=item.span,
                 labels=[Label(item.span, "conflicting implementation in this scope", True)])
         info = FnInfo("from", [m.params[0]], dst, self_kind=None,
-                      target=base(dst), body=m.body, tparams=list(item.tparams or []),
-                      self_type=dst, trait_name="From", span=m.span,
+                      target=target, body=m.body, tparams=list(item.tparams or []),
+                      impl_param_count=len(item.tparams), self_type=dst, trait_name="From", span=m.span,
                       allows=list(getattr(m, "allows", []) or []),
                       module=getattr(m, "_rp_module", ()) or ())
         self.from_impls[key] = info
@@ -526,28 +679,47 @@ class CollectMixin:
                 labels=[Label(item.span, "not found in this scope", True)],
                 note="declare it first with `trait " + trait + " { ... }`")
         target = item.target
+        if (len(item.tparams) == 1 and item.tparams[0].name == target
+                and not item.args and not item.methods and not item.assoc
+                and not self.traits[trait] and not self.trait_assoc.get(trait)
+                and not self.trait_params.get(trait) and not item.trait_args):
+            # Blanket implementations of local marker traits have no code to
+            # dispatch. Their constraints must still hold at each use.
+            self._validate_tparams(item.tparams)
+            param = item.tparams[0]
+            if param.outlives:
+                raise CompileError("blanket impl with lifetime restrictions is unsupported", span=item.span)
+            if trait in self.marker_impls or self.trait_impls.get(trait):
+                raise CompileError(f"overlapping implementations of `{trait}`", code="E0119", span=item.span)
+            implied = set(self._expanded_bounds(param.bounds, target))
+            for required in self.trait_supertraits.get(trait, ()):
+                if required not in implied:
+                    raise CompileError(f"missing supertrait bound `{required}`", code="E0277", span=item.span)
+            self.marker_impls[trait] = param
+            return
+        if trait in self.marker_impls:
+            raise CompileError(f"overlapping implementations of `{trait}`", code="E0119", span=item.span)
         if target not in self.structs and target not in self.enums:
             raise CompileError(
                 f"cannot find type `{target}` in this scope", code="E0412", span=item.span)
         decl_tps = (self.struct_tparams.get(target)
                     or self.enum_tparams.get(target) or [])
         impl_tps = list(item.tparams or [])
+        for ty in [*item.args, *item.assoc.values()]:
+            self.declarations.validate(ty, item.span, {tp.name for tp in impl_tps} | {"Self"},
+                                       signature=True)
         if impl_tps:
             self._validate_tparams(impl_tps)
-        if decl_tps or impl_tps:
-            decl_bounds = {tp.name: list(tp.bounds) for tp in decl_tps}
-            impl_tps = [
-                A.TypeParam(tp.name, tp.bounds or decl_bounds.get(tp.name, []), tp.span)
-                for tp in impl_tps
-            ]
-            if item.args:
-                self_type = f"{target}<{','.join(base(a) for a in item.args)}>"
-            elif decl_tps:
-                self_type = f"{target}<{','.join(tp.name for tp in decl_tps)}>"
-            else:
-                self_type = target
-        else:
-            self_type = target
+        self_type = f"{target}<{','.join(item.args)}>" if item.args else target
+        trait_args = [self.norm_type(arg) for arg in item.trait_args]
+        subst = self._trait_bindings(trait, trait_args, item.span)
+        for arg in trait_args:
+            self.declarations.validate(arg, item.span, {tp.name for tp in impl_tps} | {"Self"},
+                                       signature=True)
+        for tp in impl_tps:
+            if not any(mentions_typevar(ty, {tp.name}) for ty in [self_type, *trait_args]):
+                raise CompileError(f"unconstrained type parameter `{tp.name}`", code="E0207", span=tp.span)
+        subst["Self"] = self_type
         if not hasattr(self, "trait_impl_spans"):
             self.trait_impl_spans = {}
         self.trait_impl_spans[(trait, target)] = item.span
@@ -558,7 +730,6 @@ class CollectMixin:
                 code="E0119", span=item.span,
                 labels=[Label(item.span, "conflicting implementation in this scope", True)])
         sig = self.traits[trait]
-        subst = {"Self": self_type}
         expected_assoc = list(self.trait_assoc.get(trait, []))
         raw_assoc = getattr(item, "assoc", {}) or {}
         for aname in raw_assoc:
@@ -581,7 +752,9 @@ class CollectMixin:
         for m in item.methods:
             for p in m.params:
                 p.ty = subst_assoc(p.ty, resolved_assoc)
-            m.ret = subst_assoc(m.ret, resolved_assoc)
+                if p.name != "self":
+                    p.ty = subst_type(p.ty, {"Self": self_type})
+            m.ret = subst_type(subst_assoc(m.ret, resolved_assoc), {"Self": self_type})
         methods = {}
         for m in item.methods:
             if m.name not in sig:
@@ -591,10 +764,36 @@ class CollectMixin:
                     labels=[Label(m.span, f"not a member of trait `{trait}`", True)])
             if m.name in methods:
                 self.dup_error(m.name, m.span)
-            if m.tparams:
-                raise CompileError(
-                    "generic methods are not supported in this compiler", span=m.tparams[0].span)
             tm = sig[m.name]
+            declared = tm.tparams[tm.impl_param_count:]
+            if len(m.tparams) != len(declared):
+                raise CompileError(f"method `{m.name}` has {len(m.tparams)} type parameters "
+                                   f"but its trait declaration has {len(declared)}", code="E0049", span=m.span)
+            self._validate_tparams([*impl_tps, *m.tparams])
+            # Alpha-rename method parameters independently on each method.
+            method_map = dict(subst)
+            method_map.update({tp.name: actual.name for tp, actual in zip(declared, m.tparams)})
+            method_params = []
+            for tp, actual in zip(declared, m.tparams):
+                required = [self._subst_bound(b, method_map) for b in tp.bounds]
+                implied = set(self._expanded_bounds(required, actual.name))
+                for extra in actual.bounds:
+                    if extra not in implied:
+                        raise CompileError("impl has stricter requirements than trait",
+                                           code="E0276", span=actual.span,
+                                           note=f"additional requirement `{actual.name}: {extra}`")
+                equations = [(self._subst_bound(b, method_map), key, subst_type(rhs, method_map))
+                             for b, key, rhs in tp.equalities]
+                predicates = {subst_type(subject, method_map): [self._subst_bound(b, method_map) for b in bs]
+                              for subject, bs in tp.predicates.items()}
+                if (any(eq not in equations for eq in actual.equalities)
+                        or any(b not in predicates.get(subject, ()) for subject, bs in actual.predicates.items()
+                               for b in bs)
+                        or "'static" in actual.outlives and "'static" not in tp.outlives):
+                    raise CompileError("impl has stricter requirements than trait", code="E0276", span=actual.span)
+                method_params.append(A.TypeParam(actual.name, required, actual.span,
+                                                 outlives=tp.outlives, equalities=equations,
+                                                 predicates=predicates, anonymous=tp.anonymous))
             has_self = bool(m.params) and m.params[0].name == "self"
             kind = self._self_kind(m.params[0].ty) if has_self else None
             if kind != tm.self_kind:
@@ -616,22 +815,21 @@ class CollectMixin:
                                   f"expected {len(tm.params)} argument{'s' if len(tm.params) != 1 else ''}, "
                                   f"found {len(rest)}", True)])
             for ip, tp in zip(rest, tm.params):
-                exp = subst_assoc(subst_type(tp.ty, subst), resolved_assoc)
+                exp = subst_type(subst_assoc(tp.ty, resolved_assoc), method_map)
                 if exp != ip.ty:
                     raise CompileError(
                         f"method `{m.name}` has an incompatible type for trait `{trait}`",
                         code="E0053", span=ip.span,
                         labels=[Label(ip.span, f"expected `{exp}`, found `{ip.ty}`", True)])
-            exp_ret = subst_assoc(subst_type(tm.ret, subst), resolved_assoc)
-            if trait in ("Default", "Clone"):
-                m.ret = subst_type(m.ret, subst)
+            exp_ret = subst_type(subst_assoc(tm.ret, resolved_assoc), method_map)
             if exp_ret != m.ret and not (compat(exp_ret, m.ret) and compat(m.ret, exp_ret)):
                 raise CompileError(
                     "mismatched types", code="E0053" if trait in ("Debug", "Display", "Iterator", "IntoIterator", "Clone", "Default") else "E0308", span=m.span,
                     labels=[Label(m.span, f"expected `{exp_ret}`, found `{m.ret}`", True)],
                     note=f"return type of `{m.name}` in `impl {trait} for {target}`")
             methods[m.name] = FnInfo(m.name, rest, m.ret, self_kind=tm.self_kind,
-                                     target=target, body=m.body, tparams=impl_tps,
+                                     target=target, body=m.body, tparams=[*impl_tps, *method_params],
+                                     impl_param_count=len(impl_tps),
                                      self_type=self_type, trait_name=trait, span=m.span,
                                      allows=list(getattr(m, "allows", []) or []),
                                      module=getattr(m, "_rp_module", ()) or ())
@@ -643,10 +841,15 @@ class CollectMixin:
                 f"not all trait items implemented, missing: {names}",
                 code="E0046", span=item.span,
                 labels=[Label(item.span, f"missing {names} in implementation of `{trait}` for `{target}`", True)])
+        if len(item.args) != len(decl_tps):
+            raise CompileError(f"type `{target}` expects {len(decl_tps)} type arguments",
+                               code="E0107", span=item.span)
         for name, tm in sig.items():
             if name not in methods and getattr(tm, "body", None) is not None:
                 methods[name] = tm
+        self.impl_trait_args[(trait, target)] = tuple(trait_args)
         by_type[target] = methods
+        self.impl_patterns[(trait, target)] = (self_type, tuple(impl_tps))
         if resolved_assoc:
             self.trait_impl_assoc[(trait, target)] = dict(resolved_assoc)
         if trait == "Iterator":
@@ -723,6 +926,46 @@ class CollectMixin:
     def satisfies_bound(self, ty, bound):
         if unknown(ty):
             return True
+        if bound.startswith("Into<Option<") and "Into" not in self.traits:
+            dest = type_head(bound)[1][0]
+            inner = _ir.unwrap_generic(dest, "Option")
+            if not inner or type_head(inner)[0] == "Option" or inner == "()":
+                return False
+            return (bound in self.cur_tbounds.get(ty, ()) or self.unify_ty(ty, dest)
+                    or self.unify_ty(ty, inner))
+        if bound in ("Into<Cow<str>>", "Into<String>") and "Into" not in self.traits:
+            return ty in ("String", "str", "&str", "&String", "Cow<str>") or bound in self.cur_tbounds.get(ty, ())
+        if bound.startswith("AsRef<[") and "AsRef" not in self.traits:
+            return self._slice_as_ref(ty, bound)
+        if bound == "AsRef<str>" and "AsRef" not in self.traits:
+            return _ir.strip_all_refs(ty) in ("String", "str", "Cow<str>") or bound in self.cur_tbounds.get(ty, ())
+        if bound in ("Iterator", "IntoIterator") and ty not in self.cur_tbounds:
+            try:
+                self._required_item(ty, bound, None)
+            except CompileError:
+                return False
+            return True
+        if bound.startswith(("Iterator<", "IntoIterator<")):
+            name, args = type_head(bound)
+            try:
+                actual = self._required_item(ty, name, None)
+            except CompileError:
+                return False
+            return self._same_item(actual, args[0])
+        if bound in self.marker_impls and bound not in self.cur_tbounds.get(ty, ()):
+            param = self.marker_impls[bound]
+            active = self.__dict__.setdefault("_active_trait_goals", set())
+            goal = (ty, bound)
+            if goal in active or len(active) >= 64:
+                return False
+            active.add(goal)
+            try:
+                self.check_tp_bounds([param], {param.name: ty}, None)
+                return True
+            except CompileError:
+                return False
+            finally:
+                active.remove(goal)
         if bound in STRUCTURAL:
             if supports(ty, bound, self.struct_derives, self.enum_derives, self.cur_tbounds, self.trait_impls):
                 return True
@@ -732,17 +975,15 @@ class CollectMixin:
             bs = self.cur_tbounds[ty]
             if bound in bs:
                 return True
-            if any(self._trait_implies(b, bound) for b in bs if b in self.traits):
-                return True
-            return False
+            return bound in self._expanded_bounds(bs, ty)
         if bound == "Default":
             try:
                 default_for(self, ty, None)
                 return True
             except CompileError:
                 return False
-        if bound in self.traits:
-            return base(ty) in self.trait_impls.get(bound, {})
+        if type_head(bound)[0] in self.traits:
+            return self._satisfies_impl_bound(ty, bound)
         if is_fn_bound(bound):
             bf = fn_type_parts(fn_bound_type(bound))
             af = fn_type_parts(ty) if ty.startswith("fn(") else None
@@ -755,19 +996,81 @@ class CollectMixin:
                     and compat(br, ar))
         return False
 
+    def _slice_as_ref(self, ty, bound):
+        """Borrowed slice conversion preserves its element type through AsRef."""
+        expected = slice_elem(type_head(bound)[1][0])
+        inner = _ir.strip_all_refs(ty)
+        if inner in self.cur_tbounds:
+            return any(self.unify_ty(b, bound) for b in self.cur_tbounds[inner] if b.startswith("AsRef<["))
+        array = array_parts(inner)
+        actual = slice_elem(inner) or _ir.unwrap_generic(inner, "Vec") or (array[0] if array else None)
+        if inner in ("str", "String"):
+            actual = "u8"
+        return bool(actual and expected and self.unify_ty(expected, actual))
+
+    def _satisfies_impl_bound(self, ty, bound):
+        # Method lookup has already adjusted the receiver. A by-value generic
+        # parameter keeps its exact reference type for trait obligations.
+        if _ir.is_ref(ty):
+            return False
+        head, _ = type_head(ty)
+        trait, _ = type_head(bound)
+        if head not in self.trait_impls.get(trait, {}):
+            return False
+        match = self._trait_resolver().match_impl(bound, ty)
+        if match is None:
+            return False
+        rec, env = match
+        # Recursive conditional implementations must not prove themselves.
+        active = self.__dict__.setdefault("_active_trait_goals", set())
+        goal = (ty, bound)
+        if goal in active or len(active) >= 64:
+            return False
+        active.add(goal)
+        try:
+            for tp in rec.tparams:
+                if tp.name not in env:
+                    continue
+                if not all(self.satisfies_bound(env[tp.name], self._subst_bound(b, env)) for b in tp.bounds):
+                    return False
+                try:
+                    self._check_equalities(tp, env, None)
+                    self._check_predicates(tp, rec.tparams, env, None)
+                except CompileError:
+                    return False
+            return True
+        finally:
+            active.remove(goal)
+
+    def _required_item(self, ty, trait, span):
+        if trait == "Iterator":
+            if not (self._bound_item(ty, iterator=True) or self._unwrap_iter_elem(ty)
+                    or type_head(ty)[0] in self.iter_items
+                    or (_ir.is_mut_ref(ty) and self._unwrap_iter_elem(base(ty)))):
+                raise CompileError(f"`{ty}` is not an iterator", code="E0277", span=span)
+        return self._into_item(ty, span)
+
+    def _same_item(self, actual, expected):
+        return ((actual, expected) in (("str", "&str"), ("&str", "str"))
+                or self.unify_ty(actual, expected))
+
     def check_tp_bounds(self, tparams, tmap, span):
         """Enforce `T: Bound` for each type parameter bound by `tmap`."""
         for tp in tparams:
             if tp.name not in tmap:
                 continue
             ty = tmap[tp.name]
+            self._check_equalities(tp, tmap, span)
+            self._check_predicates(tp, tparams, tmap, span)
             for b in tp.bounds:
                 b = self._subst_bound(b, tmap)
+                if unknown(b):
+                    continue  # rechecked after inference in _finish_generic_calls
                 if not self.satisfies_bound(ty, b):
                     raise CompileError(
-                        f"the trait bound `{base(ty)}: {b}` is not satisfied",
+                        f"the trait bound `{ty}: {b}` is not satisfied",
                         code="E0277", span=span,
-                        labels=[Label(span, f"`{base(ty)}` does not implement `{b}` in this compiler", True)],
+                        labels=[Label(span, f"`{ty}` does not implement `{b}` in this compiler", True)],
                         note=f"required by type parameter `{tp.name}: {b}`")
 
     def _subst_bound(self, b, tmap):
@@ -779,14 +1082,18 @@ class CollectMixin:
                 ret = subst_type(ret, tmap)
                 head = b[:b.index("(")]
                 return head + "(" + ",".join(args) + ")->" + ret
-        return b
+        return subst_type(b, tmap) if "<" in b else b
 
     def check_type_bounds(self, name, args, span):
         tps = self.struct_tparams.get(name) or self.enum_tparams.get(name) or []
         if not tps or not args or len(tps) != len(args):
             return
+        env = {tp.name: a for tp, a in zip(tps, args)}
         for tp, a in zip(tps, args):
+            self._check_equalities(tp, env, span)
+            self._check_predicates(tp, tps, env, span)
             for b in tp.bounds:
+                b = self._subst_bound(b, env)
                 if not self.satisfies_bound(a, b):
                     raise CompileError(
                         f"the trait bound `{base(a)}: {b}` is not satisfied",

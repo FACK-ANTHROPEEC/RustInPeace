@@ -27,8 +27,8 @@ def default_for(checker, ty, span, *, params=(), active=()):
     if ty in params:
         return Default("parameter", ty)
     head, args = type_head(ty)
-    if is_numeric(ty) or head in ("()", "char", "bool", "String", "Vec", "Option",
-                                  "HashMap", "BTreeMap", "HashSet"):
+    if is_numeric(ty) or head in ("()", "char", "bool", "String", "Vec", "VecDeque", "Option",
+                                  "HashMap", "BTreeMap", "HashSet", "PathBuf"):
         return Default("builtin", head)
     if is_ref(ty):
         inner = strip_ref_once(ty)
@@ -90,7 +90,10 @@ def check_default_call(checker, owner, e, hint):
     else:
         n = checker.declarations.arity.get(owner, 0)
         args = checker._constructor_args(owner, callee.owner_args, n, e.span, hint)
-        if any(not arg or unknown(arg) for arg in args):
+        if owner in ("Vec", "VecDeque", "HashMap", "BTreeMap", "HashSet"):
+            # The default is empty and places no bound on its elements.
+            args = [arg or checker.fresh_infer() for arg in args]
+        elif any(not arg or unknown(arg) for arg in args):
             raise CompileError("type annotations needed", code="E0282", span=e.span)
         ty = owner + ("<" + ",".join(args) + ">" if args else "")
     try:

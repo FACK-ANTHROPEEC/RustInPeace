@@ -12,8 +12,8 @@ from .checker_types import Borrow, _format_compact
 from .types import RefType, parse_type
 from .flow import FlowState, LoopFrame
 from .checker_loans import LoanMixin
-from .places import Place, names_in, overlaps, place_of
-from .types import is_ref, is_mut_ref
+from .places import JumpTargets, Place, names_in, overlaps, place_of
+from .types import is_ref, is_mut_ref, strip_ref_once
 from .checker_types import array_parts, base, is_tuple, type_head
 
 
@@ -123,7 +123,7 @@ class BorrowMixin(LoanMixin):
         active = self.active_borrows(name, path=path)
         if not active:
             return
-        mut_borrow = next((b for b in active if b.kind == "mut"), None)
+        mut_borrow = next((b for b in active if b.kind in ("mut", "reserved")), None)
         if mut_borrow is not None:
             raise CompileError(
                 f"cannot borrow `{name}` as mutable more than once at a time",
@@ -237,6 +237,10 @@ class BorrowMixin(LoanMixin):
         else:
             var.moved = True
             var.moved_at = e.span
+            # The moved expression retains the guard's provenance. Its
+            # former binding no longer has a destructor to run.
+            self.borrows = [b for b in self.borrows
+                            if not (b.until_drop and b.holder_id == id(var))]
         e.moved_out = True
 
     def _check_projected_move(self, node, place, var):
@@ -286,7 +290,13 @@ class BorrowMixin(LoanMixin):
     def _add_loan(self, name, var, kind, span, holder, path, through_ref):
         depth = (getattr(self, "borrow_target_depth", None) if holder else None) or len(self.scopes)
         self._record_capture(Place(name, path), kind)
-        loan = Borrow(name, kind, depth, span, holder, id(var), path, through_ref=through_ref)
+        # A later same-scope shadow can remove this owner from lookup.
+        # Preserve its storage lifetime even as the holder moves elsewhere.
+        indirect = ((is_ref(var.type) and (through_ref or path))
+                    or (name == "self" and self.fn_info.self_kind in ("ref", "mut")))
+        owner_depth = 0 if indirect else self._binding_depth(name, var)
+        loan = Borrow(name, kind, depth, span, holder, id(var), path,
+                      through_ref=through_ref, owner_depth=owner_depth)
         self.borrows.append(loan)
         return loan
 
@@ -312,23 +322,35 @@ class BorrowMixin(LoanMixin):
             var.declaration.address_taken = True
         return self._add_loan(name, var, "mut", span, holder, path, through_ref)
 
-    @staticmethod
-    def check_index_mutability(place, *, assign=False):
+    def check_projection_mutability(self, place, *, assign=False):
+        """A mutable reference behind a shared dereference stays read-only."""
         direct = place
-        while isinstance(place, (A.Field, A.Index)):
+        while isinstance(place, (A.Field, A.Index)) or (isinstance(place, A.Unary) and place.op == "*"):
             if getattr(place, "map_index", False):
                 assign = assign and direct is place
                 action = "assign to" if assign else "mutably borrow"
                 raise CompileError(f"cannot {action} data in a map index",
                                    code="E0594" if assign else "E0596", span=place.span,
                                    help="use `get_mut`, `entry`, or `insert` to modify a map")
-            place = place.recv
+            deref = isinstance(place, A.Unary)
+            place = place.expr if deref else place.recv
+            # A field/index can autoderef several layers. An explicit '*'
+            # traverses exactly one, even when the result is a reference.
+            ty = getattr(place, "ty", "")
+            while is_ref(ty):
+                if not is_mut_ref(ty):
+                    root = place_of(place)
+                    self._shared_ref_mut_error(root.display if root else "value", direct.span,
+                                               code="E0594" if assign else "E0596")
+                if deref:
+                    break
+                ty = strip_ref_once(ty)
 
     def require_mut_borrow(self, recv):
         """Implicit `&mut` borrow for a mutating method call (temporary)."""
         if self.unsafe_depth:
             return
-        self.check_index_mutability(recv)
+        self.check_projection_mutability(recv)
         recv_ty = getattr(recv, "ty", "") or ""
         place = place_of(recv)
         if is_ref(recv_ty) and not is_mut_ref(recv_ty):
@@ -346,12 +368,20 @@ class BorrowMixin(LoanMixin):
         self._record_capture(place, "mut", recv)
         self._check_mut_borrow_conflicts(place.root, recv.span, place.path)
 
-    def check_assign_borrow(self, name, span, path=()):
+    def check_assign_borrow(self, name, span, path=(), *, rebind=False):
         """Reject assigning to `name` while any borrow of it is still active (E0506)."""
         if self.unsafe_depth:
             return
         self._record_capture(Place(name, path), "mut")
         active = self.active_borrows(name, path=path)
+        if rebind and active and (path or is_ref(self.lookup(name).type)):
+            # Replacing a pointer cannot invalidate a reborrow of its old
+            # referent. The child's loans on that referent remain in force.
+            # For projected fields distinguish &obj.view from &obj.view[..].
+            def indirect(b):
+                return b.through_ref and (not path or b.path == (*path, "[_]"))
+            self.borrows = [b for b in self.borrows if not (indirect(b) and b in active)]
+            active = [b for b in active if not indirect(b)]
         if active:
             b = active[0]
             raise CompileError(
@@ -386,10 +416,15 @@ class BorrowMixin(LoanMixin):
 
     def _retain_live(self, live):
         self.borrows = [loan for loan in self.borrows
-                        if (loan.holder is None or loan.holder in live
+                        if (loan.until_drop or loan.holder is None or loan.holder in live or loan.holder_id in live
                             or loan.holder == self.borrow_target)]
 
-    def _loop_two_passes(self, pass_fn, entry=None, *, kind="while", hint=None):
+    def _jump_targets(self):
+        if not self.loop_stack:
+            return JumpTargets(set(), set())
+        return self.loop_stack[-1].live_targets(self.lookup)
+
+    def _loop_two_passes(self, pass_fn, entry=None, *, kind="while", hint=None, targets=None):
         """Join loop entry and reachable back edges until ownership facts stabilize.
 
         Most loops need just one pass. Rechecking a move on the back edge
@@ -397,7 +432,10 @@ class BorrowMixin(LoanMixin):
         """
         if entry is None:
             entry = self.snapshot_moved()
-        frame = LoopFrame(kind, entry, hint, depth=len(self.scopes) + 1)
+        frame = LoopFrame(kind, entry, hint, depth=len(self.scopes) + 1, targets=targets)
+        if targets is not None:
+            frame.outer_ids = {n: id(var) for n in targets.head | targets.exit
+                               if isinstance(n, str) and (var := self.lookup(n)) is not None}
         if not hasattr(self, "loop_stack"):
             self.loop_stack = []
         self.loop_stack.append(frame)
@@ -408,6 +446,8 @@ class BorrowMixin(LoanMixin):
                 frame.backedges.clear()
                 if kind == "for":
                     frame.exits.append(head)
+                if targets is not None:
+                    self.live_after = targets.head
                 result = pass_fn()
                 if kind == "while" and not frame.exits:
                     frame.exits.append(entry)
@@ -423,6 +463,8 @@ class BorrowMixin(LoanMixin):
                 head = next_head
                 self.loop_second_pass = True
         finally:
+            if targets is not None:
+                self.live_after = targets.exit
             self.loop_second_pass = previous_pass
             self.loop_stack.pop()
         after = entry.join(*frame.exits)

@@ -1,0 +1,10 @@
+[package]
+name = "display-readings"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+levels.workspace = true
+
+[features]
+signed = ["levels/signed"]

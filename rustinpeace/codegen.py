@@ -16,7 +16,7 @@ from .checker import (
 )
 from .checker_types import slice_elem, subst_type
 from .diagnostics import CompileError
-from .const_eval import ConstRecord
+from .const_eval import ConstRecord, ConstSome
 from .comparison import PREDICATES, VARIANTS
 from .drop_glue import DropGlue
 from .places import place_of
@@ -76,8 +76,11 @@ def _boxed_ref(ty):
     if not ty or not is_mut_ref(ty):
         return False
     inner = base(ty)
-    return (is_scalar_mut_ref(ty) or _is_mut_mut_ref(ty) or is_tuple(inner)
-            or type_head(inner)[0] in ("String", "Option", "Result"))
+    # String literals are represented as `str` in inferred containers.
+    # Replacing a borrowed string (or any reference) must update the
+    # containing slot rather than trying to mutate the referent.
+    return (is_scalar_mut_ref(ty) or is_ref(inner) or is_tuple(inner)
+            or type_head(inner)[0] in ("str", "String", "Option", "Result"))
 
 
 @dataclass
@@ -150,7 +153,8 @@ class CodeGen:
         self._closure_bases = []    # scope depth where each active closure starts
         self._closure_caps = []     # captured outer python names for each active closure
         self.loop_targets = []      # result of break expressions in each enclosing loop
-        self.drops = DropGlue(program)
+        self.drops = DropGlue(program, hir)
+        self.temporary_scopes = []
         self.has_main = False
         if hir is not None:
             self.copy_types = set(hir.copy_types)
@@ -205,7 +209,9 @@ class CodeGen:
             return True
         ap = array_parts(t)
         if ap is not None:
-            return self.needs_cp(ap[0])
+            # Python represents fixed arrays by mutable lists. Even arrays
+            # of primitive Copy values need independent storage on transfer.
+            return True
         if is_tuple(t):
             return any(self.needs_cp(x) for x in tuple_elems(t))
         opt_inner = unwrap_generic(t, "Option")
@@ -221,6 +227,12 @@ class CodeGen:
 
     def gen_typed_value(self, e, ty=None):
         code = self.gen_expr(e) if getattr(e, "coerce_shared", False) else self._raw_expr(e)
+        # Literals already allocate new outer storage. Their elements have
+        # been transferred individually, including nested arrays.
+        if isinstance(e, (A.ArrayLit, A.TupleLit, A.ByteStrLit)):
+            return code
+        if isinstance(e, A.Ident) and e.name in self.consts and not any(e.name in s for s in self.scopes):
+            return code
         if self.needs_cp(ty or getattr(e, "ty", "")):
             return f"_rp_cp({code})"
         return code
@@ -259,15 +271,12 @@ class CodeGen:
         cur = self.scopes[-1]
         if name in cur and not shadow:
             return cur[name]
-        py = sanitize(name)
-        used = self._globals.copy()
-        for group in self.drop_scopes:
-            used.update(group)
-        for s in self.scopes:
-            used.update(s.allocated)
-        base_name = py
+        # Probe the live scopes directly. Copying the entire set of global
+        # symbols per local makes lowering many small functions quadratic.
+        base_name = py = sanitize(name)
         n = 1
-        while py in used:
+        while (py in self._globals or any(py in group for group in self.drop_scopes)
+               or any(py in s.allocated for s in self.scopes)):
             py = f"{base_name}_{n}"
             n += 1
         cur[name] = py
@@ -308,6 +317,9 @@ class CodeGen:
         self._populate_glob_variants()
         # Associated functions can call methods declared in a later impl.
         for item in self.program.items:
+            if isinstance(item, A.ImplBlock) and item.trait_name == "From" and item.methods:
+                src, dst = base(item.methods[0].params[0].ty), base(item.methods[0].ret)
+                self.from_conv_py[src, dst] = self._global(f"_rp_from_{sanitize(src)}_{sanitize(dst)}")
             if not isinstance(item, A.ImplBlock) or item.trait_name:
                 continue
             cls = self.struct_py.get(item.target) or self.enum_py.get(item.target)
@@ -396,6 +408,21 @@ class CodeGen:
             # BTreeMap uses a dictionary for storage and Rust order for views.
             self.emit("__hash__ = _rp_record_hash")
 
+    def _debug_fields(self, item, types):
+        # Runtime values lose the f32/f64 distinction and integer widths.
+        # Encode generic slots by position so each instantiation can reuse
+        # the same class, even for nested fields such as Option<Vec<T>>.
+        params = {p.name: i for i, p in enumerate(item.tparams or ())}
+
+        def encode(ty):
+            if isinstance(ty, tuple):
+                return tuple(encode(t) for t in ty)
+            return params.get(ty, ty)
+
+        layout = tuple(encode(self._debug_type(ty)) for ty in types)
+        if layout:
+            self.emit(f"_rp_debug_types = {layout!r}")
+
     def gen_struct(self, item):
         cls = self.struct_py[item.name] = self._global(sanitize(item.name))
         fields = [(f, self.field_name(f)) for f, _ in item.fields]
@@ -406,6 +433,7 @@ class CodeGen:
         labels = None if item.tuple else tuple(f for f, _ in fields)
         display = getattr(item, "_rp_orig_name", item.name)
         self.emit(f"_rp_shape = ({display!r}, {labels!r})")
+        self._debug_fields(item, (ty for _, ty in item.fields))
         self._derive_keys(item, 0)
         if getattr(item, "reverse_order", False):
             self.emit("_rp_reverse_order = True")
@@ -470,7 +498,10 @@ class CodeGen:
         self.ind += 1
         if "Copy" in (getattr(item, "derives", []) or []):
             self.emit("_rp_copy = True")
-        self.emit("__slots__ = ()")
+        # All variants share a layout so assigning through an aggregate
+        # reference can change the discriminant without losing aliases.
+        width = max((len(fields or ()) for _, fields in item.variants), default=0)
+        self.emit(f"__slots__ = {tuple(f'f{i}' for i in range(width))!r}")
         self.emit("def __repr__(self):")
         self.ind += 1
         self.emit("return self.__class__.__name__")
@@ -483,16 +514,15 @@ class CodeGen:
             self.emit("")
             self.emit(f"class {vcls}({cls}):")
             self.ind += 1
+            self.emit("__slots__ = ()")
+            self.emit(f"_rp_variant_fields = {tuple(f'f{i}' for i in range(n))!r}")
             self.emit(f"_rp_shape = ({vname!r}, {item.variant_fields.get(vname)!r})")
+            self._debug_fields(item, fts or ())
             self._derive_keys(item, rank)
             if not fts:
                 number = rank - 1 if item.name == getattr(self.program, "ordering_type", None) else rank
                 self.emit(f"_rp_discriminant = {number}")
             if n:
-                slots = ", ".join(f'"f{i}"' for i in range(n))
-                if n == 1:
-                    slots += ","
-                self.emit(f"__slots__ = ({slots})")
                 params = ", ".join(f"f{i}" for i in range(n))
                 self.emit(f"def __init__(self, {params}):")
                 self.ind += 1
@@ -513,7 +543,6 @@ class CodeGen:
                 self.emit(f"return {left!r} + {body} + {right!r}")
                 self.ind -= 1
             else:
-                self.emit("__slots__ = ()")
                 self.emit("def __repr__(self):")
                 self.ind += 1
                 self.emit(f"return {vname!r}")
@@ -553,8 +582,7 @@ class CodeGen:
             m = item.methods[0]
             src = base(m.params[0].ty)
             dst = base(m.ret)
-            pyfn = f"_rp_from_{sanitize(src)}_{sanitize(dst)}"
-            self.from_conv_py[(src, dst)] = pyfn
+            pyfn = self.from_conv_py[src, dst]
             self.gen_fn(m, name_override=pyfn)
             self.emit("")
             return
@@ -649,14 +677,15 @@ class CodeGen:
         if self.needs_drop(ty):
             self.drop_scopes[-1][storage] = ty
 
-    def _finish_scope(self, start, owners):
+    def _finish_scope(self, start, owners, locals_=None):
         """Protect just the blocks which own destructible values.
 
         A moved or not-yet-initialized slot is None. Python finally takes care
         of every exit, including ?, unwinding a panic and leaving a loop.
         Parameters and pattern bindings already exist when the body starts.
         """
-        locals_ = self.drop_scopes[-1]
+        if locals_ is None:
+            locals_ = self.drop_scopes[-1]
         owned = [(name, ty) for name, ty in owners if self.needs_drop(ty)]
         if not locals_ and not owned:
             if len(self.lines) == start:
@@ -679,23 +708,54 @@ class CodeGen:
             self.emit(self.drops.call(ty, place))
         self.ind -= 1
 
+    @contextmanager
+    def _temporaries(self):
+        """Borrowed temporary receivers live through the entire statement."""
+        start = len(self.lines)
+        self.temporary_scopes.append({})
+        try:
+            yield
+        finally:
+            slots = self.temporary_scopes.pop()
+            if slots:
+                self._finish_scope(start, (), slots)
+
+    def _borrow_temporary(self, node):
+        value = self.gen_expr(node)
+        # A field, index or dereference projects an existing owner. Only
+        # register the base expression, never a second copy of its member.
+        if (self.temporary_scopes and not isinstance(node, (A.Ident, A.Field, A.Index, A.Unary))
+                and self.needs_drop(getattr(node, "ty", ""))):
+            value = self.save_value(value, "temporary")
+            self.temporary_scopes[-1][value] = node.ty
+        return value
+
+    def _condition(self, expr):
+        # A plain boolean condition drops its temporary receivers before
+        # entering either branch. An if-let scrutinee lives into its arm.
+        with self._temporaries():
+            cond = self.gen_expr(expr)
+            return self.save_value(cond, "cond") if self.temporary_scopes[-1] else cond
+
     def gen_block(self, block, tail_mode="void", *, target=None, owners=()):
         self.push_scope()
         self.drop_scopes.append({})
         start = len(self.lines)
         try:
             for stmt in block.stmts:
-                self.gen_stmt(stmt)
+                with self._temporaries():
+                    self.gen_stmt(stmt)
             expr = block.tail
-            if isinstance(expr, (A.Break, A.Continue, A.Return)):
-                self.gen_stmt(expr)
-            elif expr is not None:
-                if target is not None:
-                    self.emit(f"{target} = {self.gen_typed_value(expr)}")
-                elif tail_mode == "return" and self.ret_stack[-1] != "()":
-                    self.emit(f"return {self.gen_typed_value(expr)}")
-                else:
-                    self.gen_expr_stmt(expr)
+            if expr is not None:
+                with self._temporaries():
+                    if isinstance(expr, (A.Break, A.Continue, A.Return)):
+                        self.gen_stmt(expr)
+                    elif target is not None:
+                        self.emit(f"{target} = {self.gen_typed_value(expr)}")
+                    elif tail_mode == "return" and self.ret_stack[-1] != "()":
+                        self.emit(f"return {self.gen_typed_value(expr)}")
+                    else:
+                        self.gen_expr_stmt(expr)
             self._finish_scope(start, owners)
         finally:
             self.drop_scopes.pop()
@@ -785,7 +845,7 @@ class CodeGen:
     def gen_while(self, s):
         self.emit("while True:")
         self.ind += 1
-        cond = self.gen_expr(s.cond)
+        cond = self._condition(s.cond)
         self.emit(f"if not ({cond}):")
         self.ind += 1
         self.emit("break")
@@ -799,7 +859,7 @@ class CodeGen:
         self.push_scope()
         self.emit("while True:")
         self.ind += 1
-        with self._pattern_source(s.value) as (tmp, ref):
+        with self._temporaries(), self._pattern_source(s.value) as (tmp, ref):
             cond, binds = self.gen_pattern(s.pattern, tmp, ref)
             self.emit(f"if not ({cond}):")
             self.emit("    break")
@@ -864,6 +924,9 @@ class CodeGen:
         elif isinstance(place, A.Unary) and place.op == "*":
             if not _boxed_ref(getattr(place.expr, "ty", "")):
                 dest = self.gen_expr(place.expr)
+                if self.needs_drop(ty):
+                    dest = self.save_value(dest, "dest")
+                    self.emit(self.drops.call(ty, dest))
                 self.emit(f"_rp_assign_referent({dest}, {rhs})")
                 return
             ref = self._raw_expr(place.expr)
@@ -951,19 +1014,24 @@ class CodeGen:
             elif it_head == "HashSet":
                 rng = f"_rp_iter({rng})"
             elif it_head in ("Option", "Result"):
-                if _boxed_ref(s.elem_ty):
+                if is_mut_ref(it_ty) and _boxed_ref(s.elem_ty):
                     rng = f"_rp_value_view({rng}, True, False)"
-                rng = f"_rp_into_iter({rng})"
-            elif _boxed_ref(s.elem_ty) and it_head != "Iter":
+                params = type_head(base(it_ty))[1]
+                err = params[1] if it_head == "Result" and not is_ref(it_ty) else None
+                rng = (f"_rp_into_iter({rng}, {self.drops.callback(s.elem_ty)}, "
+                       f"{self.drops.callback(err)})")
+            elif (is_mut_ref(it_ty) and _boxed_ref(s.elem_ty)
+                  and not self.drops.iterator(base(it_ty)) and it_head not in self.drops.custom_iters):
                 rng = f"_rp_iter_mut({rng})"
         elem_ty = getattr(s, "elem_ty", "")
-        source = it.recv if isinstance(it, A.MethodCall) and it.name == "into_iter" else it
-        source_ty = getattr(source, "ty", "")
-        # A by-value array or Vec iterator owns its unvisited tail. Never
-        # drain a lazy adapter: doing so could run user code after a break.
-        cleanup = self.needs_drop(elem_ty) and (
-            array_parts(source_ty) is not None or type_head(source_ty)[0] == "Vec")
+        source_ty = getattr(it, "ty", "")
+        cleanup = self.needs_drop(source_ty) and not isinstance(it, A.Range)
         if cleanup:
+            if array_parts(source_ty) is not None or it_head in ("Vec", "VecDeque", "HashSet",
+                                                               "HashMap", "BTreeMap"):
+                rng = f"_RpListIter({rng}, {self.drops.callback(elem_ty)})"
+            elif it_head in self.drops.custom_iters:
+                rng = f"_RpOwnedCursor({rng}, {self.drops.function(source_ty)})"
             rng = self.save_value(f"iter({rng})", "iter")
             self.emit("try:")
             self.ind += 1
@@ -977,9 +1045,7 @@ class CodeGen:
                 self.scopes[-1].refs.add(target)
             owners = [(target, elem_ty)]
         else:
-            _, binds = self.gen_pattern(s.pat, target)
-            self._bind_pattern(binds)
-            owners = self._commit_pattern(binds)
+            owners = self._bind_owned_pattern(s.pat, target, elem_ty)
         self.loop_targets.append(None)
         self.gen_block(s.body, owners=owners)
         self.loop_targets.pop()
@@ -987,9 +1053,7 @@ class CodeGen:
         if cleanup:
             self.ind -= 1
             self.emit("finally:")
-            remaining = self.fresh("remaining")
-            self.emit(f"    for {remaining} in {rng}:")
-            self.emit("        " + self.drops.call(elem_ty, remaining))
+            self.emit(f"    _rp_drop_iter({rng})")
         self.pop_scope()
 
     def py_target(self, pat, declare=False):
@@ -1025,7 +1089,7 @@ class CodeGen:
                 self.ind -= 1
                 self._gen_else_into(e.els, target)
         else:
-            cond = self.gen_expr(e.cond)
+            cond = self._condition(e.cond)
             self.emit(f"if {cond}:")
             self.ind += 1
             self.gen_block(e.then, target=target)
@@ -1059,7 +1123,7 @@ class CodeGen:
                     try:
                         self._bind_pattern(binds)
                         if arm.guard is not None:
-                            guard = self.gen_expr(arm.guard)
+                            guard = self._condition(arm.guard)
                             self.emit(f"if {guard}:")
                             self.ind += 1
                         self.emit(f"{matched} = True")
@@ -1079,11 +1143,22 @@ class CodeGen:
     def _pattern_source(self, expr, *, binding=False):
         """Evaluate once. Temporary scrutinees own all unmatched fields."""
         ty = getattr(expr, "ty", "")
-        owned = self.needs_drop(ty)
+        # Dereferencing a loan never makes its referent a new temporary,
+        # even when the loan came from a method call. Aggregate references
+        # are the objects themselves, so field projections must use the
+        # original object rather than a one-element box or a copy.
+        deref = (isinstance(expr, A.Unary) and expr.op == "*"
+                 and is_ref(getattr(expr.expr, "ty", "")))
+        owned = not deref and self.needs_drop(ty)
         ref = ""
         temporary = owned and place_of(expr) is None
-        if _boxed_ref(ty):
+        if getattr(expr, "pattern_reference_slot", False):
+            ref = self.save_value(self._place_ref(expr), "ref")
+        elif _boxed_ref(ty):
             ref = self.save_value(self._raw_expr(expr), "ref")
+        elif deref:
+            if _boxed_ref(expr.expr.ty):
+                ref = self.save_value(self._raw_expr(expr.expr), "ref")
         elif temporary:
             ref = self.save_value(f"[{self.gen_expr(expr)}]", "scrutinee")
             if binding and getattr(expr, "pattern_borrow", False):
@@ -1114,6 +1189,16 @@ class CodeGen:
             self.emit(f"{name} = {value}")
             b.storage = self.lookup(b.node.name)
 
+    def _bind_owned_pattern(self, pattern, value, ty):
+        """A loop item or closure argument still owns its wildcard fields."""
+        slot = self.save_value(f"[{value}]", "item") if self.needs_drop(ty) else ""
+        _, binds = self._child_pattern(pattern, value, slot)
+        self._bind_pattern(binds)
+        owners = self._commit_pattern(binds)
+        if slot:
+            owners.insert(0, (f"{slot}[0]", ty))
+        return owners
+
     def _commit_pattern(self, binds):
         """Transfer ownership only after the guard succeeds."""
         owners = []
@@ -1132,7 +1217,7 @@ class CodeGen:
     def _child_pattern(self, pat, value, source):
         # Matching Some(&mut T) binds the pointer stored in the payload.
         # Matching &mut Some(T) binds the address of the payload slot.
-        if _boxed_ref(getattr(pat, "matched_ty", "")):
+        if _boxed_ref(getattr(pat, "matched_ty", "")) and not getattr(pat, "borrow_mode", ""):
             return self.gen_pattern(pat, f"{value}[0]", value)
         return self.gen_pattern(pat, value, source)
 
@@ -1153,6 +1238,27 @@ class CodeGen:
         if isinstance(pat, A.PatAt):
             cond, binds = self.gen_pattern(pat.sub, tmp, ref)
             return cond, [_Binding(pat, tmp, ref)] + binds
+        if isinstance(pat, A.PatSlice):
+            layout = self.hir.slice_patterns[id(pat)] if self.hir else pat.layout
+            op = ">=" if layout.has_rest else "=="
+            conds, binds = [f"len({tmp}) {op} {layout.minimum}"], []
+            for sub, index in zip(pat.items, layout.projections()):
+                if isinstance(sub, A.PatWild):
+                    continue
+                if index is None:
+                    start, end = layout.prefix, f"len({tmp}) - {layout.suffix}"
+                    value = f"_RpSlice({tmp}, {start}, {end})"
+                    if not getattr(sub, "borrow_mode", ""):
+                        value = f"list({value})"
+                    source = f"_RpRangeRef({tmp}, {start}, {end})"
+                else:
+                    value = f"{tmp}[{index}]"
+                    source = f"_RpMapRef({tmp}, {index})"
+                test, children = self._child_pattern(sub, value, source)
+                if test != "True":
+                    conds.append(test)
+                binds.extend(children)
+            return " and ".join(conds), binds
         if isinstance(pat, A.PatTuple):
             conds, binds = [], []
             for i, sub in enumerate(pat.items):
@@ -1173,6 +1279,11 @@ class CodeGen:
                     if alt.source and binding.source and alt.source != binding.source:
                         binding.source = f"({alt.source} if {test} else {binding.source})"
             return cond, binds
+        if isinstance(pat, A.PatRange):
+            left = f"{self._lit(pat.start)} <= " if pat.start else ""
+            op = "<=" if pat.inclusive else "<"
+            right = f" {op} {self._lit(pat.end)}" if pat.end else ""
+            return f"({left}{tmp}{right})", []
         if isinstance(pat, A.PatLit):
             return f"({tmp} == {self._lit(pat)})", []
         if isinstance(pat, A.PatPath):
@@ -1233,13 +1344,15 @@ class CodeGen:
             return f"_RpChar({value!r})"
         if isinstance(value, float) and not (-float("inf") < value < float("inf")):
             return f"float({str(value)!r})"
+        if isinstance(value, ConstSome):
+            return f"_RpSome({self._const_literal(value.item.ty, value.item.data)})"
         if isinstance(value, ConstRecord):
             fields = [self._const_literal(v.ty, v.data) for _, v in value.fields]
             return self.struct_py[value.name] + "(" + ", ".join(fields) + ")"
         if isinstance(value, bytes):
             return f"list({value!r})"
         if isinstance(value, list):
-            elem = array_parts(ty)[0]
+            elem = slice_elem(base(ty)) or array_parts(base(ty))[0]
             if len(value) > 1 and all(v is value[0] for v in value):
                 # Re-evaluate nested arrays/records for every element. List
                 # multiplication would alias the same mutable Python object.
@@ -1283,17 +1396,21 @@ class CodeGen:
                 return builtin_ctors[e.name]
             if getattr(e, "fn_item_kind", None) == "tuple_struct" and e.name in self.struct_py:
                 return self.struct_py[e.name]
-            if e.name in self.glob_variant_cls and not any(e.name in s for s in self.scopes):
+            if e.resolved_item and e.name in self.static_py:
+                return self.static_py[e.name]
+            if e.name in self.glob_variant_cls and not e.resolved_item and not any(e.name in s for s in self.scopes):
                 vcls = self.glob_variant_cls[e.name]
                 if getattr(e, "fn_item_kind", None) == "variant":
                     return vcls
                 return f"{vcls}()"
-            if e.name in self.fn_py and not any(e.name in s for s in self.scopes):
+            if e.name in self.fn_py and (e.resolved_item or not any(e.name in s for s in self.scopes)):
                 return self.fn_py[e.name]
-            if e.name in self.consts and not any(e.name in s for s in self.scopes):
+            if e.name in self.consts and (e.resolved_item or not any(e.name in s for s in self.scopes)):
                 return self._const_literal(e.ty, self.consts[e.name])
             return self.lookup(e.name)
         if isinstance(e, A.Path):
+            if getattr(e, "os_str_callback", False):
+                return "_RpSome"
             if getattr(e, "order_callback", False):
                 return f"(lambda a, b: _rp_compare(a, b, {self._order_variants()}, False))"
             if hasattr(e, "constructor"):
@@ -1328,6 +1445,8 @@ class CodeGen:
             if e.op == "!":
                 ety = base(getattr(e.expr, "ty", ""))
                 if ety in _INT_SPEC:
+                    if self.release:
+                        return self._wrap_expression(ety, f"~({inner})")
                     bits, sg = _int_code(ety)
                     return f"_rp_inot_w({inner}, {bits}, {sg})"
                 return f"(not {inner})"
@@ -1341,11 +1460,12 @@ class CodeGen:
         if isinstance(e, A.MethodCall):
             return self.gen_method(e)
         if isinstance(e, A.Field):
+            recv = self._borrow_temporary(e.recv)
             if e.name.isdigit():
                 if self._is_struct_ty(getattr(e.recv, "ty", "")):
-                    return f"{self.gen_expr(e.recv)}.f{e.name}"
-                return f"{self.gen_expr(e.recv)}[{e.name}]"
-            return f"{self.gen_expr(e.recv)}.{sanitize(e.name)}"
+                    return f"{recv}.f{e.name}"
+                return f"{recv}[{e.name}]"
+            return f"{recv}.{sanitize(e.name)}"
         if isinstance(e, A.Index):
             if isinstance(e.index, A.Range):
                 return self.gen_slice(e)
@@ -1479,9 +1599,7 @@ class CodeGen:
                 ty = e.param_types[i]
                 if p.pat is not None:
                     py = self.fresh(f"arg{i}")
-                    _, binds = self.gen_pattern(p.pat, py)
-                    self._bind_pattern(binds)
-                    owners.extend(self._commit_pattern(binds))
+                    owners.extend(self._bind_owned_pattern(p.pat, py, ty))
                 else:
                     py = self.declare(p.name, shadow=True)
                     if self._uses_cell(p, ty):
@@ -1571,6 +1689,8 @@ class CodeGen:
                 val = f"({inner})._rp_discriminant"
             else:
                 val = inner
+            if self.release and src in _INT_SPEC:
+                return self._wrap_expression(dst, val)
             return f"_rp_wrap_int({val}, {bits}, {sg})"
         if dst == "f32":
             return f"_rp_f32(float({inner}))"
@@ -1633,7 +1753,9 @@ class CodeGen:
             recv, index = self._ordered([node.recv, node.index])
             return f"_rp_index_ref({recv}, {index}, {self.loc(node)})"
         if isinstance(node, A.Unary) and node.op == "*":
-            return self._raw_expr(node.expr)
+            # A reborrow such as mem::replace(&mut *p, new) has the
+            # same storage and ownership semantics as passing p directly.
+            return self._mem_ref(node.expr)
         return f"[{self.gen_expr(node)}]"
 
     def _mem_ref(self, expr):
@@ -1646,6 +1768,11 @@ class CodeGen:
 
     def gen_call(self, e):
         kind = getattr(e, "call_kind", None)
+        if kind in ("closure_call", "indirect_call"):
+            # If an argument needs statements, save the selected function
+            # before its prelude. A callable may itself be an arbitrary call.
+            callee, *args = self._ordered([e.callee, *e.args], transfer=True, first=self.gen_expr)
+            return f"({callee})({', '.join(args)})"
         if kind == "fn":
             args_s = ", ".join(self._ordered(e.args, transfer=True))
             return f"{self.fn_py[e.callee.name]}({args_s})"
@@ -1679,14 +1806,18 @@ class CodeGen:
             return f"_RpErr({args})"
         if kind == "string_from":
             return f"_rp_to_string({args})"
+        if kind == "unreachable_unchecked":
+            return f"_rp_panic('entered an unreachable path', {self.loc(e)})"
         if kind == "char_from_u32":
             return f"_rp_char_from_u32({args})"
         if kind == "char_from_digit":
             return f"_rp_char_from_digit({args})"
         if kind == "string_new":
-            return '""'
+            return f'(_rp_discard({args}) or "")' if args else '""'
         if kind == "iter_once":
-            return f"_rp_iter_once({args})"
+            return f"_rp_iter_once({args}, {self.drops.callback(e.args[0].ty)})"
+        if kind == "path_new":
+            return f"_RpPath({args})"
         if kind == "file_open":
             return f"_rp_file_open({args}, {self.loc(e)})"
         if kind in ("file_create", "fs_read", "fs_write", "fs_read_to_string",
@@ -1694,6 +1825,8 @@ class CodeGen:
             return f"_rp_{kind}({args})"
         if kind == "io_buf_reader":
             return args
+        if kind == "from_utf8_unchecked":
+            return f"_rp_unwrap(_rp_from_utf8({args}, {self.loc(e)}), {self.loc(e)})"
         if kind == "from_utf8":
             return f"_rp_from_utf8({args}, {self.loc(e)})"
         if kind == "io_flush":
@@ -1716,8 +1849,27 @@ class CodeGen:
             return "set()"
         if kind in ("box_new", "box_into_inner"):
             return args
-        if kind == "vec_new":
-            return "[]"
+        if kind in ("vec_new", "deque_new"):
+            empty = "[]" if kind == "vec_new" else "_RpDeque()"
+            # Python manages the storage. The capacity expression still runs.
+            return f"(_rp_discard({args}) or {empty})" if args else empty
+        if kind == "sequence_from_iter":
+            source = e.args[0].ty
+            source_head, params = type_head(base(source))
+            elem = type_head(e.ty)[1][0]
+            if is_mut_ref(source) and _boxed_ref(elem):
+                values = (f"_rp_value_view({args}, True, False)" if source_head in ("Option", "Result")
+                          else f"_rp_iter_mut({args})")
+            else:
+                values = args
+            drop_err = (self.drops.callback(params[1])
+                        if source_head == "Result" and not is_ref(source) else "None")
+            stream = f"_rp_into_iter({values}, drop_error={drop_err})"
+            if self.drops.track_iters:
+                return f"_rp_consume({e.from_iter_fn}, {stream})"
+            return f"{e.from_iter_fn}({stream})"
+        if kind == "deque_from":
+            return f"_RpDeque({args})"
         if kind == "enum_variant":
             if isinstance(e.callee, A.Path):
                 parts = e.callee.parts
@@ -1725,11 +1877,11 @@ class CodeGen:
                     return f"{self.variant_cls[(parts[0], parts[1])]}({args})"
                 return f"{self.glob_variant_cls[parts[0]]}({args})"
             return f"{self.glob_variant_cls[e.callee.name]}({args})"
+        if kind == "from_impl":
+            return f"{self.from_conv_py[e.from_key]}({args})"
         if kind == "assoc":
             parts = e.callee.parts
             return f"{self.assoc_py[(parts[0], parts[1])]}({args})"
-        if kind == "closure_call":
-            return f"{self.lookup(e.callee.name)}({args})"
         if kind == "builtin_fn":
             if e.builtin_fn in ("min", "max"):
                 return f"_rp_min_max({args}, {e.builtin_fn == 'max'})"
@@ -1743,7 +1895,9 @@ class CodeGen:
         kind, name = plan.kind, plan.name
         if kind == "builtin":
             return {"String": "''", "bool": "False", "char": "_RpChar('\\0')",
+                    "VecDeque": "_RpDeque()",
                     "Vec": "[]", "Option": "None", "HashSet": "set()", "HashMap": "{}",
+                    "PathBuf": "_RpPath()",
                     "BTreeMap": "_RpBTreeMap()", "()": "()", "f32": "0.0", "f64": "0.0"}.get(name, "0")
         if kind == "manual":
             cls = self.struct_py.get(name) or self.enum_py[name]
@@ -1770,7 +1924,7 @@ class CodeGen:
         def drop(ty):
             return self.drops.function(ty) if ty and self.needs_drop(ty) else "None"
 
-        slot = name in ("take", "replace", "get_or_insert", "get_or_insert_with")
+        slot = getattr(e, "slot_operation", False)
         if slot:
             first = self._mem_ref if _boxed_ref(e.recv.ty) else self._place_ref
         else:
@@ -1782,9 +1936,19 @@ class CodeGen:
                 return f"_rp_replace_temporary({recv}, {arg}, {drop(inner)})"
             value = "None" if name == "take" else f"_RpSome({arg})"
             return f"_rp_mem_replace({recv}, {value})"
-        if name in ("get_or_insert", "get_or_insert_with"):
-            return (f"_rp_option_insert({recv}, {arg}, {name.endswith('_with')}, "
-                    f"{_boxed_ref(e.ty)}, {drop(inner)})")
+        if name == "take_if":
+            return f"_rp_option_take_if({recv}, {arg}, {_boxed_ref('&mut ' + inner)})"
+        if getattr(e, "returns_slot", False):
+            lazy = name.endswith(("_with", "_default"))
+            if name.endswith("_default"):
+                arg = f"lambda: {self._default_value(e.default)}"
+            return (f"_rp_option_insert({recv}, {arg}, {lazy}, "
+                    f"{_boxed_ref(e.ty)}, {drop(inner)}, {name == 'insert'})")
+        if name in ("and", "or", "xor"):
+            return (f"_rp_value_choose({recv}, {arg}, {name!r}, "
+                    f"{drop(e.recv.ty)}, {drop(e.args[0].ty)})")
+        if name in ("inspect", "inspect_err"):
+            return f"_rp_value_inspect({recv}, {arg}, {name == 'inspect_err'})"
         if name in ("as_ref", "as_mut"):
             ok = name == "as_mut" and _boxed_ref("&mut " + inner)
             err = bool(error) and name == "as_mut" and _boxed_ref("&mut " + error)
@@ -1818,15 +1982,17 @@ class CodeGen:
             other = unwrap_generic(e.args[0].ty, "Option")
             return f"_rp_option_zip({recv}, {arg}, {drop(inner)}, {drop(other)})"
         if name == "flatten":
-            return f"_rp_and_then({recv}, lambda x: x)"
+            return f"_rp_value_map({recv}, lambda x: x, False, True)"
         if name == "transpose":
             return f"_rp_transpose({recv})"
         if name in ("iter", "iter_mut", "into_iter"):
             if name == "iter_mut" and _boxed_ref("&mut " + inner):
                 recv = f"_rp_value_view({recv}, True, False)"
+            if name == "into_iter":
+                return f"_rp_into_iter({recv}, {drop(inner)}, {drop(error)})"
             return f"_rp_into_iter({recv})"
         if name in ("copied", "cloned"):
-            return f"_rp_option_copy({recv}, {name == 'cloned'}, {_boxed_ref(inner)})"
+            return f"_rp_value_copy({recv}, {name == 'cloned'}, {_boxed_ref(inner)})"
         if name == "unwrap":
             return f"_rp_unwrap({recv}, {self.loc(e)})"
         if name == "expect":
@@ -1864,6 +2030,8 @@ class CodeGen:
             return f"_rp_get_item({recv}, {args}, {boxed})"
         if name in ("split_first", "split_last", "split_first_mut", "split_last_mut"):
             return f"_rp_split_end({recv}, {'last' in name}, {boxed})"
+        if name in ("as_chunks", "as_rchunks"):
+            return f"_rp_as_chunks({recv}, {e.chunk_width}, {name == 'as_rchunks'}, {self.loc(e)})"
         if name in ("windows", "chunks", "chunks_exact", "chunks_mut", "chunks_exact_mut"):
             return f"_rp_chunks({recv}, {args}, {name!r}, {self.loc(e)})"
         if name in ("as_slice", "as_mut_slice"):
@@ -1876,6 +2044,8 @@ class CodeGen:
             return f"_rp_vec_remove({recv}, {args}, {name == 'swap_remove'}, {self.loc(e)})"
         if name == "append":
             return f"_rp_vec_append({recv}, {args})"
+        if name == "split_off":
+            return f"_rp_split_off({recv}, {args}, {self.loc(e)})"
         if name in ("truncate", "resize", "retain", "retain_mut", "dedup"):
             drop = self.drops.function(elem) if self.needs_drop(elem) else "None"
             if name == "dedup":
@@ -1885,11 +2055,110 @@ class CodeGen:
             return f"_rp_vec_{name}({recv}, {args}, {drop})"
         return None
 
+    def _iterator_method(self, e, recv, args):
+        """Keep ownership independent of the adapter's output item type."""
+        name = e.name
+        drop = self.drops.callback
+        item_drop = drop(e.iterator_item)
+        if is_ref(e.recv.ty) and getattr(e, "by_value", False):
+            recv = f"_RpByRef({recv})"
+        elif (getattr(e, "by_value", False) and type_head(e.recv.ty)[0] in self.drops.custom_iters
+              and self.needs_drop(e.recv.ty)):
+            recv = f"_RpOwnedCursor({recv}, {drop(e.recv.ty)})"
+
+        def consume(fn, params=""):
+            rest = f", {params}" if params else ""
+            if self.drops.track_iters:
+                return f"_rp_consume({fn}, {recv}{rest})"
+            return f"{fn}({recv}{rest})"
+
+        if name == "size_hint":
+            return f"_rp_size_hint({recv})"
+        if name == "peekable":
+            return f"_RpPeekable({recv}, {item_drop})"
+        if name == "fuse":
+            return f"_RpFuse({recv})"
+        if name in ("peek", "peek_mut"):
+            boxed = name == "peek_mut" and _boxed_ref("&mut " + e.iterator_item)
+            return f"({recv})._rp_peek({boxed})"
+        if name in ("next_if", "next_if_eq"):
+            return f"({recv})._rp_next_if({args}, {name == 'next_if_eq'})"
+        if name == "map_while":
+            return f"_RpMapWhile({recv}, {args})"
+        if name in ("min", "max", "min_by", "max_by", "min_by_key", "max_by_key"):
+            cmp_arg = "compare=" if name in ("min_by", "max_by") else ""
+            return consume("_rp_iter_extreme", f"{name.startswith('max')}, "
+                           f"{cmp_arg}{args or 'None'}, drop={item_drop}")
+        if name in ("sum", "product"):
+            bits, sign = _INT_SPEC.get(base(e.ty), (0, False))
+            return consume("_rp_reduce_number", f"{name == 'product'}, {bits}, {sign}, {self.loc(e)}")
+        if name in ("copied", "cloned"):
+            fn = "_rp_cp" if name == "copied" else "_rp_clone"
+            return f"_rp_map({recv}, {fn})"
+        if name in ("take_while", "skip_while"):
+            return f"_rp_while({recv}, {args}, {name == 'skip_while'}, {item_drop})"
+        if name == "step_by":
+            return f"_rp_step_by({recv}, {args}, {self.loc(e)}, {item_drop})"
+        if name in ("flat_map", "flatten"):
+            inner = unwrap_generic(e.ty, "Iter")
+            parts = unwrap_generic_args(e.flatten_source, "Result")
+            err = parts[1] if parts else None
+            return f"_rp_flatten({recv}, {args or 'None'}, {drop(inner)}, {drop(err)})"
+        if name == "rev":
+            return f"_rp_rev({recv}, {item_drop})"
+        if name in ("inspect", "filter", "skip"):
+            return f"_rp_{name}({recv}, {args}, {item_drop})"
+        if name in ("chain", "zip", "eq"):
+            ty = e.args[0].ty
+            head, parts = type_head(base(ty))
+            right = args
+            if is_mut_ref(ty) and (self.drops.iterator(base(ty)) or head in self.drops.custom_iters):
+                right = f"_RpByRef({right})"
+            elif head in self.drops.custom_iters and self.needs_drop(ty):
+                right = f"_RpOwnedCursor({right}, {drop(ty)})"
+            elif head == "Result" and not is_ref(ty):
+                right = f"_rp_into_iter({right}, {drop(e.other_item)}, {drop(parts[1])})"
+            if name == "chain":
+                return f"_rp_chain({recv}, {right}, {drop(e.other_item)})"
+            params = f"{right}, {item_drop}, {drop(e.other_item)}"
+            if name == "eq":
+                return consume("_rp_iter_eq", params)
+            return f"_rp_zip({recv}, {params})"
+        if name == "scan":
+            state_ty = e.args[0].ty
+            boxed = _boxed_ref("&mut " + state_ty)
+            return f"_rp_scan({recv}, {args}, {drop(state_ty)}, {boxed})"
+        if name == "find":
+            return f"_rp_iter_find({recv}, {args}, {item_drop})"
+        if name in ("all", "any", "find_map", "position"):
+            return f"_rp_iter_{name}({recv}, {args})"
+        if name == "last":
+            return consume("_rp_iter_last", item_drop)
+        if name == "count":
+            return consume("_rp_count", item_drop)
+        if name in ("reduce", "for_each"):
+            return consume("_rp_iter_" + name, args)
+        if name == "fold":
+            return consume("_rp_fold", args)
+        if name == "collect":
+            finish = getattr(e, "from_iter_fn", None) or "_rp_collect"
+            if getattr(e, "collect_wrapper", None):
+                return (f"_rp_collect_try({recv}, {e.collect_wrapper == 'Result'}, "
+                        f"{finish}, {drop(e.success_type)})")
+            return consume(finish)
+        if name in ("map", "filter_map", "enumerate", "take", "cycle"):
+            return f"_rp_{name}({recv}{', ' + args if args else ''})"
+        raise CompileError(f"unhandled iterator method `{name}`", span=e.span)
+
     def gen_method(self, e):
         if getattr(e, "value_kind", None):
             return self._value_method(e)
         kind = getattr(e, "call_kind", None)
         name = e.name
+        if kind == "range_contains":
+            r = e.recv
+            start, end, value = self._ordered([r.start, r.end, e.args[0]])
+            return f"_rp_range_contains({start}, {end}, {r.inclusive}, {value})"
         if kind == "str_mutation":
             first = self._raw_expr if _boxed_ref(e.recv.ty) else self._place_ref
             slot, *values = self._ordered([e.recv, *e.args], first=first)
@@ -1897,10 +2166,19 @@ class CodeGen:
                 return f"_rp_string_pop({slot})"
             if name == "clear":
                 return f"_rp_string_clear({slot})"
+            if name == "truncate":
+                return f"_rp_string_truncate({slot}, {values[0]}, {self.loc(e)})"
             return f"_rp_string_push({slot}, {values[0]})"
         if getattr(e, "reader_slice", False):
             slot, dest = self._ordered([e.recv, *e.args], transfer=True, first=self._place_ref)
             return f"_rp_slice_read({slot}, {dest}, {name!r})"
+        if kind == "builtin" and name in ("range", "range_mut"):
+            r = e.args[0]
+            recv, start, end = self._ordered([e.recv, r.start, r.end])
+            view = f"_rp_slice({recv}, {start}, {end}, {r.inclusive}, {self.loc(e)})"
+            if name == "range_mut" and _boxed_ref(unwrap_generic(e.ty, "Iter")):
+                return f"_rp_iter_mut({view})"
+            return f"_rp_iter({view})"
         if (name in ("get", "get_mut") and kind == "builtin" and len(e.args) == 1
                 and isinstance(e.args[0], A.Range)):
             r = e.args[0]
@@ -1912,9 +2190,35 @@ class CodeGen:
                 recv, start, end = self._ordered([e.recv, r.start, r.end])
                 if r.inclusive and r.end is not None:
                     end = f"({end}) + 1"
-                return f"_rp_iter(_rp_vec_drain({recv}, {start}, {end}, {self.loc(e)}))"
-        recv, *args_list = self._ordered([e.recv, *e.args], transfer=True, first=self.gen_expr)
+                drop = self.drops.callback(unwrap_generic(e.ty, "Iter"))
+                return f"_rp_iter(_rp_vec_drain({recv}, {start}, {end}, {self.loc(e)}), {drop})"
+        borrow = (kind == "builtin" and not getattr(e, "by_value", False)
+                  and name in ("next", "nth", "all", "any", "find", "find_map", "position",
+                               "iter", "iter_mut", "by_ref", "peek", "peek_mut", "next_if", "next_if_eq", "size_hint"))
+        first = self._borrow_temporary if borrow else self.gen_expr
+        if (getattr(e, "iterator_method", False) and getattr(e, "by_value", False)
+                and not is_ref(e.recv.ty) and self.needs_drop(e.recv.ty)):
+            # A later operand may propagate an error before this adapter
+            # takes ownership. Protect the receiver just like an argument.
+            first = None
+        recv, *args_list = self._ordered([e.recv, *e.args], transfer=True, first=first)
         args = ", ".join(args_list)
+        if kind == "path_method":
+            return f"({recv}).{name}({args})"
+        if kind == "generic_into_iter":
+            return f"_rp_into_iter({recv})"
+        if kind == "option_conversion":
+            return f"_rp_into_option({recv})"
+        if kind == "capacity_hint":
+            return f"_rp_discard(({recv}, {args}))"
+        if kind == "slice_view":
+            return f"_rp_as_slice({recv})"
+        if kind == "slice_to_vec":
+            return f"_rp_to_vec({recv})"
+        if kind == "string_conversion" or getattr(e, "string_view", False):
+            return recv
+        if kind == "os_str":
+            return f"_RpSome({recv})"
         if kind in ("method", "trait_method"):
             if getattr(e, "recv_copy", False):
                 recv = f"_rp_cp({recv})"
@@ -1942,43 +2246,17 @@ class CodeGen:
         if name == "write_all":
             return f"_rp_write_all({recv}, {args})"
         if getattr(e, "iterator_method", False):
-            if name in ("min", "max", "min_by", "max_by", "min_by_key", "max_by_key"):
-                cmp_arg = "compare=" if name in ("min_by", "max_by") else ""
-                elem = unwrap_generic(e.ty, "Option")
-                drop = self.drops.function(elem) if self.needs_drop(elem) else "None"
-                return (f"_rp_iter_extreme({recv}, {name.startswith('max')}, "
-                        f"{cmp_arg}{args or 'None'}, drop={drop})")
-            if name in ("sum", "product"):
-                bits, sign = _INT_SPEC.get(base(e.ty), (0, False))
-                return f"_rp_reduce_number({recv}, {name == 'product'}, {bits}, {sign}, {self.loc(e)})"
-            if name in ("copied", "cloned"):
-                fn = "_rp_cp" if name == "copied" else "_rp_clone"
-                return f"_rp_map({recv}, {fn})"
-            if name in ("take_while", "skip_while"):
-                fn = "takewhile" if name == "take_while" else "dropwhile"
-                return f"_rp_itertools.{fn}({args}, {recv})"
-            if name == "step_by":
-                return f"_rp_step_by({recv}, {args}, {self.loc(e)})"
-            if name in ("flat_map", "flatten"):
-                return f"_rp_flatten({recv}, {args or 'None'})"
-            if name == "inspect":
-                return f"_rp_inspect({recv}, {args})"
-            if name == "cycle":
-                return f"_rp_cycle({recv})"
-            if name in ("find", "find_map", "position", "reduce"):
-                return f"_rp_iter_{name}({recv}, {args})"
+            return self._iterator_method(e, recv, args)
         if name == "push":
             return f"{recv}.append({args})"
         if name == "pop":
             return f"_rp_vec_pop({recv})"
         if name == "len":
-            if base(getattr(e.recv, "ty", "")) in ("str", "String"):
+            if base(getattr(e.recv, "ty", "")) in ("str", "String", "Cow<str>"):
                 return f"len({recv}.encode('utf-8'))"
             return f"len({recv})"
         receiver_ty = base(getattr(e.recv, "ty", ""))
         collection, params = type_head(receiver_ty)
-        if name in ("copied", "cloned") and collection == "Option":
-            return f"_rp_option_copy({recv}, {name == 'cloned'}, {_boxed_ref(params[0])})"
         if collection in ("BTreeMap", "HashMap"):
             if name == "get_mut":
                 return f"_rp_map_get_mut({recv}, {args}, {_boxed_ref('&mut ' + params[1])})"
@@ -1991,8 +2269,27 @@ class CodeGen:
                 return f"(_rp_key({args}) in {recv})"
         if collection == "HashSet" and name == "remove":
             return f"_rp_set_remove({recv}, {args})"
-        if collection == "Vec" or receiver_ty.startswith("["):
-            element = (params[0] if collection == "Vec" else
+        if collection == "VecDeque":
+            if name in ("push_front", "push_back"):
+                method = "appendleft" if name == "push_front" else "append"
+                return f"{recv}.{method}({args})"
+            if name in ("pop_front", "pop_back"):
+                return f"_rp_deque_pop({recv}, {name == 'pop_front'})"
+            if name in ("front", "back", "front_mut", "back_mut"):
+                boxed = name.endswith("_mut") and _boxed_ref("&mut " + params[0])
+                if name.startswith("front"):
+                    return f"_rp_get_item({recv}, 0, {boxed})"
+                return f"_rp_get_last({recv}, {boxed})"
+            if name in ("remove", "swap_remove_front", "swap_remove_back"):
+                return f"_rp_deque_remove({recv}, {args}, {name!r})"
+            if name in ("retain", "retain_mut"):
+                drop = self.drops.function(params[0]) if self.needs_drop(params[0]) else "None"
+                boxed = name.endswith("_mut") and _boxed_ref("&mut " + params[0])
+                return f"_rp_deque_retain({recv}, {args}, {boxed}, {drop})"
+            if name == "make_contiguous":
+                return f"_rp_slice({recv}, None, None, False)"
+        if collection in ("Vec", "VecDeque") or receiver_ty.startswith("["):
+            element = (params[0] if collection in ("Vec", "VecDeque") else
                        slice_elem(receiver_ty) or array_parts(receiver_ty)[0])
             seq = self._sequence_method(e, recv, args, element)
             if seq is not None:
@@ -2030,7 +2327,15 @@ class CodeGen:
             return f"_rp_char_indices({recv})"
         if name in ("find", "rfind"):
             return f"_rp_{name}({recv}, {args})"
+        if name == "unsigned_abs":
+            return f"abs({recv})"
+        if name == "div_ceil":
+            return f"_rp_div_ceil({recv}, {args}, {self.loc(e)})"
+        if name == "is_multiple_of":
+            return f"_rp_is_multiple_of({recv}, {args})"
         if name == "is_ascii":
+            if base(e.recv.ty) == "u8":
+                return f"({recv} < 128)"
             return f"_rp_char_is_ascii({recv})"
         if name == "is_ascii_alphabetic":
             return f"_rp_char_is_ascii_alpha({recv})"
@@ -2053,18 +2358,24 @@ class CodeGen:
         if name == "is_control":
             return f"_rp_char_is_control({recv})"
         if name in ("iter", "into_iter", "iter_mut"):
-            if name == "iter_mut" and _boxed_ref(unwrap_generic(e.ty, "Iter")):
+            if ((name == "iter_mut" or getattr(e, "borrowed_iterator", False))
+                    and _boxed_ref(unwrap_generic(e.ty, "Iter"))):
                 return f"_rp_iter_mut({recv})"
             recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
-            if recv_head == "BTreeMap":
-                return f"_rp_map_iter({recv}, sorted_keys=True)"
-            if recv_head == "HashMap":
-                return f"_rp_map_iter({recv}, sorted_keys=False)"
+            drop = self.drops.callback(unwrap_generic(e.ty, "Iter")) if name == "into_iter" else "None"
+            if recv_head in ("BTreeMap", "HashMap"):
+                return f"_rp_map_iter({recv}, sorted_keys={recv_head == 'BTreeMap'}, drop={drop})"
+            if drop != "None":
+                return f"_rp_iter({recv}, {drop})"
             return f"_rp_iter({recv})"
         if name == "raw_os_error":
             return f"{recv}.raw_os_error()"
         if name == "flush":
             return f"_rp_flush({recv})"
+        if name == "is_char_boundary":
+            return f"_rp_is_char_boundary({recv}.encode('utf-8'), {args})"
+        if name in ("split_at", "split_at_checked") and base(e.recv.ty) in ("str", "String"):
+            return f"_rp_str_split_at({recv}, {args}, {name == 'split_at_checked'}, {self.loc(e)})"
         if name in ("split_at", "split_at_mut"):
             return f"_rp_split_at_mut({recv}, {args}, {self.loc(e)})"
         if name == "to_vec":
@@ -2101,7 +2412,8 @@ class CodeGen:
             value = type_head(e.ty)[1][-1]
             return f"{recv}.and_modify({args}, {_boxed_ref('&mut ' + value)})"
         if name == "drain":
-            return f"_rp_iter(_rp_vec_drain({recv}, None, None, {self.loc(e)}))"
+            drop = self.drops.callback(unwrap_generic(e.ty, "Iter"))
+            return f"_rp_iter(_rp_vec_drain({recv}, None, None, {self.loc(e)}), {drop})"
         if name == "extend":
             return f"_rp_vec_extend({recv}, {args}, {getattr(e, 'extend_copied', False)})"
         if name == "insert" and type_head(base(getattr(e.recv, "ty", "")))[0] == "HashSet":
@@ -2125,7 +2437,10 @@ class CodeGen:
             return recv
         if name in ("wrapping_add", "wrapping_sub", "wrapping_mul"):
             op = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}[name]
-            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            ty = base(getattr(e.recv, "ty", ""))
+            if self.release and ty in _INT_SPEC:
+                return self._wrap_expression(ty, f"({recv}) {op} ({args})")
+            bits, signed = _INT_PARSE_SPEC.get(ty, (64, True))
             return f"_rp_wrap_int(({recv}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
         if name in ("saturating_add", "saturating_sub", "saturating_mul", "saturating_neg"):
             fam = name.split("_", 1)[1]
@@ -2149,10 +2464,14 @@ class CodeGen:
                 return f"_rp_overflowing_int({recv}, 0, {bits}, {sg}, 'neg')"
             return f"_rp_overflowing_int({recv}, {args}, {bits}, {sg}, '{fam}')"
         if name == "wrapping_neg":
-            bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
+            ty = base(getattr(e.recv, "ty", ""))
+            if self.release and ty in _INT_SPEC:
+                return self._wrap_expression(ty, f"-({recv})")
+            bits, signed = _INT_PARSE_SPEC.get(ty, (64, True))
             return f"_rp_wrap_int(-({recv}), {bits}, {'True' if signed else 'False'})"
         if name == "nth":
-            return f"_rp_nth({recv}, {args}, {self.loc(e)})"
+            drop = self.drops.callback(unwrap_generic(e.ty, "Option"))
+            return f"_rp_nth({recv}, {args}, {self.loc(e)}, {drop})"
         if name == "next":
             return f"_rp_next({recv}, {self.loc(e)})"
         if name == "unwrap":
@@ -2179,12 +2498,8 @@ class CodeGen:
             return f"_rp_ipow({recv}, {args}, {self.loc(e)})"
         if name in ("min", "max") and base(getattr(e.recv, "ty", "")) in _INT_SPEC:
             return f"{name}({recv}, {args})"
-        if name == "floor":
-            return f"_rp_math.floor({recv})"
-        if name == "ceil":
-            return f"_rp_math.ceil({recv})"
-        if name == "round":
-            return f"round({recv})"
+        if name in ("floor", "ceil", "round", "round_ties_even", "trunc"):
+            return f"_rp_integral_float({recv}, {name!r})"
         if name == "powi":
             return f"_rp_fpowi({recv}, {args})"
         if name == "lines":
@@ -2210,8 +2525,8 @@ class CodeGen:
             return f"{recv}.startswith({args})"
         if name == "ends_with":
             return f"{recv}.endswith({args})"
-        if name == "split":
-            return f"_rp_split({recv}, {args}, {self.loc(e)})"
+        if name in ("split", "rsplit", "split_terminator", "rsplit_terminator", "split_inclusive"):
+            return f"_rp_split({recv}, {args}, {name!r})"
         if name == "matches":
             return f"_rp_matches({recv}, {args})"
         if name == "replace":
@@ -2224,27 +2539,6 @@ class CodeGen:
                 return f"_rp_parse_scalar({recv}, {target!r})"
             bits, signed = _INT_PARSE_SPEC.get(target, (64, True))
             return f"_rp_parse_int({recv}, {bits}, {'True' if signed else 'False'})"
-        if name in ("all", "any", "last", "eq", "for_each"):
-            suffix = f", {args}" if args else ""
-            return f"_rp_iter_{name}({recv}{suffix})"
-        adapters = {
-            "map": "_rp_map", "filter": "_rp_filter", "filter_map": "_rp_filter_map",
-            "fold": "_rp_fold", "enumerate": "_rp_enumerate",
-            "sum": "_rp_sum", "collect": "_rp_collect", "count": "_rp_count",
-            "take": "_rp_take", "skip": "_rp_skip", "rev": "_rp_rev",
-            "chain": "_rp_chain", "scan": "_rp_scan", "zip": "_rp_zip",
-        }
-        if name == "collect" and getattr(e, "from_iter_fn", None):
-            if getattr(e, "collect_wrapper", None):
-                drop = self.drops.function(e.success_type) if self.needs_drop(e.success_type) else "None"
-                return f"_rp_collect_try({recv}, {e.collect_wrapper == 'Result'}, {e.from_iter_fn}, {drop})"
-            return f"{e.from_iter_fn}({recv})"
-        if name in adapters:
-            if name == "sum":
-                suffix = f", {self.loc(e)}" if not args else f", {args}"
-            else:
-                suffix = f", {args}" if args else ""
-            return f"{adapters[name]}({recv}{suffix})"
         raise CompileError(f"internal codegen error: unhandled method `{name}`",
                            span=getattr(e, "span", None))
 

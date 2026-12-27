@@ -46,7 +46,7 @@ def supports(ty, bound, structs, enums, params=None, impls=None):
     if ty == "str":
         # An unadorned str is also the checker's type of a literal.
         return True
-    if ty == "String":
+    if ty in ("String", "Cow<str>"):
         return bound != "Copy"
     if is_fn_type(ty):
         return bound != "Display"
@@ -73,15 +73,19 @@ def supports(ty, bound, structs, enums, params=None, impls=None):
         return bound in derives and all(child(t) for t in args or ())
     if name in ("io::Error", "std::io::Error", "Error", "fmt::Error"):
         return bound in ("Debug", "Display")
-    if name == "Iter" and args:
+    if name in ("Iter", "Peekable", "Fuse", "Once") and args:
         return bound == "Debug" or bound == "Clone" and child(args[0])
     if name == "Chars":
         return bound in ("Clone", "Debug")
     if name in ("File", "BufReader", "Stdin", "Stdout", "Stderr"):
         return bound == "Debug"
-    if name == "OsString":
+    if name == "std::path::Display":
+        return bound in ("Debug", "Display")
+    if name in ("OsStr", "Path"):
+        return bound not in ("Copy", "Clone", "Display")
+    if name in ("OsString", "PathBuf"):
         return bound not in ("Display", "Copy")
-    if name in ("Box", "Vec", "HashMap", "HashSet", "BTreeMap", "Result", "Option",
+    if name in ("Box", "Vec", "VecDeque", "HashMap", "HashSet", "BTreeMap", "Result", "Option",
                 "Range", "RangeInclusive", "Reverse", "Cursor") and args:
         if bound == "Copy" and name not in ("Option", "Result", "Reverse"):
             return False

@@ -24,14 +24,26 @@ class IteratorMixin:
             return f"Iter<&{elem}>" if name == "iter" else f"Iter<{elem}>"
         if head in ("HashMap", "BTreeMap") and rargs is not None and len(rargs) == 2:
             self._arity(0, e.args, e, f"method `{name}`")
-            kt = self._map_iteration_key(rargs[0])
+            kt = self._collection_view_type(rargs[0])
             vt = self.resolve_ty(rargs[1])
             e.call_kind = "builtin"
             return f"Iter<(&{kt},&{vt})>" if name == "iter" else f"Iter<({kt},{vt})>"
         return None
 
-    @staticmethod
-    def _unwrap_iter_elem(ty):
+    def _unwrap_iter_elem(self, ty):
+        """Project Iterator::Item through adapters that retain their cursor type.
+
+        Iter<T> denotes an erased producer of T. Peekable<I> and Fuse<I>
+        carry their input cursor instead, including borrowed and custom I.
+        """
+        wrapped = False
+        while ty.startswith(("Peekable<", "Fuse<")) and ty.endswith(">"):
+            wrapped = True
+            ty = ty[ty.index("<") + 1:-1]
+            while is_mut_ref(ty):
+                ty = base(ty)
+        if wrapped and type_head(ty)[0] in self.iter_items:
+            return self._iterator_item(ty)
         if ty == "Chars":
             return "char"
         for prefix in (
@@ -41,6 +53,34 @@ class IteratorMixin:
             if ty.startswith(prefix) and ty.endswith(">"):
                 return ty[len(prefix):-1]
         return None
+
+    def _check_peekable_method(self, e, elem):
+        name = e.name
+        e.call_kind = "builtin"
+        e.iterator_method = True
+        e.iterator_item = self.resolve_ty(elem)
+        self.require_mut_borrow(e.recv)
+        if name in ("peek", "peek_mut"):
+            self._arity(0, e.args, e, f"method `{name}`")
+            # Both operations fill the lookahead slot through &mut self.
+            # Even a shared result prevents advancing until its last use.
+            ref = "&mut " if name == "peek_mut" else "&"
+            return f"Option<{ref}{elem}>"
+        self._arity(1, e.args, e, f"method `{name}`")
+        e.exclusive_receiver = self._borrow_place_root(e.recv, True, e.span, method=True)
+        if name == "next_if":
+            pred, ret = self._adapter_closure_arg(e, "&" + elem, name)
+            if ret not in ("bool", "!"):
+                self.type_mismatch("bool", ret, pred.span)
+        else:
+            arg = e.args[0]
+            ty = self.check_expr(arg, hint="&" + elem)
+            if (not is_ref(ty) and ty != "str") or not compat(elem, base(ty)):
+                self.type_mismatch("&" + elem, ty, arg.span)
+            if is_ref(elem) != is_ref(base(ty)) and "str" not in (base(elem), base(ty)):
+                self.type_mismatch("&" + elem, ty, arg.span)
+            self.require_bound(elem, "PartialEq", arg.span)
+        return f"Option<{elem}>"
 
     def _adapter_closure_arg(self, e, elem, what):
         self._arity(1, e.args, e, f"method `{what}`")
@@ -53,10 +93,7 @@ class IteratorMixin:
                     raise CompileError(
                         f"the method `{what}` expects a 1-argument function, found `{t}`",
                         code="E0593", span=cl.span)
-                if unknown(ptys[0]):
-                    self.unify_ty(ptys[0], elem)
-                if not compat(self.resolve_ty(ptys[0]), elem):
-                    self.type_mismatch(ptys[0], base(elem), cl.span)
+                self._check_iterator_input(ptys[0], elem, cl.span)
                 cl.ty = self.resolve_ty(t)
                 return cl, self.resolve_ty(ret)
             bt = base(t)
@@ -67,7 +104,20 @@ class IteratorMixin:
                 help="write a closure like `|x| x * 2`")
         t = self._check_closure(cl, params=[elem])
         cl.ty = t
-        return cl, fn_type_parts(t)[1]
+        params, ret = fn_type_parts(t)
+        self._check_iterator_input(params[0], elem, cl.span)
+        return cl, ret
+
+    def _check_iterator_input(self, param, elem, span):
+        # FnMut receives the precise item (or &Item for a predicate).
+        # General call-site auto-deref would accept an incompatible callback.
+        expected = self.norm_type(param)
+        if self.unify_ty(expected, elem):
+            return
+        # String literals in inferred containers use the short type str.
+        if (expected, elem) in (("&str", "str"), ("&&str", "&str")):
+            return
+        self.type_mismatch(elem, expected, span)
 
     def _adapter_map(self, e, elem, it_t, hint):
         _cl, ret = self._adapter_closure_arg(e, elem, "map")
@@ -82,7 +132,7 @@ class IteratorMixin:
         return it_t
 
     def _adapter_filter_map(self, e, elem, it_t, hint):
-        cl, ret = self._adapter_closure_arg(e, elem, "filter_map")
+        cl, ret = self._adapter_closure_arg(e, elem, e.name)
         inner_opt = unwrap_generic(ret, "Option")
         if inner_opt is None:
             self.type_mismatch("Option<_>", base(ret), cl.span)
@@ -139,6 +189,7 @@ class IteratorMixin:
         other = e.args[0]
         ot = self.resolve_ty(self.check_expr(other))
         oel = self._into_item(ot, other.span)
+        e.other_item = oel
         self.move_if_needed(other)
         return ot, oel
 
@@ -192,8 +243,19 @@ class IteratorMixin:
         e.call_kind = "builtin"
         return "bool"
 
+    def _bound_item(self, ty, *, iterator=False):
+        """Return the element guaranteed by an associated Item equality."""
+        for bound in self.cur_tbounds.get(ty, ()):
+            name, args = type_head(bound)
+            if name == "Iterator" or (name == "IntoIterator" and not iterator):
+                return args[0] if args else f"{ty}::Item"
+        return None
+
     def _into_item(self, ty, span):
         """Element produced by an IntoIterator argument, including arrays."""
+        constrained = self._bound_item(ty)
+        if constrained:
+            return constrained
         inner = base(ty)
         head, args = type_head(inner)
         if head in self.trait_impls.get("IntoIterator", {}) and not is_ref(ty):
@@ -203,8 +265,8 @@ class IteratorMixin:
         if inner in ("str", "String"):
             raise CompileError(f"`{ty}` is not an iterator", code="E0277", span=span,
                                help="iterate over the characters with `.chars()`")
-        if head in ("HashMap", "BTreeMap") and args:
-            self._map_iteration_key(args[0])
+        if head in ("HashMap", "BTreeMap", "VecDeque") and args:
+            self._collection_view_type(args[0])
             inner = self.resolve_ty(inner)
             head, args = type_head(inner)
         item = self._unwrap_iter_elem(inner) or self._iter_elem(inner, span)
@@ -252,6 +314,7 @@ class IteratorMixin:
         else:
             self._arity(0, e.args, e, "method `flatten`")
         item = self._into_item(elem, e.span)
+        e.flatten_source = elem
         e.call_kind = "builtin"
         return f"Iter<{item}>"
 
@@ -304,7 +367,7 @@ class IteratorMixin:
         if not helper:
             raise CompileError(f"cannot collect `{success}` into `{args[0]}`",
                                code="E0277", span=e.span)
-        if inner_head in ("Vec", "HashSet"):
+        if inner_head in ("Vec", "VecDeque", "HashSet"):
             if inner_args and not unknown(inner_args[0]) and not compat(inner_args[0], success):
                 self.type_mismatch(inner_args[0], success, e.span)
             if inner_head == "HashSet":
@@ -336,8 +399,10 @@ class IteratorMixin:
             if thead in ("Option", "Result") and targs:
                 return self._collect_fallible(e, elem, thead, targs)
             helper = self.resolve_from_iter(target, elem)
-            if thead in ("HashSet", "Vec") and targs and not unknown(targs[0]):
+            if thead in ("HashSet", "Vec", "VecDeque") and targs and not unknown(targs[0]):
                 declared = targs[0]
+                if elem == "i32" and self._refine_iterable_int(e.recv, declared):
+                    elem = declared
                 if ((is_ref(declared) != is_ref(elem) and elem != "str" and declared != "str")
                         or not compat(declared, elem)):
                     raise CompileError(
@@ -356,8 +421,8 @@ class IteratorMixin:
                 return f"HashSet<{elem}>"
             if helper is not None:
                 e.from_iter_fn = helper
-                if thead == "Vec":
-                    return f"Vec<{elem}>"
+                if thead in ("Vec", "VecDeque"):
+                    return f"{thead}<{elem}>"
                 if thead in ("HashMap", "BTreeMap"):
                     if not is_tuple(elem) or len(tuple_elems(elem)) != 2:
                         self.type_mismatch("(K,V)", elem, e.span)
@@ -370,7 +435,7 @@ class IteratorMixin:
                     f"a value of type `{target}` cannot be built from an iterator over elements of type `{elem}`",
                     code="E0277", span=e.span,
                     labels=[Label(e.span, f"value of type `{target}` cannot be built from `Iter<{elem}>`", True)],
-                    help="consider collecting into `Vec<_>`, `String`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `HashSet<_>`")
+                    help="consider collecting into `Vec<_>`, `VecDeque<_>`, `String`, `HashMap<_, _>`, `BTreeMap<_, _>`, or `HashSet<_>`")
         e.from_iter_fn = self.resolve_from_iter(f"Vec<{elem}>", elem)
         return f"Vec<{elem}>"
 
@@ -388,9 +453,7 @@ class IteratorMixin:
 
     def _adapter_take_skip(self, e, elem, it_t, hint):
         self._arity(1, e.args, e, f"method `{e.name}`")
-        n = base(self.check_expr(e.args[0]))
-        if not is_int(n):
-            self.type_mismatch("usize", n, e.args[0].span)
+        self._usize_arg(e.args[0])
         e.call_kind = "builtin"
         return it_t
 
@@ -398,6 +461,7 @@ class IteratorMixin:
         "map": _adapter_map,
         "filter": _adapter_filter,
         "filter_map": _adapter_filter_map,
+        "map_while": _adapter_filter_map,
         "fold": _adapter_fold,
         "scan": _adapter_scan,
         "chain": _adapter_chain,
@@ -445,9 +509,24 @@ class IteratorMixin:
         name = e.name
         elem = self.resolve_ty(elem)
         it_t = f"Iter<{elem}>"
+        if name == "size_hint":
+            self._arity(0, e.args, e, "method `size_hint`")
+            e.iterator_method = True
+            e.iterator_item = elem
+            e.call_kind = "builtin"
+            return "(usize,Option<usize>)"
+        if name in ("peekable", "fuse"):
+            self._arity(0, e.args, e, f"method `{name}`")
+            e.iterator_method = True
+            e.iterator_item = elem
+            e.by_value = True
+            e.call_kind = "builtin"
+            adapter = "Peekable" if name == "peekable" else "Fuse"
+            return f"{adapter}<{self.resolve_ty(e.recv.ty)}>"
         if name not in self._ADAPTER_HANDLERS and name not in self._SIMPLE_ADAPTERS:
             return None
         e.iterator_method = True
+        e.iterator_item = elem
         if name in ("min", "max"):
             self.require_bound(elem, "Ord", e.span)
         if name in ("find", "find_map", "position", "any", "all"):

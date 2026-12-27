@@ -13,12 +13,16 @@ from dataclasses import fields, is_dataclass
 from typing import NamedTuple
 
 from . import ast_nodes as A
-from .types import compact_tuple
-from .checker_types import array_parts, base, int_spec, is_float, is_int, is_numeric, tuple_elems
+from .types import compact_tuple, unwrap_generic
+from .checker_types import array_parts, base, int_spec, is_float, is_int, is_numeric, slice_elem, tuple_elems
 from .diagnostics import CompileError
 from .numeric import cast_literal_hint, numeric_bindings
 from .runtime import (_rp_f2i, _rp_f32, _rp_fdiv, _rp_fmod, _rp_int_lims,
                       _rp_sat_int, _rp_wrap_int)
+
+
+class ConstSome(NamedTuple):
+    item: object
 
 
 class ConstRecord(NamedTuple):
@@ -270,8 +274,10 @@ class ConstEvaluator:
         if isinstance(e, A.ByteStrLit):
             return _Value(f"&[u8;{len(e.value)}]", e.value)
         if isinstance(e, A.StrLit):
-            return _Value("str", e.value)
+            return _Value("&str" if hint == "&str" else "str", e.value)
         if isinstance(e, A.Ident):
+            if e.name == "None" and hint and unwrap_generic(hint, "Option") is not None:
+                return _Value(hint, None)
             return env[e.name] if e.name in env else self.constant(e.name, e)
         if isinstance(e, A.Path):
             prim = primitive_constant(e.parts)
@@ -281,6 +287,14 @@ class ConstEvaluator:
         if isinstance(e, A.Cast):
             return _cast(self._expr(e.expr, env, cast_literal_hint(e.expr, e.ty)), e.ty, e)
         if isinstance(e, A.Unary):
+            if e.op == "&" and isinstance(e.expr, A.ArrayLit):
+                # Promote shared array literals, allowing the expected
+                # element type to constrain every unsuffixed initializer.
+                element = slice_elem(base(hint)) if hint else None
+                array = self._expr(e.expr, env, hint)
+                if element and hint.startswith("&["):
+                    return _Value(hint, array.data)
+                return _Value("&" + array.ty, array.data)
             if e.op == "-" and isinstance(e.expr, A.IntLit):
                 ty = e.expr.suffix or (hint if is_int(hint) else "i32")
                 if int_spec(ty)[1]:
@@ -311,7 +325,7 @@ class ConstEvaluator:
             return _binary(e.op, left, right, e)
         if isinstance(e, A.ArrayLit):
             parts = array_parts(base(hint)) if hint else None
-            elem = parts[0] if parts else None
+            elem = parts[0] if parts else (slice_elem(base(hint)) if hint else None)
             values = []
             if e.repeat:
                 value = self._expr(e.items[0], env, elem)
@@ -324,7 +338,8 @@ class ConstEvaluator:
             else:
                 for expr in e.items:
                     value = self._expr(expr, env, elem)
-                    elem = _expected(elem, value, expr).ty
+                    inferred = _expected(elem, value, expr).ty
+                    elem = elem or inferred
                     values.append(value.data)
             if not elem:
                 raise CompileError("type annotations needed", code="E0282", span=e.span)
@@ -338,6 +353,8 @@ class ConstEvaluator:
             ty, data = self._expr(e.recv, env)
             index = _expected("usize", self._expr(e.index, env, "usize"), e.index).data
             parts = array_parts(base(ty))
+            if slice_elem(base(ty)) and isinstance(data, (list, bytes)):
+                parts = (slice_elem(base(ty)), len(data))
             if ty == "&[u8]" and isinstance(data, bytes):
                 parts = ("u8", len(data))
             if not parts:
@@ -421,6 +438,11 @@ class ConstEvaluator:
                         raise
             return _UNIT
         if isinstance(e, A.Call) and isinstance(e.callee, A.Ident):
+            if e.callee.name == "Some" and "Some" not in self.functions:
+                self._arity(e, 1)
+                inner = unwrap_generic(hint, "Option") if hint else None
+                item = _expected(inner, self._expr(e.args[0], env, inner), e.args[0])
+                return _Value(f"Option<{inner or item.ty}>", ConstSome(item))
             return self._call(e, env)
         if isinstance(e, A.MethodCall):
             return self._method(e, env, hint)
@@ -433,6 +455,21 @@ class ConstEvaluator:
     def _match(self, pattern, value):
         if isinstance(pattern, A.PatWild):
             return {}
+        if isinstance(pattern, A.PatPath) and unwrap_generic(value.ty, "Option") is not None:
+            if pattern.parts[-1] == "None":
+                return {} if value.data is None else None
+            if pattern.parts[-1] == "Some" and len(pattern.sub) == 1:
+                return self._match(pattern.sub[0], value.data.item) if isinstance(value.data, ConstSome) else None
+        if isinstance(pattern, A.PatRange):
+            for endpoint in (pattern.start, pattern.end):
+                if endpoint and type(value.data) is not type(endpoint.value):
+                    raise CompileError("mismatched pattern range endpoint", code="E0308", span=endpoint.span)
+            if pattern.start and value.data < pattern.start.value:
+                return None
+            if pattern.end and (value.data > pattern.end.value or
+                                (not pattern.inclusive and value.data == pattern.end.value)):
+                return None
+            return {}
         if isinstance(pattern, A.PatLit):
             return {} if pattern.value == value.data else None
         if isinstance(pattern, A.PatIdent):
@@ -443,10 +480,33 @@ class ConstEvaluator:
                 if bindings is not None:
                     return bindings
             return None
+        if isinstance(pattern, A.PatSlice):
+            from .pattern_ir import SliceLayout
+            parts = array_parts(value.ty)
+            if not parts:
+                raise CompileError("expected an array in constant pattern",
+                                   code="E0529", span=pattern.span)
+            layout = SliceLayout.build(pattern, *parts)
+            merged = {}
+            for pat, i in zip(pattern.items, layout.projections()):
+                data = (value.data[layout.prefix:layout.width - layout.suffix]
+                        if i is None else value.data[i])
+                bindings = self._match(pat, _Value(layout.projected_type(i), data))
+                if bindings is None:
+                    return None
+                merged.update(bindings)
+            return merged
         if isinstance(pattern, A.PatTuple):
+            # Unit has no payload. tuple_elems also returns [] for scalars,
+            # so check the type before projecting even a zero-field pattern.
+            if not pattern.items:
+                _expected("()", value, pattern)
+                return {}
             types = tuple_elems(value.ty)
             if len(types) != len(pattern.items):
-                return None
+                raise CompileError(
+                    f"mismatched types: expected a tuple of {len(pattern.items)} elements, "
+                    f"found `{value.ty}`", code="E0308", span=pattern.span)
             merged = {}
             for pat, ty, data in zip(pattern.items, types, value.data):
                 bindings = self._match(pat, _Value(ty, data))
@@ -461,11 +521,19 @@ class ConstEvaluator:
         hints = numeric_bindings(block, hint, env)
         for stmt in block.stmts:
             if isinstance(stmt, A.Let):
-                if stmt.pat or stmt.value is None:
+                if stmt.else_block or stmt.value is None:
                     raise CompileError("this binding is not supported in constants", span=stmt.span)
-                ty = self.checker.norm_type(stmt.ty) or hints.get(id(stmt))
-                val = self._expr(stmt.value, local, ty)
-                local[stmt.name] = _expected(ty, val, stmt)
+                ty = self.checker.norm_type(stmt.ty)
+                val = self._expr(stmt.value, local, ty or hints.get(id(stmt)))
+                val = _expected(ty, val, stmt)
+                if stmt.pat:
+                    bindings = self._match(stmt.pat, val)
+                    if bindings is None:
+                        raise CompileError("refutable pattern in local binding", code="E0005",
+                                           span=stmt.pat.span)
+                    local.update(bindings)
+                else:
+                    local[stmt.name] = val
             elif isinstance(stmt, A.ExprStmt):
                 self._expr(stmt.expr, local)
             else:
@@ -509,7 +577,7 @@ class ConstEvaluator:
     def _method(self, e, env, hint):
         name = e.name
         ty, v = self._expr(e.recv, env, hint if name != "len" else None)
-        if name == "len" and (ty in ("str", "&str") or array_parts(base(ty)) or isinstance(v, bytes)):
+        if name == "len" and (ty in ("str", "&str") or array_parts(base(ty)) or slice_elem(base(ty)) or isinstance(v, bytes)):
             self._arity(e, 0)
             return _Value("usize", len(v.encode("utf-8")) if isinstance(v, str) else len(v))
         if name == "is_ascii" and ty in ("char", "str", "&str"):

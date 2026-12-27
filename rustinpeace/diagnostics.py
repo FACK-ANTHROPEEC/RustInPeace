@@ -10,6 +10,35 @@ from typing import Optional
 from .ast_nodes import Span
 
 
+def name_hint(name, candidates):
+    """Suggest a unique near spelling without exposing internal symbols."""
+    if not 3 <= len(name) <= 96:
+        return None
+    # Keep the work linear per candidate even for large generated modules.
+    def close(other):
+        if name.casefold() == other.casefold():
+            return True
+        a, b = (name, other) if len(name) <= len(other) else (other, name)
+        i = 0
+        while i < len(a) and a[i] == b[i]:
+            i += 1
+        if len(a) != len(b):
+            return a[i:] == b[i + 1:]
+        return (a[i + 1:] == b[i + 1:] or
+                (a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:]))
+
+    match = None
+    for other in candidates:
+        if (abs(len(name) - len(other)) > 1 or other == name
+                or not other.isidentifier() or other.startswith(("_rp_", "_rpmod_"))):
+            continue
+        if close(other):
+            if match and other != match:
+                return None
+            match = other
+    return f"did you mean `{match}`?" if match else None
+
+
 @dataclass
 class Label:
     span: Span
@@ -333,9 +362,48 @@ def render_warning(w, source: str, filename: str, sources=None) -> str:
     return render(w, source, filename, sources)
 
 
+def render_short(err, filename):
+    """One editor-friendly line per diagnostic, including the primary label."""
+    def line(item):
+        span = item.primary_span
+        prefix = ""
+        if span is not None:
+            prefix = f"{getattr(span, 'file', '') or filename}:{span.line}:{span.col}: "
+        code = f"[{item.code}]" if item.code else ""
+        detail = next((lab.message for lab in item.labels if lab.primary and lab.message), "")
+        pieces = [item.title]
+        if detail and detail != item.title:
+            pieces.append(detail)
+        pieces.extend("help: " + text for text in _as_str_list(item.help))
+        message = " ".join(": ".join(pieces).splitlines())
+        return f"{prefix}{item.level}{code}: {message}"
+
+    return "\n".join(line(item) for item in getattr(err, "errors", [err]))
+
+
 # ------------------------------------------------------------------ explain
 
 EXPLANATIONS = {
+    "E0049": "error[E0049]: incompatible generic method\n"
+             "Declare the same number of type parameters as the corresponding trait method.",
+    "E0201": "error[E0201]: duplicate associated item\n"
+             "Each associated type or method has a single definition in an impl.",
+    "E0207": "error[E0207]: unconstrained type parameter\n"
+             "Use the parameter in the implementing type or trait, or declare it on the method that uses it.",
+    "E0259": "error[E0259]: duplicate extern crate name\n"
+             "Remove the second declaration or import the crate with a distinct alias.",
+    "E0260": "error[E0260]: crate name collides with another definition\n"
+             "Use a distinct local alias for an external crate that shares a name with an item.",
+    "E0262": "error[E0262]: reserved lifetime name\n"
+             "Use a named lifetime such as 'a. Rust reserves 'static and '_ for special uses.",
+    "E0276": "error[E0276]: impl has stricter requirements than the trait\n"
+             "A method must accept every type allowed by the trait declaration. Remove the extra bound.",
+    "E0468": "error[E0468]: macro import outside the crate root\n"
+             "Place the extern crate declaration carrying #[macro_use] at the root of the crate.",
+    "E0469": "error[E0469]: requested macro is missing\n"
+             "Check the spelling in #[macro_use(...)] and whether the dependency exports the macro.",
+    "E0521": "error[E0521]: borrowed data escapes its scope\n"
+             "A reference must live long enough for its destination. Review the lifetime required by the call.",
     "E0005": """\
 error[E0005]: refutable pattern in local binding
 
@@ -430,6 +498,24 @@ error[E0716]: temporary value dropped while borrowed
 The borrowed temporary would be destroyed at the end of this statement.
 Bind the owner to a local first, then borrow it in the next statement.
 """,
+    "E0030": """\
+error[E0030]: the lower bound of a range pattern must not exceed its upper bound
+
+An inclusive pattern such as `3..=3` matches one value. An exclusive range
+needs a strictly larger endpoint. Swap the endpoints or remove the empty arm.
+""",
+    "E0579": """\
+error[E0579]: exclusive upper bound cannot be the minimum value
+
+For example, the pattern `..0` cannot match any unsigned integer. Use
+`..=0` to include the endpoint or remove the empty arm.
+""",
+    "E0133": """\
+error[E0133]: call to unsafe function requires an unsafe block
+
+Check the function's safety requirements at the call site. Prefer a checked
+operation when the required invariant cannot be established.
+""",
     "E0131": """\
 error[E0131]: main function is not allowed to have generic parameters
 
@@ -483,6 +569,21 @@ error[E0436]: functional record update syntax requires a struct
 
 Use `..base` with an instance of the same struct. Enum variant fields
 must be written explicitly.
+""",
+    "E0528": """\
+error[E0528]: an array pattern requires more elements than the array holds
+
+Reduce the number of required fields on either side of `..`.
+""",
+    "E0527": """\
+error[E0527]: an array pattern has the wrong number of elements
+
+Match every element or use `..` to skip the remaining elements.
+""",
+    "E0529": """\
+error[E0529]: expected an array or slice for a slice pattern
+
+For a vector, match its slice view with `v.as_slice()`.
 """,
     "E0023": """\
 error[E0023]: this pattern has the wrong number of fields
@@ -611,6 +712,25 @@ Common ways to hit this here:
    and `.sum()` only works on `i64` / `f64` elements.
 4. A generic bound is not satisfied: e.g. `fn dup<T: Copy>` called with a
    `String`, or a user-declared trait bound without a matching `impl`.
+""",
+    "E0283": """\
+error[E0283]: type annotations needed
+
+More than one trait implementation can satisfy this call. Give the
+result an explicit type so the compiler can select a single conversion.
+""",
+    "E0310": """\
+error[E0310]: the parameter type may not live long enough
+
+The callee needs a type whose contained references remain valid for
+a longer lifetime. Add a matching outlives bound to the caller's type
+parameter or pass an owned value without short-lived references.
+""",
+    "E0719": """\
+error[E0719]: associated type specified more than once
+
+A trait bound assigns the same associated type twice. Keep a single
+binding for each associated name in the bound.
 """,
     "E0282": """\
 error[E0282]: type annotations needed
@@ -820,6 +940,12 @@ error[E0433]: failed to resolve: use of undeclared type or module
 
 A path like `Foo::Bar` references a type or module that has not been declared
 in scope. Define the enum/struct/module or fix the path prefix.
+""",
+    "E0434": """\
+error[E0434]: can't capture dynamic environment in a fn item
+
+A nested function can refer to other items but cannot capture variables
+from its enclosing function. Pass the values as arguments or use a closure.
 """,
     "E0435": """\
 error[E0435]: attempt to use a non-constant value in a constant
@@ -1159,6 +1285,18 @@ error[E0038]: the trait is not dyn compatible
 A trait can only be used as `dyn Trait` if its methods are dispatchable:
 no method may mention `Self` in its parameter or return type (other than the
 receiver), and any associated type must be specified on the trait object.
+""",
+    "E0220": """\
+error[E0220]: associated type not found
+
+A type parameter may name an associated type only through a trait bound
+that declares it. Check the spelling and the bounds on the parameter.
+""",
+    "E0221": """\
+error[E0221]: ambiguous associated type
+
+Two bounds on the same type parameter declare the same associated name.
+Remove the unnecessary bound or use distinct associated type names.
 """,
     "E0191": """\
 error[E0191]: associated type must be specified for trait object

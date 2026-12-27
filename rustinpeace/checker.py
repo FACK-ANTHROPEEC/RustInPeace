@@ -16,7 +16,8 @@ from .checker_types import (  # re-exported for codegen and callers
     mentions_typevar, norm_unknown, parse_format, slice_elem, split_args, subst_assoc, subst_type,
     trait_attr, tuple_elems, type_head, unknown,
 )
-from .diagnostics import CompileError, Label, Warning
+from .diagnostics import CompileError, Label, Warning, name_hint
+from collections import ChainMap
 import re as _re
 from .types import strip_all_refs, unwrap_generic
 from .checker_borrow import BorrowMixin
@@ -45,9 +46,10 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
         self.errors = []       # accumulated CompileErrors (checker keeps going)
         self.warnings = []     # lint warnings (unused vars, dead code, ...)
         self.fn_vars = {}      # id(Var) -> (name, Var, span) for bindings in the current fn
-        self.cur_allows = set()  # expanded #[allow(...)] lints for the current fn
+        self.cur_allows = {}  # resolved lint levels for the current fn
         self.use_decls = []    # (module, local, path, span, allows)
         self.module_imports = {}
+        self.block_imports = ()  # active lexical import keys, innermost first
         self.module_import_uses = {}
         self.referenced = set()  # fns referenced by other fns (dead_code lint)
         self._warned = set()
@@ -71,10 +73,12 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
         self.trait_supertraits = {}  # trait name -> [supertrait names]
         self.trait_default_infos = []  # FnInfos for trait default method bodies
         self.trait_assoc = {}      # trait name -> [assoc type names]
+        self.impl_patterns = {}    # (trait, target head) -> (type pattern, impl parameters)
         self.trait_impl_assoc = {} # (trait name, target type) -> {assoc name: concrete type}
         self.iter_items = {}       # type name -> Item type for `impl Iterator for Type`
         self.from_iter_impls = {   # (target_head, elem_type_or_None) -> runtime helper
             ("Vec", None): "_rp_collect",
+            ("VecDeque", None): "_RpDeque",
             ("String", "char"): "_rp_collect_string",
             ("String", "String"): "_rp_collect_string",
             ("String", "str"): "_rp_collect_string",
@@ -206,6 +210,7 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
             raise CompileError(
                 f"cannot find trait `{name}` in this scope", code="E0405", span=span,
                 labels=[Label(span, "not found in this scope", True)] if span is not None else None)
+        self._trait_bindings(name, (), span)
         assoc = self.trait_assoc.get(name) or []
         if assoc:
             raise CompileError(
@@ -213,6 +218,9 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
                 code="E0191", span=span,
                 labels=[Label(span, f"the value of the associated type `{assoc[0]}` in `{name}` must be specified", True)] if span is not None else None)
         for mname, tm in self.traits[name].items():
+            if tm.tparams:
+                raise CompileError(f"the trait `{name}` is not dyn compatible", code="E0038", span=span,
+                                   note=f"method `{mname}` has generic type parameters")
             if "Self" in (tm.ret or "") or any("Self" in p.ty for p in tm.params):
                 raise CompileError(
                     f"the trait `{name}` is not dyn compatible",
@@ -251,7 +259,7 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
         eh, eargs = type_head(expected or "")
         ah, aargs = type_head(actual or "")
         if eh and eh == ah and eargs is not None and aargs is not None and len(eargs) == len(aargs):
-            if eh in ("Vec", "Box", "Option", "Result", "HashSet", "BTreeMap", "HashMap", "Iter"):
+            if eh in ("Vec", "VecDeque", "Box", "Option", "Result", "HashSet", "BTreeMap", "HashMap", "Iter"):
                 return all((compat(ea, aa) or self._dyn_coerce(ea, aa, span))
                            for ea, aa in zip(eargs, aargs))
         return False
@@ -287,14 +295,14 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
     }
 
     def expand_allows(self, allows):
-        out = set()
-        for a in allows or []:
-            if a in ("warnings", "all"):
-                out.add("*")
-            elif a in self.UNUSED_GROUPS:
-                out |= self.UNUSED_GROUPS[a]
-            else:
-                out.add(a)
+        out = {}
+        for directive in allows or []:
+            level, category = directive if isinstance(directive, tuple) else ("allow", directive)
+            if category in ("warnings", "all"):
+                category = "*"
+            for name in self.UNUSED_GROUPS.get(category, (category,)):
+                if out.get(name, out.get("*")) != "forbid":
+                    out[name] = level
         return out
 
     def bind_var(self, name, ty, mutable=False, span=None):
@@ -303,12 +311,13 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
             self.fn_vars[id(v)] = (name, v, span)
         return v
 
-    def _lint_allowed(self, category, allows=None):
-        s = self.cur_allows if allows is None else self.expand_allows(allows)
-        return "*" in s or category in s
+    def _lint_level(self, category, allows=None, default="warn"):
+        levels = self.cur_allows if allows is None else self.expand_allows(allows)
+        return levels.get(category, levels.get("*", default) if default == "warn" else default)
 
     def warn(self, category, title, span, label="", note=None, help=None, allows=None):
-        if self._lint_allowed(category, allows):
+        level = self._lint_level(category, allows)
+        if level == "allow":
             return
         key = (category, getattr(span, "file", ""), getattr(span, "line", 0),
                getattr(span, "col", 0), title)
@@ -318,7 +327,11 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
         labels = None
         if span is not None:
             labels = [Label(span, label, True)]
-        self.warnings.append(Warning(title, span=span, labels=labels, note=note, help=help))
+        if level in ("deny", "forbid"):
+            self.errors.append(CompileError(title, span=span, labels=labels,
+                                            note=f"`{category}` lint level is `{level}`", help=help))
+        else:
+            self.warnings.append(Warning(title, span=span, labels=labels, note=note, help=help))
 
     def emit_fn_warnings(self, fn):
         for _vid, (name, var, span) in list(self.fn_vars.items()):
@@ -336,11 +349,19 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
 
     @property
     def uses(self):
-        return self.module_imports.setdefault(self.cur_module, {})
+        imports = self.module_imports.setdefault(self.cur_module, {})
+        if not self.block_imports:
+            return imports
+        return ChainMap(*(self.module_imports[k] for k in self.block_imports), imports)
 
-    @property
-    def used_imports(self):
-        return self.module_import_uses.setdefault(self.cur_module, set())
+    def mark_imports(self, *names):
+        # Charge each use to its defining scope, even when an identically
+        # named import exists in a parent or sibling block.
+        for name in names:
+            for key in (*self.block_imports, self.cur_module):
+                if name in self.module_imports.get(key, ()):
+                    self.module_import_uses.setdefault(key, set()).add(name)
+                    break
 
     def _warn_unused_imports(self):
         for module, local, path, span, allows in self.use_decls:
@@ -364,9 +385,11 @@ class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
             labels=[Label(span, f"expected `{expected}`, found `{found}`", True)])
 
     def no_method(self, name, ty, span):
+        head, _ = type_head(strip_all_refs(ty))
+        candidates = (method for target, method in self.methods if target == head)
         raise CompileError(
             f"no method named `{name}` found for type `{ty}` in the current scope",
-            code="E0599", span=span)
+            code="E0599", span=span, help=name_hint(name, candidates))
 
     def build_hir(self):
         """Lower this finished Checker state into an immutable typed `HirProgram`."""

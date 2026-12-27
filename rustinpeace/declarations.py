@@ -8,34 +8,22 @@ from .diagnostics import CompileError, Label
 
 # Type arguments in the bundled subset, excluding lifetimes and allocators.
 _BUILTINS = {
+    "Cow": 1, "std::borrow::Cow": 1, "std::str::Bytes": 0,
     "String": 0, "OsString": 0, "File": 0, "Stdout": 0, "Stdin": 0, "Stderr": 0,
+    "Path": 0, "PathBuf": 0, "OsStr": 0,
+    "std::path::Path": 0, "std::path::PathBuf": 0, "std::ffi::OsStr": 0, "std::ffi::OsString": 0,
     "Formatter": 0, "fmt::Error": 0,
     "StdinLock": 0, "Cursor": 1, "io::Cursor": 1,
     "io::Stdout": 0, "io::Stdin": 0, "io::Stderr": 0, "io::Error": 0, "Error": 0,
     "std::io::Error": 0, "std::fs::File": 0, "BufReader": 1, "io::BufReader": 1,
-    "Box": 1, "Option": 1, "Result": 2, "Vec": 1, "HashSet": 1, "HashMap": 2,
-    "BTreeMap": 2, "Once": 1, "IntoIter": 1, "Iter": 1, "Chars": 0,
+    "Box": 1, "Option": 1, "Result": 2, "Vec": 1, "VecDeque": 1, "HashSet": 1, "HashMap": 2,
+    "BTreeMap": 2, "Once": 1, "Peekable": 1, "Fuse": 1, "IntoIter": 1, "Iter": 1, "Chars": 0,
     "Args": 0, "ArgsOs": 0, "Range": 1, "RangeInclusive": 1,
     "std::vec::Vec": 1, "std::string::String": 0, "std::boxed::Box": 1,
+    "std::collections::VecDeque": 1, "std::collections::vec_deque::VecDeque": 1,
     "std::collections::HashMap": 2, "std::collections::BTreeMap": 2,
     "std::collections::HashSet": 1, "std::option::Option": 1, "std::result::Result": 2,
 }
-
-
-def _children(ty):
-    if isinstance(ty, ir.RefType):
-        return (ty.inner,)
-    if isinstance(ty, (ir.ArrayType, ir.SliceType)):
-        return (ty.elem,)
-    if isinstance(ty, ir.NamedType):
-        return ty.args
-    if isinstance(ty, ir.TupleType):
-        return ty.elems
-    if isinstance(ty, ir.FnType):
-        return ty.params + (ty.ret,)
-    if isinstance(ty, ir.AssocType):
-        return (ty.base,)
-    return ()
 
 
 def _record_fields(item):
@@ -69,7 +57,8 @@ class Declarations:
                            if isinstance(it, A.UseDecl) and it.alias and it.path[-1] in self.arity})
         self.types = {}
 
-    def validate(self, text, span, params=(), *, signature=False, sized=False):
+    def validate(self, text, span, params=(), *, signature=False, sized=False,
+                 qualified_projections=False):
         if not text:
             return
         try:
@@ -87,6 +76,12 @@ class Declarations:
             if signature and isinstance(part, ir.WildcardType):
                 raise CompileError("the placeholder `_` is not allowed in item signatures",
                                    code="E0121", span=span)
+            if isinstance(part, ir.AssocType) and part.trait is not None:
+                # Bound selection and associated type substitution run in the
+                # generic function pass. Other contexts have no such pass yet.
+                if not qualified_projections or not isinstance(part.base, ir.ParamType):
+                    raise CompileError("qualified projections require a generic function signature",
+                                       span=span)
             if isinstance(part, ir.NamedType):
                 name = part.name
                 if name.startswith("dyn "):
@@ -104,15 +99,19 @@ class Declarations:
                     raise CompileError(f"`{name}` takes {n} generic arguments but {len(part.args)} were supplied",
                                        code="E0107", span=span,
                                        labels=[Label(span, f"expected {n} generic arguments", True)])
-            pending.extend(reversed(_children(part)))
+            pending.extend(reversed(ir.children(part)))
         return ty
 
     def _signature(self, fn, outer):
         params = outer | {p.name for p in fn.tparams}
         _unique((p.name for p in fn.params if p.name != "_"), fn.span, "E0415")
+        for tp in fn.tparams:
+            if tp.maybe_unsized and (fn.ret == tp.name or any(p.ty == tp.name for p in fn.params)):
+                raise CompileError(f"the size for values of type `{tp.name}` cannot be known at compilation time",
+                                   code="E0277", span=tp.span, help="use a reference or remove `?Sized`")
         for p in fn.params:
-            self.validate(p.ty, p.span, params, signature=True, sized=True)
-        self.validate(fn.ret, fn.span, params, signature=True, sized=True)
+            self.validate(p.ty, p.span, params, signature=True, sized=True, qualified_projections=True)
+        self.validate(fn.ret, fn.span, params, signature=True, sized=True, qualified_projections=True)
 
     def _record(self, item):
         if isinstance(item, A.StructDecl):
@@ -144,7 +143,7 @@ class Declarations:
             t = pending.pop()
             if isinstance(t, ir.ParamType):
                 names.discard(t.name)
-            pending.extend(_children(t))
+            pending.extend(ir.children(t))
         for p in item.tparams:
             if p.name in names:
                 raise CompileError(f"type parameter `{p.name}` is never used",
@@ -164,7 +163,7 @@ class Declarations:
                 if not recursive:
                     direct.add(ty.name)
             recursive |= isinstance(ty, ir.NamedType) and ty.name == item.name
-            pending.extend((sub, recursive) for sub in _children(ty))
+            pending.extend((sub, recursive) for sub in ir.children(ty))
         for param in item.tparams:
             if param.name not in used:
                 raise CompileError(f"type parameter `{param.name}` is never used",
@@ -228,7 +227,7 @@ class Declarations:
                             inline[name].add(params[t.name])
                             changed = True
                     elif isinstance(t, (ir.ArrayType, ir.TupleType)):
-                        pending.extend(_children(t))
+                        pending.extend(ir.children(t))
                     elif isinstance(t, ir.NamedType) and t.name in inline:
                         edges[name].add(t.name)
                         pending.extend(t.args[i] for i in inline[t.name] if i < len(t.args))
