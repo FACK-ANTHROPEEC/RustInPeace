@@ -98,7 +98,7 @@ class TestHirLowering(unittest.TestCase):
         self.assertEqual(resolved.trait_name, "Double")
         self.assertEqual(resolved.ret_type, "i64")
         hir = checker.build_hir()
-        self.assertEqual(set(hir.cfgs.keys()), {"helper", "main"})
+        self.assertEqual(set(hir.cfgs), {"helper", "main", "<Num as Double>::dbl"})
         self.assertIsNotNone(hir.trait_resolver.resolve_method("Num", "dbl"))
 
     def test_validate_hir_catches_invariants(self):

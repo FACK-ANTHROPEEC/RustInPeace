@@ -12,7 +12,8 @@ snippet) carrying its own metadata in ``//@`` header comments:
 
 Usage:
     python tools/parity.py                 # run every case through rustinpeace and
-                                           # compare with rustc (if installed) and golden
+                                           # compare with rustc if installed, else golden
+    python tools/parity.py --require-rustc # require a live reference compiler
     python tools/parity.py --record        # (re)record golden.json from rustc
     python tools/parity.py --rp-only       # skip rustc, compare with golden.json only
     python tools/parity.py [substring]     # filter cases by filename substring
@@ -23,14 +24,24 @@ comparison for unittest.
 """
 from __future__ import annotations
 
+import argparse
+import codecs
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from rustinpeace.compiler import compile_file
+from rustinpeace.diagnostics import CompileError
+
 PARITY_DIR = ROOT / "tests" / "parity"
 GOLDEN_PATH = PARITY_DIR / "golden.json"
 
@@ -41,23 +52,53 @@ _META_RE = re.compile(r"^//@\s*([a-z-]+)\s*:?\s*(.*)$")
 def parse_meta(path: Path) -> dict:
     """Read `//@ key: value` header comments from a case file."""
     meta: dict = {"args": [], "stdin": "", "release": False, "error": [], "panic": None}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    text = path.read_text(encoding="utf-8")
+    # A checkout with automatic CRLF conversion must use the same snapshot.
+    meta["source_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    seen = set()
+    for line in text.splitlines():
         m = _META_RE.match(line.strip())
         if not m:
-            if line.strip().startswith("//@") is False and line.strip():
+            if line.strip() == "//@":
+                continue  # Empty separators in the original parity corpus.
+            if line.strip().startswith("//@"):
+                raise ValueError(f"{path}: malformed parity directive {line.strip()!r}")
+            if line.strip() and not line.strip().startswith("//"):
                 break
             continue
         key, val = m.group(1), m.group(2).strip()
+        if key in seen:
+            raise ValueError(f"{path}: duplicate parity directive {key!r}")
+        seen.add(key)
         if key == "args":
             meta["args"] = val.split() if val else []
         elif key == "stdin":
-            meta["stdin"] = val.encode("utf-8").decode("unicode_escape")
+            meta["stdin"] = codecs.decode(val.encode("ascii", "backslashreplace"), "unicode_escape")
         elif key == "release":
+            if val:
+                raise ValueError(f"{path}: release takes no value")
             meta["release"] = True
         elif key == "error":
-            meta["error"] = val.split()
+            codes = val.split()
+            if not codes or (codes != ["*"] and not all(re.fullmatch(r"E\d{4}", c) for c in codes)):
+                raise ValueError(f"{path}: expected error codes or a single *")
+            meta["error"] = codes
         elif key == "panic":
+            if not val:
+                raise ValueError(f"{path}: expected a panic message")
             meta["panic"] = val
+        elif key == "edition":
+            if val not in ("2015", "2018", "2021", "2024"):
+                raise ValueError(f"{path}: unsupported edition {val!r}")
+            meta["edition"] = val
+        elif key == "exit":
+            if not val.isdecimal() or not 0 <= int(val) <= 255:
+                raise ValueError(f"{path}: expected an exit code in 0..255")
+            meta["exit"] = int(val)
+        else:
+            raise ValueError(f"{path}: unknown parity directive {key!r}")
+    if sum((bool(meta["error"]), bool(meta["panic"]), "exit" in meta)) > 1:
+        raise ValueError(f"{path}: error, panic and exit directives are mutually exclusive")
     return meta
 
 
@@ -65,116 +106,112 @@ def _norm(s: str) -> str:
     return s.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def run_rustc(case: Path, meta: dict, workdir: Path):
-    """Compile (and run) with rustc. Returns dict(mode, stdout, exit, codes, stderr)."""
-    exe = workdir / (case.stem + ".rustc.exe")
-    flags = ["-O"] if meta["release"] else []
-    cp = subprocess.run(
-        ["rustc", *flags, str(case), "-o", str(exe)],
-        capture_output=True, text=True, timeout=120,
-    )
-    if cp.returncode != 0:
-        err = cp.stderr
-        return {
-            "mode": "compile-fail",
-            "stdout": "",
-            "exit": cp.returncode,
-            "codes": sorted(set(_ERR_CODE_RE.findall(err))),
-            "stderr_head": _norm(err).splitlines()[0] if err else "",
-        }
-    if meta["error"]:
-        # The case declared a compile error but rustc accepted it: record the fact.
-        return {"mode": "unexpected-compile", "stdout": "", "exit": 0, "codes": [],
-                "stderr_head": ""}
-    rp = subprocess.run(
-        [str(exe), *meta["args"]], input=meta["stdin"].encode("utf-8"),
-        capture_output=True, timeout=60,
-    )
-    out = rp.stdout.decode("utf-8", "replace")
-    err = rp.stderr.decode("utf-8", "replace")
+def _run(command, meta, env=None):
+    # Give each executable a fresh working directory. A write by one
+    # implementation must not influence the other or touch the source tree.
+    try:
+        with tempfile.TemporaryDirectory(dir=Path(command[-1]).parent) as cwd:
+            if "somefile" in meta:
+                (Path(cwd) / "somefile.txt").write_bytes(meta["somefile"])
+            cp = subprocess.run(
+                [*command, *meta["args"]], input=meta["stdin"].encode("utf-8"),
+                cwd=cwd, env=dict(os.environ if env is None else env, RUST_BACKTRACE="0"),
+                capture_output=True, timeout=15,
+            )
+    except subprocess.TimeoutExpired:
+        return {"mode": "timeout", "exit": -1, "stdout": "", "codes": [], "stderr": "timeout"}
     return {
-        "mode": "run",
-        "stdout": _norm(out),
-        "exit": rp.returncode,
-        "codes": [],
-        "stderr": _norm(err)[:4000],
+        "mode": "run", "exit": cp.returncode, "codes": [],
+        "stdout": _norm(cp.stdout.decode("utf-8")),
+        "stderr": _norm(cp.stderr.decode("utf-8", "replace")),
     }
 
 
-def run_rustinpeace(case: Path, meta: dict, workdir: Path):
-    """Compile (and run) with rustinpeace. Same result shape as run_rustc."""
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-    cmd = [sys.executable, "-m", "rustinpeace", "run"]
-    if meta["release"]:
-        cmd.append("-O")
-    cmd += [str(case), "--", *meta["args"]]
-    if meta["error"]:
-        cmd = [sys.executable, "-m", "rustinpeace", "check", str(case)]
-    try:
+def run_rustc(case: Path, meta: dict, workdir: Path):
+    """Compile with a real rustc. Toolchain failures must never become oracles."""
+    flags = ["-O"] if meta["release"] else []
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        exe = Path(tmp).resolve() / "case.exe"
         cp = subprocess.run(
-            cmd, cwd=str(ROOT), env=env, input=meta["stdin"].encode("utf-8"),
-            capture_output=True, timeout=120,
+            ["rustc", "--edition", meta.get("edition", "2021"), *flags, str(case), "-o", str(exe)],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=120,
         )
-    except subprocess.TimeoutExpired as e:
-        return {"mode": "timeout", "stdout": _norm((e.stdout or b"").decode("utf-8", "replace")),
-                "exit": -999, "codes": [], "stderr": "timeout"}
-    out = _norm(cp.stdout.decode("utf-8", "replace"))
-    err = _norm(cp.stderr.decode("utf-8", "replace"))
-    codes = sorted(set(_ERR_CODE_RE.findall(err)))
-    if cp.returncode != 0 and (codes or meta["error"]):
-        return {"mode": "compile-fail", "stdout": out, "exit": cp.returncode,
-                "codes": codes, "stderr": err[:4000]}
-    # A runnable program captures the split between its stdout and compile noise:
-    # the CLI prints compile progress on stderr, program stdout is clean.
-    return {"mode": "run", "stdout": out, "exit": cp.returncode, "codes": [],
-            "stderr": err[:4000]}
+        if cp.returncode:
+            err = _norm(cp.stderr)
+            first = next((line for line in err.splitlines() if line.startswith("error")), "")
+            if (not first or "internal compiler error" in err or "linking with" in err
+                    or "linker `" in err or cp.returncode != 1):
+                raise RuntimeError(f"rustc failed for {case.name}: {err[:1200]}")
+            return {"mode": "compile-fail", "stdout": "", "exit": cp.returncode,
+                    "codes": sorted(set(_ERR_CODE_RE.findall(err))), "stderr_head": first}
+        if meta["error"]:
+            return {"mode": "unexpected-compile", "stdout": "", "exit": 0, "codes": []}
+        return _run([str(exe)], meta)
 
 
-def _panic_line(stderr: str) -> str:
-    for line in stderr.splitlines():
-        if "panicked at" in line:
-            return line.strip()
-    return ""
+def run_rustinpeace(case: Path, meta: dict, workdir: Path):
+    """Keep compiler diagnostics separate from the program's own stderr."""
+    try:
+        source = compile_file(case, release=meta["release"])
+    except CompileError as exc:
+        errors = getattr(exc, "errors", [exc])
+        if any("internal codegen error" in err.title for err in errors):
+            raise
+        return {"mode": "compile-fail", "exit": 1, "stdout": "",
+                "codes": sorted({e.code for e in errors if e.code}), "stderr": str(exc)}
+    if meta["error"]:
+        return {"mode": "unexpected-compile", "stdout": "", "exit": 0, "codes": []}
+    env = dict(os.environ, RUSTINPEACE_RELEASE="1" if meta["release"] else "0")
+    with tempfile.TemporaryDirectory(dir=workdir) as tmp:
+        script = Path(tmp).resolve() / (case.stem + ".py")
+        script.write_text(source, encoding="utf-8")
+        flags = ["-OO"] if meta["release"] else []
+        return _run([sys.executable, "-I", "-S", *flags, str(script)], meta, env)
+
+
+def _expectations(meta, result, compiler):
+    """Check directives against each compiler, including the reference."""
+    if meta["error"]:
+        if result["mode"] != "compile-fail":
+            return [f"{compiler} expected compile error, got {result['mode']}"]
+        return [f"{compiler} missing error code {code} (got {result['codes']})"
+                for code in meta["error"] if code != "*" and code not in result["codes"]]
+    if result["mode"] != "run":
+        detail = result.get("stderr_head") or result.get("stderr", "")
+        return [f"{compiler} expected run, got {result['mode']}: {detail[:500]}"]
+    if meta["panic"]:
+        if result["exit"] != 101 or meta["panic"] not in result["stderr"]:
+            return [f"{compiler} expected panic {meta['panic']!r}, got "
+                    f"exit={result['exit']} stderr={result['stderr'][:500]}"]
+    elif result["exit"] != meta.get("exit", 0):
+        return [f"{compiler} expected exit={meta.get('exit', 0)}, got "
+                f"exit={result['exit']} stderr={result['stderr'][-500:]}"]
+    return []
 
 
 def compare(meta: dict, got: dict, want: dict) -> list[str]:
-    """Compare two result dicts under the case's declared metadata."""
-    problems: list[str] = []
-    if meta["error"]:
-        if got["mode"] != "compile-fail":
-            problems.append(f"expected compile error, got mode={got['mode']} exit={got['exit']}")
-            return problems
-        for code in meta["error"]:
-            if code == "*":
-                continue
-            if code not in got["codes"]:
-                problems.append(f"missing error code {code} in rustinpeace (got {got['codes']})")
-            if want.get("mode") == "compile-fail" and code not in want.get("codes", []):
-                problems.append(f"declared code {code} not reported by rustc (got {want.get('codes')})")
+    if "source_sha256" in want and meta.get("source_sha256") != want["source_sha256"]:
+        return ["source changed since recording (verify with rustc and run --record)"]
+    problems = _expectations(meta, want, "rustc") + _expectations(meta, got, "rustinpeace")
+    if problems or meta["error"]:
         return problems
-    if want.get("mode") == "compile-fail":
-        problems.append(f"rustc rejects this case ({want.get('codes')}): {want.get('stderr_head')}")
-        return problems
-    if got["mode"] != "run":
-        problems.append(f"expected run, got mode={got['mode']}: {got.get('stderr', '')[:300]}")
-        return problems
-    if _norm(got["stdout"]) != _norm(want.get("stdout", "")):
-        problems.append(
-            "stdout mismatch:\n--- expected ---\n" + _norm(want.get("stdout", ""))[:800]
-            + "\n--- got ---\n" + _norm(got["stdout"])[:800])
-    if meta["panic"]:
-        if meta["panic"] not in got.get("stderr", ""):
-            problems.append(f"panic text {meta['panic']!r} missing from stderr: {got.get('stderr','')[:400]}")
-        if got["exit"] != want.get("exit", 101):
-            problems.append(f"exit code {got['exit']} != expected {want.get('exit', 101)}")
-        return problems
-    if got["exit"] != want.get("exit", 0):
-        problems.append(f"exit code {got['exit']} != expected {want.get('exit', 0)}"
-                        + (f" stderr={got.get('stderr','')[:300]}" if got['exit'] != 0 else ""))
-        if got["exit"] != 0 and got.get("stderr"):
-            problems.append("stderr tail: " + got["stderr"][-400:])
+    for stream in ("stdout", "stderr"):
+        if stream == "stderr" and meta["panic"]:
+            continue  # source paths, backtraces and panic locations are compiler-specific
+        expected, actual = _norm(want[stream]), _norm(got[stream])
+        if expected != actual:
+            problems.append(f"{stream} mismatch:\n--- expected ---\n{expected[:800]}"
+                            f"\n--- got ---\n{actual[:800]}")
     return problems
+
+
+def _portable(result):
+    """Keep compiler output, excluding process IDs and local paths in panic headers."""
+    if result.get("exit") == 101:
+        result = dict(result)
+        result["stderr"] = re.sub(r"(?m)^thread .*? panicked at .*:$",
+                                  "thread 'main' panicked at <source>:", result["stderr"])
+    return result
 
 
 def cases(filter_sub: str = "") -> list[Path]:
@@ -191,57 +228,63 @@ def load_golden() -> dict:
 
 
 def save_golden(data: dict) -> None:
-    GOLDEN_PATH.write_text(json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False) + "\n",
-                           encoding="utf-8")
+    payload = json.dumps(data, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=GOLDEN_PATH.parent, mode="w", encoding="utf-8",
+                                         newline="\n", suffix=".tmp", delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(payload)
+        pending.replace(GOLDEN_PATH)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 def main(argv: list[str]) -> int:
-    args = [a for a in argv if not a.startswith("--")]
-    record = "--record" in argv
-    rp_only = "--rp-only" in argv or "--no-rustc" in argv
-    filter_sub = args[0] if args else ""
-    have_rustc = bool(_which_rustc()) and not rp_only
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("substring", nargs="?", default="")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--record", action="store_true")
+    choice.add_argument("--rp-only", "--no-rustc", action="store_true")
+    choice.add_argument("--require-rustc", action="store_true")
+    options = parser.parse_args(argv)
+    have_rustc = not options.rp_only and _which_rustc()
+    if not have_rustc and (options.record or options.require_rustc):
+        parser.error("rustc is required for this operation")
+    selected = cases(options.substring)
+    if not selected:
+        parser.error("no matching parity cases")
     golden = load_golden()
     workdir = ROOT / "target" / "parity"
     workdir.mkdir(parents=True, exist_ok=True)
     failures = 0
-    total = 0
-    for case in cases(filter_sub):
-        total += 1
+    for case in selected:
         meta = parse_meta(case)
-        if record:
-            if not have_rustc:
-                print(f"[skip] {case.name}: rustc unavailable, cannot record")
-                continue
-            res = run_rustc(case, meta, workdir)
-            golden[case.name] = res
-            print(f"[record] {case.name}: mode={res['mode']} exit={res['exit']} codes={res['codes']}")
-            continue
-        want = golden.get(case.name)
-        if have_rustc:
-            want = run_rustc(case, meta, workdir)
-            if want.get("mode") == "run" and meta["panic"]:
-                # The exact exit code for panics is 101; keep the rustc result as the oracle.
-                pass
+        want = run_rustc(case, meta, workdir) if have_rustc else golden.get(case.name)
         if want is None:
-            print(f"[fail] {case.name}: no golden entry (run with --record)")
-            failures += 1
-            continue
-        got = run_rustinpeace(case, meta, workdir)
-        problems = compare(meta, got, want)
+            problems = ["missing golden entry (run with --record)"]
+        elif options.record:
+            problems = _expectations(meta, want, "rustc")
+            golden[case.name] = dict(_portable(want), source_sha256=meta["source_sha256"])
+        else:
+            got = run_rustinpeace(case, meta, workdir)
+            problems = compare(meta, got, want)
         if problems:
             failures += 1
             print(f"[fail] {case.name}")
-            for p in problems:
-                print("   " + p.replace("\n", "\n   "))
+            for problem in problems:
+                print("   " + problem.replace("\n", "\n   "))
         else:
             print(f"[ ok ] {case.name}")
-    if record:
+    if options.record and not failures:
+        if not options.substring:
+            golden = {case.name: golden[case.name] for case in selected}
         save_golden(golden)
-        print(f"recorded {len(golden)} cases into {GOLDEN_PATH.relative_to(ROOT)}")
-        return 0
-    print(f"\n{total - failures}/{total} parity cases passed")
-    return 1 if failures else 0
+        print(f"recorded {len(selected)} cases into {GOLDEN_PATH.relative_to(ROOT)}")
+    reference = "rustc" if have_rustc else "golden.json"
+    print(f"\n{len(selected) - failures}/{len(selected)} parity cases passed ({reference})")
+    return int(bool(failures))
 
 
 def _which_rustc() -> bool:
@@ -253,4 +296,5 @@ def _which_rustc() -> bool:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main(sys.argv[1:]))

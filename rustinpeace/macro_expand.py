@@ -18,7 +18,7 @@ from .lexer import Token
 _PAIRS = {"(": ")", "[": "]", "{": "}"}
 _CLOSERS = {")", "]", "}"}
 _VALID_SPECS = {"expr", "ident", "ty", "literal", "stmt", "block", "pat", "tt"}
-_LITERAL_KINDS = {"INT", "FLOAT", "STR", "CHAR", "TRUE", "FALSE"}
+_LITERAL_KINDS = {"INT", "FLOAT", "STR", "CHAR", "BYTE", "BYTE_STR", "TRUE", "FALSE"}
 
 
 # ----------------------------------------------------------------- pattern IR
@@ -476,6 +476,7 @@ def _transcribe(
     template: Sequence[Token],
     env: Dict[str, _BindVal],
     call_span: Optional[A.Span] = None,
+    budget=None,
 ) -> List[Token]:
     out: List[Token] = []
     i = 0
@@ -487,6 +488,8 @@ def _transcribe(
             if nxt.kind == "IDENT":
                 val = env.get(nxt.text)
                 if isinstance(val, _TokVal):
+                    if budget:
+                        budget.charge(len(val.tokens), call_span or t.span)
                     out.extend(val.tokens)
                     i += 2
                     continue
@@ -539,18 +542,24 @@ def _transcribe(
                     )
                 for k in range(count):
                     if k > 0 and sep_tok is not None:
+                        if budget:
+                            budget.charge(1, call_span or t.span)
                         out.append(_clone_token(sep_tok, call_span))
                     sub_env = dict(env)
                     for vn in rep_vars:
                         rv = env[vn]
                         assert isinstance(rv, _RepVal)
                         sub_env[vn] = rv.iters[k]
-                    out.extend(_transcribe(inner, sub_env, call_span))
+                    out.extend(_transcribe(inner, sub_env, call_span, budget))
                 continue
             # Escaped `$$` -> `$`
+            if budget:
+                budget.charge(1, call_span or t.span)
             out.append(nxt)
             i += 2
             continue
+        if budget:
+            budget.charge(1, call_span or t.span)
         out.append(t)
         i += 1
     return out
@@ -565,9 +574,11 @@ class MacroExpander:
         self,
         macros: Optional[Union[Dict[str, A.MacroRules], Sequence[A.MacroRules]]] = None,
         max_depth: int = 64,
+        max_tokens: int = 500_000,
     ):
         self.macros: Dict[str, A.MacroRules] = {}
         self.max_depth = max_depth
+        self.remaining_tokens = max_tokens
         self._hygiene_counter = 0
         if isinstance(macros, dict):
             for k, v in macros.items():
@@ -575,6 +586,12 @@ class MacroExpander:
         elif macros:
             for m in macros:
                 self.register(m)
+
+    def charge(self, count, span):
+        """Bound total transcription, including nested calls and siblings."""
+        self.remaining_tokens -= count
+        if self.remaining_tokens < 0:
+            raise CompileError("macro expansion exceeded the token limit", span=span)
 
     def register(self, macro_def: A.MacroRules) -> None:
         self.macros[macro_def.name] = macro_def
@@ -602,7 +619,7 @@ class MacroExpander:
                     mid = self._hygiene_counter
                     rename = {nm: f"__rip_m{mid}_{nm}" for nm in local_names}
                     template = _gensym_template(template, rename)
-                expanded = _transcribe(template, res[1], call_span)
+                expanded = _transcribe(template, res[1], call_span, self)
                 return self.expand_tokens(expanded, depth=depth + 1)
         raise CompileError(
             f"no rules expected the tokens supplied to `{macro_def.name}!`",

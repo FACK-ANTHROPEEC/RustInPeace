@@ -1,0 +1,229 @@
+"""Infer closure captures from resolved place accesses in the checked body."""
+from dataclasses import dataclass, field, fields, is_dataclass
+
+from . import ast_nodes as A
+from .checker_types import base, compat, fn_type_parts, is_float, is_fn_type, is_infer_var, is_int, is_numeric, unknown
+from .diagnostics import CompileError, Label
+from .places import Place, overlaps
+from .types import is_mut_ref
+
+
+@dataclass
+class CaptureFrame:
+    outer: set
+    uses: dict = field(default_factory=dict)
+    depth: int = 0
+    inputs: dict = field(default_factory=dict)
+    outputs: list = field(default_factory=list)
+
+    def record(self, place, kind, node):
+        # Disjoint fields can be captured independently. When accesses
+        # overlap, keep the common parent with the strongest access mode.
+        rank = {"shared": 0, "mut": 1, "move": 2}
+        for old, (mode, source) in list(self.uses.items()):
+            if old.root != place.root or not overlaps(old.path, place.path):
+                continue
+            del self.uses[old]
+            if len(old.path) < len(place.path):
+                place = old
+            if rank[mode] > rank[kind]:
+                kind, node = mode, source
+        self.uses[place] = (kind, node)
+
+
+class ClosureMixin:
+    def _finish_captures(self, e, frame):
+        loans = []
+        e.owned_captures = {}
+        e.closure_kind = "fn"
+        for place, (access, node) in frame.uses.items():
+            name, var = place.root, self.lookup(place.root)
+            if var is None:
+                continue
+            loans.extend(self._held_by(name, var))
+            if access == "move":
+                e.closure_kind = "once"
+            elif access == "mut" and e.closure_kind == "fn":
+                e.closure_kind = "mut"
+            if e.move or access == "move":
+                if name not in e.owned_captures:
+                    e.owned_captures[name] = var.type
+                    captured = A.Ident(name, span=e.span)
+                    captured.ty = var.type
+                    self.move_if_needed(captured)
+                    self._record_capture(Place(name), "shared")
+            elif access == "mut":
+                loans.append(self.borrow_mut(name, e.span, path=place.path,
+                                             through_ref=is_mut_ref(var.type)))
+            else:
+                loans.append(self.borrow_shared(name, e.span, path=place.path,
+                                                through_ref=is_mut_ref(var.type)))
+        e.capture_loans = tuple(loan for loan in loans if loan is not None)
+        e.loans = e.capture_loans
+
+    def _check_closure(self, e, hint=None, params=None):
+        """Check a closure literal. Parameter types come from the annotation,
+        from an expected function type (`hint`), or from an adapter's element
+        type (`params`). Returns the closure's `fn(...)->...` type."""
+        expected = params
+        if expected is None and hint is not None and is_fn_type(hint):
+            expected = fn_type_parts(hint)[0]
+        if expected is not None and len(e.params) != len(expected):
+            n = len(expected)
+            raise CompileError(
+                f"closure is expected to take {n} argument{'s' if n != 1 else ''}, "
+                f"but it takes {len(e.params)}",
+                code="E0593", span=e.span,
+                labels=[Label(e.span, f"expected a closure that takes {n} argument{'s' if n != 1 else ''}", True)])
+        ptys = []
+        for i, p in enumerate(e.params):
+            pty = p.ty
+            if pty is None and expected is not None:
+                cand = expected[i]
+                if cand and (is_infer_var(base(cand)) or not unknown(cand)):
+                    pty = cand
+            if pty is None and expected is None:
+                pty = self.fresh_infer()
+                self.closure_params.add(pty)
+            if pty is None or (unknown(pty) and not is_infer_var(base(pty))):
+                shown = p.name if p.name else "_"
+                raise CompileError(
+                    "type annotations needed", code="E0282", span=p.span,
+                    labels=[Label(p.span, "cannot infer type", True)],
+                    help=f"consider giving this closure parameter an explicit type: `|{shown}: i64|`")
+            ptys.append(pty)
+        outer = self.snapshot_moved()
+        captures = CaptureFrame(set(outer.bindings), depth=len(self.scopes) + 1)
+        # The body has its own borrow state. Keep provenance for references
+        # copied from outside it, separate from the loans needed to call it.
+        for scope in self.scopes:
+            for name, var in scope.items():
+                held = self._held_by(name, var)
+                if held:
+                    captures.inputs[id(var)] = held
+        enclosing_ret = self.cur_ret
+        output = self.norm_type(e.return_type) if e.return_type else None
+        if not output and hint and is_fn_type(hint):
+            candidate = fn_type_parts(hint)[1]
+            if not unknown(candidate):
+                output = candidate
+        self.cur_ret = output or "?"
+
+        loops, self.loop_stack = self.loop_stack, []
+        self.closure_outer.append(captures)
+        self.scopes.append({})
+        # Creating the closure does not execute its body. Check the body in
+        # isolation, then commit only its captures to the surrounding scope.
+        self.borrows = []
+        try:
+            for p, pty in zip(e.params, ptys):
+                if p.pat is not None:
+                    self._check_pattern(p.pat, pty)
+                else:
+                    var = self.bind_var(p.name, pty, False, p.span)
+                    var.declaration = p
+                    self.scopes[-1][p.name] = var
+            if isinstance(e.body, A.BlockExpr):
+                previous_errors = len(self.errors)
+                rt = self.check_block(e.body.block, tail_hint=output, function_body=True)
+                if rt == "?" and len(self.errors) > previous_errors:
+                    raise self.errors.pop()
+                e.body.ty = rt
+            else:
+                rt = self.check_expr(e.body, hint=output)
+                self.check_return_borrow(e.body)
+                self.move_if_needed(e.body)
+            if self.cur_ret != "?":
+                if not compat(self.cur_ret, rt):
+                    self.type_mismatch(self.cur_ret, base(rt), e.body.span)
+                if rt == "!" or not unknown(self.cur_ret):
+                    rt = self.cur_ret
+        finally:
+            self.cur_ret = enclosing_ret
+            self.scopes.pop()
+            self.closure_outer.pop()
+            self.loop_stack = loops
+            outer.restore(self)
+        self._finish_captures(e, captures)
+        ptys = [self.resolve_ty(t) for t in ptys]
+        rt = self.resolve_ty(rt)
+        e.param_types = ptys
+        e.return_loans = tuple(captures.outputs)
+        e.ret_ty = rt
+        return f"fn({','.join(ptys)})->{rt}"
+
+    def _infer_operation(self, e, lt, rt):
+        """Constrain the operands of an unannotated closure without defaulting early."""
+        if lt not in self.closure_params and rt not in self.closure_params:
+            return None
+        if e.op in ("&&", "||"):
+            for t in (lt, rt):
+                if not self.unify_ty(t, "bool"):
+                    self.type_mismatch("bool", t, e.span)
+            return "bool"
+        variable, other, arg = (lt, rt, e.right) if lt in self.closure_params else (rt, lt, e.left)
+        comparison = e.op in ("==", "!=", ">", ">=", "<", "<=")
+        if (isinstance(arg, (A.IntLit, A.FloatLit)) and not arg.suffix
+                or self._is_unsuffixed_int_lit(arg)):
+            self.closure_ops.append((variable, e, arg, other))
+        else:
+            if not self.unify_ty(variable, other):
+                self.type_mismatch(variable, other, arg.span)
+            if not comparison:
+                self.closure_ops.append((variable, e, None, None))
+        return "bool" if comparison else self.resolve_ty(variable)
+
+    def _finish_inference(self, fn):
+        """Resolve locals by binding identity, including shadowed names and tail blocks."""
+        for var, arg, default in self.literal_defaults:
+            if unknown(self.resolve_ty(var)):
+                self.unify_ty(var, default)
+            self._set_inferred_literal(arg, self.resolve_ty(var), default)
+        for var, expr, arg, default in self.closure_ops:
+            ty = self.resolve_ty(var)
+            if unknown(ty):
+                raise CompileError("type annotations needed", code="E0284", span=expr.span,
+                                   help="specify the numeric type on the closure parameter")
+            if arg is not None:
+                self._set_inferred_literal(arg, ty, default, op=expr.op)
+            elif not is_numeric(ty) and ty not in ("String", "str", "bool"):
+                raise CompileError(f"cannot apply `{expr.op}` to `{ty}`", code="E0369", span=expr.span)
+        for name, var, span in self.fn_vars.values():
+            decl = getattr(var, "declaration", None)
+            if not isinstance(decl, A.Let):
+                continue
+            var.type = decl.inferred_ty = self.resolve_ty(var.type)
+            if unknown(var.type):
+                raise CompileError("type annotations needed", code="E0282", span=span,
+                                   labels=[Label(span, "cannot infer type", True)],
+                                   help=f"add a type annotation for `{name}`")
+        if self.closure_params or self.literal_defaults:
+            # Place concrete widths in the HIR before generating arithmetic,
+            # copying, formatting or destruction for the closure body.
+            pending = [fn.body]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, (list, tuple)):
+                    pending.extend(node)
+                elif is_dataclass(node) and not isinstance(node, A.Span):
+                    if getattr(node, "ty", None) and "?" in node.ty:
+                        node.ty = self.resolve_ty(node.ty)
+                    if isinstance(node, A.Closure):
+                        node.param_types = [self.resolve_ty(t) for t in node.param_types]
+                        node.ret_ty = self.resolve_ty(node.ret_ty)
+                    pending.extend(getattr(node, f.name) for f in fields(node) if f.name != "span")
+
+    def _set_inferred_literal(self, arg, ty, default, *, op=None):
+        if is_int(ty) != is_int(default) or is_float(ty) != is_float(default):
+            if op:
+                raise CompileError(f"no implementation for `{ty} {op} {default}`",
+                                   code="E0277", span=arg.span)
+            self.type_mismatch(default, ty, arg.span)
+        arg.ty = ty
+        if is_int(ty):
+            if isinstance(arg, A.Unary):
+                arg.expr.ty = ty
+                n = -arg.expr.value
+            else:
+                n = arg.value
+            self._check_int_range(n, ty, arg.span)

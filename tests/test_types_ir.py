@@ -261,6 +261,15 @@ class TestInferCtx(unittest.TestCase):
         self.assertEqual(ctx.resolve(v0), PrimType("i64"))
         self.assertEqual(ctx.resolve(v1), NamedType("String"))
 
+    def test_failed_unification_does_not_leak_earlier_constraints(self):
+        ctx = InferCtx()
+        item = ctx.fresh()
+        left = NamedType("Result", (item, PrimType("bool")))
+        right = NamedType("Result", (PrimType("i64"), PrimType("char")))
+        self.assertEqual(ctx.unify(left, right), (False, left))
+        self.assertEqual(ctx.resolve(item), item)
+        self.assertTrue(ctx.unify(item, PrimType("u8"))[0])
+
     def test_deep_unification_chain(self):
         ctx = InferCtx()
         vars_ = [ctx.fresh() for _ in range(12)]
@@ -571,6 +580,10 @@ class TestWave12Features(unittest.TestCase):
         src = """
         struct Wrap<T> { val: T }
         struct WrapIter<T> { cur: Option<T> }
+        impl<T> Iterator for WrapIter<T> {
+            type Item = T;
+            fn next(&mut self) -> Option<T> { self.cur.take() }
+        }
         impl<T> IntoIterator for Wrap<T> {
             type Item = T;
             type IntoIter = WrapIter<T>;

@@ -1,7 +1,6 @@
 """Focused unit & CLI subprocess tests for diagnostics.py and cli.py."""
 import json
 import re
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,14 +25,7 @@ from rustinpeace.diagnostics import (
 )
 
 
-def run_cli(*args):
-    return subprocess.run(
-        [sys.executable, "-m", "rustinpeace", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+from tests.cli_support import run_cli
 
 
 class DiagnosticsRenderTest(unittest.TestCase):
@@ -68,11 +60,24 @@ class DiagnosticsRenderTest(unittest.TestCase):
             ],
         )
         out = render(err, src, "test.rs")
+        self.assertIn("--> test.rs:4:9", out)
         self.assertIn("1 | let a = 1;", out)
         self.assertIn("  |     - first borrow here", out)
         self.assertIn(".", out)
         self.assertIn("4 | let d = a;", out)
         self.assertIn("  |         ^ second borrow here", out)
+
+    def test_multifile_primary_label_is_the_jump_target(self):
+        err = CompileError("bad use", labels=[
+            Label(Span(1, 4, 1, 8, file="library.rs"), "defined here", False),
+            Label(Span(2, 5, 2, 9, file="app.rs"), "used here", True),
+        ])
+        err.sources = {"library.rs": "fn demo() {}", "app.rs": "fn start() {\n    demo();\n}"}
+        record = diagnostics_to_list(err)[0]
+        self.assertEqual(record["span"], record["labels"][1]["span"])
+        self.assertIn("--> app.rs:2:5", record["rendered"])
+        self.assertIn("::: library.rs:1:4", record["rendered"])
+        self.assertIn("demo();", record["rendered"])
 
     def test_multiline_span_small_gap(self):
         src = "fn f() {\n    let x = {\n        1\n    };\n}\n"
@@ -161,6 +166,23 @@ class DiagnosticsRenderTest(unittest.TestCase):
 
 
 class DiagnosticsSchemaAndExplainTest(unittest.TestCase):
+    def test_structured_cli_argument_errors(self):
+        for args in [
+            ("--bad", "--error-format=json"),
+            ("--error-format", "json", "--features"),
+            ("--bin", "--error-format=json"),
+            ("a.rs", "b.rs", "--error-format=json"),
+            ("--error-format=json", "--emit=not-a-format"),
+        ]:
+            with self.subTest(args=args):
+                cp = run_cli("check", *args)
+                self.assertEqual(cp.returncode, 2)
+                self.assertEqual(cp.stdout, "")
+                self.assertEqual(json.loads(cp.stderr)[0]["level"], "error")
+        cp = run_cli("check", "--bad", "--", "--error-format=json")
+        self.assertTrue(cp.stderr.startswith("error:"))
+
+
     def test_to_dict_schema(self):
         src = 'let x: i64 = "hi";\n'
         err = CompileError(

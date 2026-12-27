@@ -17,5 +17,5 @@ fn main() {
     let mut c = b.clone();
     c.push(7);
     println!("b = {:?}, c = {:?}", b, c);
-    println!("direct = {}", std::cmp::max(2.5, 1.5));
+    println!("direct = {}", std::cmp::max(25, 15) as f64 / 10.0);
 }

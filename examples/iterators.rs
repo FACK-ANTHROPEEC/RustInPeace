@@ -1,6 +1,4 @@
-// Closures + eager iterator adapters.
-// `.map().filter().enumerate().sum().collect()` all return eager lists under
-// the hood -- lazy evaluation is an optimization, and we don't do those here.
+// Closures and lazy iterators. Each adapter runs as its consumer requests items.
 
 fn apply(f: fn(i64) -> i64, x: i64) -> i64 {
     f(x)
@@ -12,10 +10,10 @@ fn main() {
     let doubled: Vec<i64> = nums.iter().map(|x| x * 2).collect();
     println!("doubled = {:?}", doubled);
 
-    let evens: Vec<i64> = nums.iter().filter(|x| x % 2 == 0).collect();
+    let evens: Vec<i64> = nums.iter().copied().filter(|&x| x % 2 == 0).collect();
     println!("evens = {:?}", evens);
 
-    let squares = nums.iter().map(|x| x * x).sum();
+    let squares: i64 = nums.iter().map(|x| x * x).sum();
     println!("sum of squares = {}", squares);
 
     let total: i64 = nums.iter().sum();
@@ -35,11 +33,11 @@ fn main() {
     println!("weighted sum = {}", weighted);
 
     let k = 3;
-    let over: Vec<i64> = nums.iter().filter(|x| x > k).collect();
+    let over: Vec<i64> = nums.iter().copied().filter(|&x| x > k).collect();
     println!("over {} = {:?}", k, over);
 
     // block-bodied closure: `if` is a value, just like anywhere else
-    let signs: Vec<i64> = nums.iter().map(|x| {
+    let signs: Vec<i64> = nums.iter().map(|&x| {
         if x % 2 == 0 { x } else { -x }
     }).collect();
     println!("signs = {:?}", signs);
@@ -49,21 +47,21 @@ fn main() {
     println!("triple(4) = {}", triple(4));
     println!("apply = {}", apply(|x| x + 1, 10));
 
-    let odd_count = nums.iter().filter(|x| x % 2 != 0).count();
+    let odd_count = nums.iter().copied().filter(|&x| x % 2 != 0).count();
     println!("odd count = {}", odd_count);
 
-    let first_three: Vec<i64> = nums.iter().take(3).collect();
-    let from_three: Vec<i64> = nums.iter().skip(3).collect();
-    let reversed: Vec<i64> = nums.iter().rev().collect();
+    let first_three: Vec<i64> = nums.iter().copied().take(3).collect();
+    let from_three: Vec<i64> = nums.iter().copied().skip(3).collect();
+    let reversed: Vec<i64> = nums.iter().copied().rev().collect();
     println!("take 3 = {:?}, skip 3 = {:?}, rev = {:?}", first_three, from_three, reversed);
 
     let prices: Vec<f64> = vec![1.5, 2.5, 3.0];
-    let bill = prices.iter().map(|p| p * 2.0).sum();
+    let bill: f64 = prices.iter().map(|p| p * 2.0).sum();
     println!("bill = {:.2}", bill);
 
     // adapters work on `chars()` too
     let vowels = "rust in peace".chars()
-        .filter(|c| c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u')
+        .filter(|&c| c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u')
         .count();
     println!("vowels = {}", vowels);
 

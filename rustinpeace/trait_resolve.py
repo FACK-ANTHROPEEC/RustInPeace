@@ -10,15 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Collection, Mapping, Optional, Union
 
-from .checker_types import (
-    is_copy,
-    is_int,
-    is_numeric,
-    satisfies_builtin_trait,
-    subst_assoc,
-    subst_type,
-    type_head,
-)
+from .builtin_traits import supports
+from .checker_types import subst_assoc, subst_type, type_head
 from .types import NamedType, format_type, parse_type, strip_all_refs, strip_refs
 
 
@@ -148,7 +141,8 @@ class TraitResolver:
         for (target, mname), fn_info in getattr(checker, "methods", {}).items():
             inherent_by_target.setdefault(target, {})[mname] = fn_info
             if target not in inherent_tparams and getattr(fn_info, "tparams", None):
-                inherent_tparams[target] = tuple(fn_info.tparams)
+                n = getattr(fn_info, 'impl_param_count', len(fn_info.tparams))
+                inherent_tparams[target] = tuple(fn_info.tparams[:n])
         inherent = [
             ImplRecord(
                 target=target,
@@ -308,27 +302,9 @@ class TraitResolver:
             if _match_target(rec.target, con, tparam_names) is not None or rec.target == head:
                 return True
 
-        derives = self.struct_derives.get(head, set()) | self.enum_derives.get(head, set())
-        if bound in derives:
-            return True
-
-        if bound == "Copy":
-            return is_copy(ty)
-        if bound == "Clone":
-            return is_copy(ty) or con == "String" or head in ("Vec", "Option", "Result")
-        if bound in ("PartialEq", "PartialOrd"):
-            return is_numeric(con) or con in ("bool", "char", "str", "String")
-        if bound in ("Eq", "Ord"):
-            # IEEE floats do NOT implement Eq or Ord.
-            return is_int(con) or con in ("bool", "char", "str", "String")
-        if bound == "Hash":
-            # IEEE floats do NOT implement Hash.
-            return satisfies_builtin_trait("Hash", ty)
-        if bound in ("Display", "Debug"):
-            if bound == "Display":
-                return satisfies_builtin_trait("Display", ty)
-            return is_numeric(con) or con in ("bool", "char", "str", "String")
-        return False
+        if bound == "Default":
+            return bound in (self.struct_derives.get(head, set()) | self.enum_derives.get(head, set()))
+        return supports(ty, bound, self.struct_derives, self.enum_derives)
 
     def check_bounds(self, ty: str, bounds: Collection[str]) -> list[str]:
         """Return the list of trait bounds in `bounds` NOT satisfied by `ty`."""

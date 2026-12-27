@@ -1,0 +1,12 @@
+[package]
+name = "railboard"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+schedule = { path = "schedule" }
+screen = { package = "station-display", path = "display" }
+
+[features]
+compact = ["screen/compact"]
+clock12 = ["screen/clock12"]

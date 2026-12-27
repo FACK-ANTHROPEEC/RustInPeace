@@ -8,10 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 
-def run_cli(*args):
-    return subprocess.run(
-        [sys.executable, "-m", "rustinpeace", *args],
-        cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8")
+from tests.cli_support import run_cli
 
 
 class ExamplesRunTest(unittest.TestCase):
@@ -595,8 +592,8 @@ class ErrorsTest(unittest.TestCase):
             'fn main() { let s = String::from("a"); let t = s; println!("{s}"); }',
             "E0382")
 
-    def test_format_indexed_args_unsupported(self):
-        self.inline_error('fn main() { println!("{0}", 1); }', "positional index")
+    def test_format_indexed_arg_out_of_range(self):
+        self.inline_error('fn main() { println!("{2}", 1); }', "positional argument 2")
 
     def test_char_literal_errors(self):
         self.inline_error("fn main() { let c = ''; }", "empty character literal")
@@ -610,7 +607,7 @@ class ErrorsTest(unittest.TestCase):
         src = ('fn f(s: &str) -> Result<i64, String> { let n = s.parse()?; Ok(n * 2) }\n'
                'fn main() { println!("{:?}", f("21")); }\n')
         py = _compile(src)
-        self.assertIn("_rp_parse_i64", py)
+        self.assertIn("_rp_parse_int(", py)
 
     def test_wrong_arity(self):
         self.inline_error("fn f(x: i64) -> i64 { x }\nfn main() { f(1, 2); }", "E0061")
@@ -702,7 +699,7 @@ class ErrorsTest(unittest.TestCase):
 
 
     def test_closure_needs_annotation_without_context(self):
-        self.inline_error("fn main() { let f = |x| x + 1; }", "E0282")
+        self.inline_error("fn main() { let f = |x| x + 1; }", "E0284")
 
     def test_map_requires_a_closure(self):
         self.inline_error(
@@ -755,10 +752,12 @@ class ErrorsTest(unittest.TestCase):
     def test_slicing_non_sliceable_type(self):
         self.inline_error("fn main() { let x = 1; let r = x[0..1]; }", "E0277")
 
-    def test_slice_bound_must_be_i64(self):
-        self.inline_error(
-            "fn main() { let v: Vec<i64> = vec![1]; let r = v[true..2]; }",
-            "E0308")
+    def test_slice_bound_must_be_usize(self):
+        for bounds in ("true..2", "1u8..4u8", "0i64.."):
+            with self.subTest(bounds=bounds):
+                self.inline_error(
+                    "fn main() { let v: Vec<i64> = vec![1]; let r = v[" + bounds + "]; }",
+                    "E0277")
 
     def test_open_ended_range_outside_slicing(self):
         from rustinpeace.cli import _compile
@@ -777,7 +776,7 @@ class ErrorsTest(unittest.TestCase):
             ("let v: Vec<i64> = vec![1, 2, 3]; let r = &v[..=3];",
              "range end index 3 out of range for slice of length 3"),
             ('let s = String::from("abc"); let r = &s[1..9];',
-             "byte index 9 is out of bounds of `abc`"),
+             "end byte index 9 is out of bounds for string of length 3"),
         ]
         for body, msg in cases:
             with self.subTest(msg=msg):
@@ -786,12 +785,15 @@ class ErrorsTest(unittest.TestCase):
                 self.assertIn("panicked", r.stderr)
                 self.assertIn(msg, r.stderr)
 
+    def test_negative_index_is_a_compile_error(self):
+        r = self.run_source("fn main() { let v = vec![1, 2, 3]; let x = v[-1]; }")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("usize", r.stderr)
+
     def test_index_out_of_bounds_panics(self):
         cases = [
             ("let v: Vec<i64> = vec![1, 2, 3]; let x = v[3];",
              "index out of bounds: the len is 3 but the index is 3"),
-            ("let v: Vec<i64> = vec![1, 2, 3]; let x = v[-1];",
-             "index out of bounds: the len is 3 but the index is -1"),
             ("let mut v: Vec<i64> = vec![1, 2, 3]; v[5] = 0;",
              "index out of bounds: the len is 3 but the index is 5"),
         ]
@@ -839,7 +841,7 @@ class ErrorsTest(unittest.TestCase):
 
     def test_generic_unit_variant_needs_annotation(self):
         self.inline_error(
-            'enum List<T> { Cons(T, List<T>), Nil }\n'
+            'enum List<T> { Cons(T, Box<List<T>>), Nil }\n'
             'fn main() { let x = List::Nil; }', "E0282")
 
     def test_generic_fn_needs_annotation(self):
@@ -862,10 +864,15 @@ class ErrorsTest(unittest.TestCase):
             'impl Pair { fn first(&self) -> i64 { 1 } }\nfn main() {}',
             "must be written")
 
-    def test_generic_methods_not_supported(self):
+    def test_generic_methods(self):
+        r = self.run_source(
+            'struct P { x: i64 }\nimpl P { fn f<T>(&self) -> i64 { self.x } }\n'
+            'fn main() { let p = P { x: 5 }; println!("{}", p.f::<i32>()); }')
+        self.assertEqual(r.returncode, 0, msg=r.stderr)
+        self.assertEqual(r.stdout.strip(), "5")
         self.inline_error(
-            'struct P { x: i64 }\nimpl P { fn f<T>(&self) -> i64 { 1 } }\nfn main() {}',
-            "generic methods are not supported")
+            'struct P<T>(T); impl<T> P<T> { fn f<T>(&self, t: T) {} } fn main() {}',
+            "E0403")
 
     def test_generic_field_access_substitutes_type(self):
         self.inline_error(
@@ -1047,7 +1054,7 @@ class ErrorsTest(unittest.TestCase):
     def test_use_errors(self):
         self.inline_error('use std::cmp::nope;\nfn main() {}', "E0432")
         self.inline_error(
-            'use std::cmp::max;\nfn main() { max(true, false); }', "E0308")
+            'use std::cmp::max;\nfn main() { max(true, 1); }', "E0308")
         self.inline_error(
             'use std::cmp::max;\nfn main() { max(1); }', "E0061")
         self.inline_error(
@@ -1131,9 +1138,7 @@ class ErrorsTest(unittest.TestCase):
         try:
             env = dict(os.environ)
             env["RUST_BACKTRACE"] = "1"
-            r = subprocess.run(
-                [sys.executable, "-m", "rustinpeace", "run", path],
-                cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", env=env)
+            r = run_cli("run", path, env=env)
         finally:
             Path(path).unlink()
         self.assertEqual(r.returncode, 101)
@@ -1396,15 +1401,17 @@ class CliTest(unittest.TestCase):
         self.assertIn("moved", r.stdout)
 
     def test_build_creates_python_file(self):
-        r = run_cli("build", "examples/fib.rs")
-        self.assertEqual(r.returncode, 0, msg=r.stderr)
-        out = ROOT / "target" / "debug" / "fib.py"
-        self.assertTrue(out.is_file())
-        # the "binary" is just Python; it runs standalone
-        run = subprocess.run([sys.executable, str(out)], capture_output=True,
-                             text=True, encoding="utf-8")
-        self.assertEqual(run.returncode, 0)
-        self.assertIn("fib(10) = 55", run.stdout)
+        import tempfile
+        with tempfile.TemporaryDirectory() as work:
+            r = run_cli("build", "examples/fib.rs", cwd=work)
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            out = Path(work) / "target" / "debug" / "fib.py"
+            self.assertTrue(out.is_file())
+            # the "binary" is just Python; it runs standalone
+            run = subprocess.run([sys.executable, str(out)], capture_output=True,
+                                 text=True, encoding="utf-8")
+            self.assertEqual(run.returncode, 0)
+            self.assertIn("fib(10) = 55", run.stdout)
 
     def test_check_ok(self):
         r = run_cli("check", "examples/fib.rs")

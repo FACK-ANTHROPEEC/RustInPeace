@@ -1,0 +1,8 @@
+[package]
+name = "schedule"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies.clock]
+package = "rail-time"
+path = "../rail-time"

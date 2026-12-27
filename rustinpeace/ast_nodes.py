@@ -36,6 +36,12 @@ class FloatLit:
 
 
 @dataclass
+class ByteStrLit:
+    value: bytes
+    span: Span = field(default_factory=_default_span)
+
+
+@dataclass
 class StrLit:
     value: str
     span: Span = field(default_factory=_default_span)
@@ -57,12 +63,15 @@ class CharLit:
 class Ident:
     name: str
     span: Span = field(default_factory=_default_span)
+    turbofish: Optional[list] = None
 
 
 @dataclass
 class Path:
     parts: list
     span: Span = field(default_factory=_default_span)
+    turbofish: Optional[list] = None
+    owner_args: Optional[list] = None  # the T in Type::<T>::method::<U>
 
 
 @dataclass
@@ -124,6 +133,8 @@ class Macro:
     args: list = field(default_factory=list)
     repeat: bool = False       # vec![x; n]
     span: Span = field(default_factory=_default_span)
+    format_names: list = field(default_factory=list)  # (name, index) in formatting arguments
+    debug_only: bool = False
 
 
 @dataclass
@@ -133,6 +144,7 @@ class WriteMacro:
     args: list = field(default_factory=list)
     newline: bool = False
     span: Span = field(default_factory=_default_span)
+    format_names: list = field(default_factory=list)  # (name, index) in formatting arguments
 
 
 @dataclass
@@ -140,6 +152,8 @@ class StructLit:
     name: str
     fields: list               # list of (field_name, expr)
     span: Span = field(default_factory=_default_span)
+    turbofish: Optional[list] = None
+    update: Optional[object] = None   # the base in S { field, ..base }
 
 
 @dataclass
@@ -221,6 +235,7 @@ class Closure:
     body: object                    # expression or BlockExpr
     span: Span = field(default_factory=_default_span)
     move: bool = False              # `move |...| ...`
+    return_type: Optional[str] = None
 
 
 @dataclass
@@ -259,6 +274,8 @@ class PatPath:
     parts: list
     sub: list
     span: Span = field(default_factory=_default_span)
+    field_names: Optional[list] = None  # parallel to sub in a record pattern
+    rest: bool = False
 
 
 @dataclass
@@ -297,21 +314,14 @@ class Block:
 
 
 @dataclass
-class LetPat:
-    name: Optional[str] = None          # None -> tuple pattern; '_' -> wildcard
-    mutable: bool = False
-    items: Optional[list] = None        # list[LetPat] when this is a tuple pattern
-    span: Span = field(default_factory=_default_span)
-
-
-@dataclass
 class Let:
     name: Optional[str]
     ty: Optional[str]
     value: object
     mutable: bool
     span: Span = field(default_factory=_default_span)
-    pat: Optional[object] = None        # LetPat for `let (a, b) = ...`
+    pat: Optional[object] = None        # shares the match pattern grammar
+    else_block: Optional["Block"] = None
 
 
 @dataclass
@@ -359,6 +369,7 @@ class For:
 @dataclass
 class Break:
     span: Span = field(default_factory=_default_span)
+    value: Optional[object] = None
 
 
 @dataclass
@@ -400,6 +411,17 @@ class FnDecl:
     allows: list = field(default_factory=list)      # #[allow(...)] lints
     is_const: bool = False                          # `const fn`
     visibility: str = "private"                     # `pub`, `pub(crate)`, `pub(super)`, ...
+    attrs: list = field(default_factory=list)
+
+
+@dataclass
+class TypeAlias:
+    name: str
+    ty: str
+    span: Span = field(default_factory=_default_span)
+    tparams: list = field(default_factory=list)
+    allows: list = field(default_factory=list)
+    visibility: str = "private"
 
 
 @dataclass
@@ -413,6 +435,7 @@ class StructDecl:
     tuple: bool = False        # `struct Foo(A, B);` positional fields named "0", "1", ...
     visibility: str = "private"
     field_vis: dict = field(default_factory=dict)  # field name -> visibility (only non-private)
+    unit: bool = False
 
 
 @dataclass
@@ -424,6 +447,8 @@ class EnumDecl:
     derives: list = field(default_factory=list)
     allows: list = field(default_factory=list)
     visibility: str = "private"
+    variant_fields: dict = field(default_factory=dict)  # names for record variants
+    default_variant: Optional[str] = None
 
 
 @dataclass
@@ -510,6 +535,7 @@ class ModDecl:
     items: Optional[list] = None   # None -> external `mod name;`
     span: Span = field(default_factory=_default_span)
     visibility: str = "private"
+    source_path: Optional[str] = None
 
 
 @dataclass

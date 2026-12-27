@@ -3,6 +3,8 @@ struct Counter {
 }
 
 impl Iterator for Counter {
+    type Item = i64;
+
     fn next(&mut self) -> Option<i64> {
         if self.n >= 3 {
             None
@@ -27,7 +29,7 @@ fn main() {
     println!("mapped = {:?}", doubled);
 
     let c3 = Counter { n: 1 };
-    let mut total = 0;
+    let mut total = 0i64;
     for v in c3 {
         total = total + v;
     }

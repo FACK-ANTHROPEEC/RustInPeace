@@ -1,5 +1,5 @@
 // block / if / match in arbitrary value positions.
-fn sign_word(n: i64) -> str {
+fn sign_word(n: i64) -> &'static str {
     if n > 0 { "positive" } else if n < 0 { "negative" } else { "zero" }
 }
 

@@ -1,0 +1,4 @@
+# Preserve the bytes used in documented examples and I/O comparisons.
+/examples/word-index/sample.txt text eol=lf
+/examples/data/scores.tsv text eol=lf
+/examples/railboard/schedule/src/departures.txt text eol=lf

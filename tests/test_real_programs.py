@@ -21,6 +21,7 @@ def _run_rust(source: str) -> str:
             [sys.executable, str(out)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=10,
             check=False,
         )
@@ -57,7 +58,7 @@ class RealProgramsTests(unittest.TestCase):
             "\n"
             "fn main() {\n"
             "    let nums = vec![5, 3, 5, 1, 3, 9, 1, 2];\n"
-            "    let seen: HashSet<_> = nums.iter().collect();\n"
+            "    let seen: HashSet<_> = nums.iter().copied().collect();\n"
             "    let mut unique: Vec<i64> = seen.into_iter().collect();\n"
             "    unique.sort_unstable();\n"
             '    println!("{:?}", unique);\n'
@@ -111,7 +112,7 @@ class RealProgramsTests(unittest.TestCase):
             "        .map(|s| s.trim().to_string())\n"
             "        .filter(|s| s.len() > 0)\n"
             "        .collect();\n"
-            "    let total_chars: i64 = words.iter().map(|w| w.len()).sum();\n"
+            "    let total_chars: usize = words.iter().map(|w| w.len()).sum();\n"
             '    println!("count={} chars={}", words.len(), total_chars);\n'
             "}\n"
         )

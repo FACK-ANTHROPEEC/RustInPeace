@@ -1,30 +1,14 @@
-"""Type checker + borrow checker for rustinpeace (entry point).
+"""Type and ownership checking for a flattened program.
 
-The implementation is split by concern into mixins that all compose into
-`Checker`:
+Checker composes the item, statement, expression and library mixins. Its
+driver collects declarations, validates signatures and checks function
+bodies. The type helpers remain re-exported for backends and callers.
 
-    checker_types.py     pure type/format helpers, Var/FnInfo/Borrow records
-    checker_collect.py   item collection: structs, enums, traits, impls, uses
-    checker_borrow.py    moves, borrows, snapshots, NLL-lite last-use expiry
-    checker_stmt.py      fns, blocks, statements, loops
-    checker_pattern.py   pattern checking (let / for / match / if-let / while-let)
-    checker_expr.py      expressions, macros, closures, control-flow exprs
-    checker_call.py      calls, generic inference, methods, trait dispatch
-
-This module owns only construction, the `check()` driver and small shared
-error helpers. It also re-exports the helpers from `checker_types` so
-`from .checker import base, parse_format, trait_attr` keeps working.
-
-This is the part that makes RustInPeace more than a pretty interpreter: it
-tracks ownership (move semantics) and borrows (shared / mutable), and reports
-rustc-flavoured errors like `error[E0382]: use of moved value`.
-
-Borrow checking is *NLL-lite*: a borrow created by `let r = &x;` is carried by
-the reference variable `r` and dies after the last statement of the block that
-mentions `r` (a forward last-use approximation, not rustc's full dataflow).
-Borrows not bound to a variable (e.g. `f(&v)` arguments) are temporaries and
-are released at the end of the call. Any borrow still alive is released at the
-end of the block that created it.
+Ownership is checked on structured control flow. `places` computes projected
+accesses and backwards liveness, `flow` joins initialization and move facts,
+and `checker_loans` propagates reference origins through values and calls.
+This is an approximation of regions over the checked syntax tree. The CFG
+exported by the HIR is a separate view for inspection and analysis.
 """
 from .checker_types import (  # re-exported for codegen and callers
     BUILTIN_BOUNDS, COPY_PRIMS, Borrow, FnInfo, InferCtx, Var, _py_ident, array_parts, base, compat,
@@ -37,28 +21,42 @@ import re as _re
 from .types import strip_all_refs, unwrap_generic
 from .checker_borrow import BorrowMixin
 from .checker_call import CallMixin
+from .checker_collections import CollectionMixin
+from .checker_closures import ClosureMixin
 from .checker_collect import CollectMixin
+from .declarations import Declarations
+from .drop_glue import DropGlue
+from .aliases import Aliases
 from .checker_expr import ExprMixin
+from .checker_generics import GenericMixin
+from .checker_iter import IteratorMixin
+from .checker_io import IoMixin
 from .checker_pattern import PatternMixin
 from .checker_stmt import StmtMixin
+from .checker_values import ValueMixin
 
 
-class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, CallMixin):
-    def __init__(self, program, require_main=True):
+class Checker(CollectMixin, GenericMixin, BorrowMixin, PatternMixin, StmtMixin,
+              ExprMixin, ClosureMixin, IteratorMixin, CollectionMixin, ValueMixin, IoMixin, CallMixin):
+    def __init__(self, program, require_main=True, *, tests=()):
         self.program = program
         self.require_main = require_main
+        self.tests = tests
         self.errors = []       # accumulated CompileErrors (checker keeps going)
         self.warnings = []     # lint warnings (unused vars, dead code, ...)
         self.fn_vars = {}      # id(Var) -> (name, Var, span) for bindings in the current fn
         self.cur_allows = set()  # expanded #[allow(...)] lints for the current fn
-        self.use_decls = []    # (local, path, span, allows) for unused-import lints
-        self.used_imports = set()
+        self.use_decls = []    # (module, local, path, span, allows)
+        self.module_imports = {}
+        self.module_import_uses = {}
         self.referenced = set()  # fns referenced by other fns (dead_code lint)
         self._warned = set()
         self.fns = {}          # name -> FnInfo
         self.methods = {}      # (target, name) -> FnInfo
         self.assoc = {}        # (target, name) -> FnInfo
         self.structs = {}      # name -> [(field, type)]
+        self.unit_structs = set()
+        self.variant_fields = {}
         self.tuple_structs = {}  # name -> bool (positional tuple struct)
         self.enums = {}        # name -> {variant: [types] | None}
         self.struct_tparams = {}   # name -> list[TypeParam]
@@ -81,12 +79,11 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
             ("String", "String"): "_rp_collect_string",
             ("String", "str"): "_rp_collect_string",
             ("HashMap", None): "_rp_collect_map",
-            ("BTreeMap", None): "_rp_collect_map",
+            ("BTreeMap", None): "_rp_collect_btree",
             ("HashSet", None): "_rp_collect_set",
         }
         self.trait_impls = {}      # trait -> {target type: {method name: FnInfo}}
         self.from_impls = {}       # (src type, dst type) -> FnInfo for `impl From<Src> for Dst`
-        self.uses = {}             # local name -> full path tuple (mini-std imports)
         self.consts = {}           # const name -> (type, evaluated value)
         self.statics = {}          # static name -> (type, mutable, expr, span)
         self.cur_tbounds = {}      # type param name -> [bound] in the fn being checked
@@ -96,17 +93,25 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
         self.borrows = []
         self.unsafe_depth = 0
         self.loop_second_pass = False
+        self.loop_stack = []
+        self.flow_reachable = True
         self.borrow_target = None
-        self._uses_cache = {}
-        self.closure_outer = []     # stack of id(var) sets for outer captures
+        self.closure_outer = []     # resolved accesses in each enclosing closure
         self.infer = InferCtx()
+        self.closure_params = set()
+        self.literal_defaults = []
+        self.closure_ops = []
 
     def check(self):
+        self.aliases = Aliases(self.program).resolve()
         self._collect_traits_guarded()
         self._collect_consts()
         self._normalize_types()
+        self.declarations = Declarations(self.program)
+        self.declarations.check(self.errors)
+        self.drop_check = DropGlue(self.program)
         self.collect()
-        self._check_statics()
+        self._check_initializers()
         for fn in list(self.fns.values()):
             self._check_one(fn)
         for fn in list(self.methods.values()):
@@ -130,9 +135,41 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
                     help="add `fn main() { ... }` or instantiate `Checker(program, require_main=False)` for library snippets",
                 )
             )
+        if self.require_main and "main" in self.fns:
+            self._check_entry(self.fns["main"])
+        for test in self.tests:
+            self.referenced.add(test.symbol)
+            if test.symbol in self.fns:
+                self._check_entry(self.fns[test.symbol], test=True)
+        self.cur_module = ()
         self._warn_unused_imports()
         self._warn_dead_code()
         return self
+
+    def _check_entry(self, fn, *, test=False):
+        if fn.tparams:
+            self.errors.append(CompileError(
+                "functions used as tests cannot have type parameters" if test else
+                "`main` function is not allowed to have generic parameters",
+                code=None if test else "E0131", span=fn.span))
+        if fn.params:
+            self.errors.append(CompileError(
+                "functions used as tests can not have any arguments" if test else
+                "`main` function has wrong type",
+                code=None if test else "E0580", span=fn.span,
+                help="read command line arguments with `std::env::args()`" if not test else None))
+        # The supported Termination implementations recurse into Result::Ok.
+        ret = fn.ret
+        while True:
+            head, args = type_head(ret)
+            if head != "Result" or not args or len(args) != 2:
+                break
+            ret = args[0]
+        if ret not in ("()", "!"):
+            self.errors.append(CompileError(
+                f"the trait bound `{ret}: Termination` is not satisfied",
+                code="E0277", span=fn.span,
+                help="use `()` or `Result<(), E>` for the return type"))
 
     def _check_one(self, fn):
         try:
@@ -273,7 +310,8 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
     def warn(self, category, title, span, label="", note=None, help=None, allows=None):
         if self._lint_allowed(category, allows):
             return
-        key = (category, getattr(span, "line", 0), getattr(span, "col", 0), title)
+        key = (category, getattr(span, "file", ""), getattr(span, "line", 0),
+               getattr(span, "col", 0), title)
         if key in self._warned:
             return
         self._warned.add(key)
@@ -296,18 +334,25 @@ class Checker(CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, Cal
                           label="not needed",
                           help=f"consider removing `mut`: `let {name} = ...`")
 
+    @property
+    def uses(self):
+        return self.module_imports.setdefault(self.cur_module, {})
+
+    @property
+    def used_imports(self):
+        return self.module_import_uses.setdefault(self.cur_module, set())
+
     def _warn_unused_imports(self):
-        for local, path, span, allows in getattr(self, "use_decls", []):
-            if local == "Vec":
-                continue        # type import; usage is not tracked per-type
-            if local in self.used_imports:
+        for module, local, path, span, allows in self.use_decls:
+            if local in self.module_import_uses.get(module, ()) or local.startswith("_"):
                 continue
             self.warn("unused_imports", f"unused import: `{'::'.join(path)}`", span,
                       label="unused import", allows=allows)
 
     def _warn_dead_code(self):
         for name, fn in self.fns.items():
-            if name == "main" or name.startswith("_") or name in self.referenced:
+            if (name == "main" or name.startswith("_") or name in self.referenced
+                    or (not self.require_main and getattr(fn, "visibility", None) == "pub")):
                 continue
             self.warn("dead_code", f"function `{name}` is never used",
                       getattr(fn, "span", None), label="never used",

@@ -3,6 +3,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "b4ae3e6a53248af24607790721608fe6097df0a5aa180ba37f1ec2f487d6a61c",
   "stderr": "",
   "stdout": "hello parity\n"
  },
@@ -10,6 +11,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "719ea96577e326f33832c201be7c05cd8203897a7bccc8c6859efe3a50232152",
   "stderr": "",
   "stdout": "255 145 3 35 200\n-93 -14 -2 100\n1285714285 5 8999999993\n48879:3735928559:3735928336\n16 4096 3855\n128 255\n-4 -8 255 65535\n-6 -1\n0 127\n240\n"
  },
@@ -17,6 +19,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "2c29211ea46fa8bfb5bd6a98492941ff0c616b4912bcf3a69043d8ffb0bb22d2",
   "stderr": "",
   "stdout": "44\n255\n4294967295\n-128 128 18446744073709551488\n4464\n3 -3\n255\n0 0\n-1\nA\n65\n200\n16777216\n1\n"
  },
@@ -24,6 +27,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "7465ca7593d3f5f22ec06a3709de521252167254ffaf81510c83014dcec03ca3",
   "stderr": "",
   "stdout": "4 255\n-128 56\n144\n255\n"
  },
@@ -31,41 +35,47 @@
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (37876) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\013_overflow_add.rs:2:31:\nattempt to add with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "a49c4a2017f19a2dcc25224596ec446e9c8cca2a7ace2b18dff4e980e6e5a730",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to add with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": "before\n"
  },
  "014_overflow_div.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (45816) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\014_overflow_div.rs:2:31:\nattempt to divide with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "c0dcfc836753ab0c5897bfa361d1d3579e865315ec7b7a1693c3e66c1c046792",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to divide with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "015_overflow_rem.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (30404) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\015_overflow_rem.rs:2:31:\nattempt to calculate the remainder with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "7b8512d009c8206303538ac77958a665e0eaa5433dd1fd5323f2a4da7853fdd6",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to calculate the remainder with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "016_overflow_neg.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (33252) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\016_overflow_neg.rs:2:24:\nattempt to negate with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "c3f56758252e2cf8d5490794637c664c7105d117c1932a73dbb4cf40f2a7ea9a",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to negate with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "017_overflow_shift.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (32740) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\017_overflow_shift.rs:2:32:\nattempt to shift left with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "a9a33daf7fe7a1b9195df2fb8cb22c0103ff645bfa8d94e55c463769bfce38f0",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to shift left with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "018_release_wrap.rs": {
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "c8d341170ccf24040f389205b67c3f19015c60cd64be0d378455f208bd98296b",
   "stderr": "",
   "stdout": "0 255 144\n-128 2 1\n-32768\n"
  },
@@ -73,6 +83,7 @@
   "codes": [],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "b4a435120f3e9c1b3fd23f96bb9b147c713a3dd62177b076e7b2e1dbe22ab67b",
   "stderr_head": "error: literal out of range for `u8`",
   "stdout": ""
  },
@@ -83,6 +94,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "f23789f2690513171433967487f3c88322a84d3ceaff0c43239fbcaf40afb937",
   "stderr_head": "error[E0308]: mismatched types",
   "stdout": ""
  },
@@ -90,6 +102,7 @@
   "codes": [],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "46cf50bd3e465b834238655cdab48b7b582973a13cdaacf79ce420f187d7a92c",
   "stderr_head": "error: this arithmetic operation will overflow",
   "stdout": ""
  },
@@ -99,6 +112,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "bfeb0253c845c8d20953693617f0ff07e4a48452c9b3db5675d8bdcf8f212658",
   "stderr_head": "error[E0604]: only `u8` can be cast as `char`, not `u32`",
   "stdout": ""
  },
@@ -106,6 +120,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "79f3597c86471e8267ced5cc513975075a45da23f2b285d4556ad0ea09c33e99",
   "stderr": "",
   "stdout": "err High { code: 42 }\nok 1\nErr(3)\n"
  },
@@ -115,6 +130,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "2c523119cdc3d694c51768bbea08eb7ea8db4f4bcca135d3dbe972b75f7a46c7",
   "stderr_head": "error[E0277]: `?` couldn't convert the error to `String`",
   "stdout": ""
  },
@@ -122,6 +138,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "5f7359bc475cc9d55ff7ee4d9caf5bfee14f7aefec348a03d1618b96d58efddf",
   "stderr": "",
   "stdout": "3 15 1099511627776 -3 -2 true\n6 55 [1, 2, 3]\n"
  },
@@ -129,6 +146,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "41683246f472d41eac4445516b8835bb55d2103ec7e06f974e8a2ec8dfcad9b1",
   "stderr": "",
   "stdout": "len=13 chars=11\nb0=104 b1=195 b2=169\ne_len=2 first=é second=\nmid=hé rest=llo wörld\nfind=Some(3) rfind=Some(5)\n0 a\n1 é\n223 2 true false\nA None\n中 3\né! !é\n"
  },
@@ -136,14 +154,16 @@
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (33360) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\035_utf8_boundary.rs:5:18:\nend byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2 of string)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "a10d17d9b6565684be95bb2445b6b9c03f013a3f65ef67f5567d64ba9fd7433a",
+  "stderr": "\nthread 'main' panicked at <source>:\nend byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2 of string)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "036_utf8_oob.rs": {
   "codes": [],
   "exit": 101,
   "mode": "run",
-  "stderr": "\nthread 'main' (35640) panicked at D:\\BUDDY\\WorkSpaceA1\\2026-12-21-15-17-35\\RustInPeace\\tests\\parity\\036_utf8_oob.rs:4:18:\nend byte index 5 is out of bounds for string of length 3\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "source_sha256": "66b8fad1e37971e31970fc28d7cd2e7f229a366e59a77d95048c1d7bc34618ef",
+  "stderr": "\nthread 'main' panicked at <source>:\nend byte index 5 is out of bounds for string of length 3\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
   "stdout": ""
  },
  "037_exhaustive_err.rs": {
@@ -152,6 +172,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "f02a40b5671df2281ae047e73de7c4704b145d2525003e25ed043721857e06b3",
   "stderr_head": "error[E0004]: non-exhaustive patterns: `Some(false)` not covered",
   "stdout": ""
  },
@@ -159,6 +180,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "27632ca09a2d49794e23f2d98ab474a9175b1b25355f099197ec7f305c87e0de",
   "stderr": "",
   "stdout": "dot\nline\nleft\nright-bottom\nt\nf\n"
  },
@@ -166,6 +188,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "90d2c4f39ceb456ff5fadae5897f54e8f99c065b4947c7c6da32e63bd815dd30",
   "stderr": "",
   "stdout": "main start\nin block\ndrop 3\ndrop 4\nend 5 0\ndrop 5\ndrop 6\ndrop 2\ndrop 1\n"
  },
@@ -173,6 +196,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "693f18364340076da05b2a640d4624fcd4aa25ca216a1ff8bcf1c1d1e2b6bf4c",
   "stderr": "",
   "stdout": "1 100\n21\n9\n1 2 2\n5\n4 [1, 2, 3, 4]\n"
  },
@@ -182,6 +206,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "90bea8f03c8d6abe7bf5a0c90c6a5205054d2670b12174e3785b77f0283fedd1",
   "stderr_head": "error[E0596]: cannot borrow `inc` as mutable, as it is not declared as mutable",
   "stdout": ""
  },
@@ -191,6 +216,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "c7b1cc8dce44aa5cc0746d80c2bafa7d295bd4a6efc20d70a224acd3e9c02375",
   "stderr_head": "error[E0382]: borrow of moved value: `s`",
   "stdout": ""
  },
@@ -200,6 +226,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "9758f694f0a82ed0880ae8c2ab4044b786e12ccddc3d417b48ca3069e018d811",
   "stderr_head": "error[E0382]: use of moved value: `f`",
   "stdout": ""
  },
@@ -207,6 +234,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "e43e46f992a7c8361cc7bc19d405e6e78294aef97902f5ee0367830784c898b2",
   "stderr": "",
   "stdout": "4 7 6\n2 3 7 11\n"
  },
@@ -216,6 +244,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "71ba61a6cc1e3e2251a7058a9a08cdabe62094421ce3cac502222a5e48365eca",
   "stderr_head": "error[E0603]: function `secret` is private",
   "stdout": ""
  },
@@ -225,6 +254,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "6b09d2ed71f5b08c68cf64afaac9528155e3aa464f29488d1c736f96d38a92fd",
   "stderr_head": "error[E0616]: field `x` of struct `P` is private",
   "stdout": ""
  },
@@ -234,7 +264,8 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
-  "stderr_head": "warning: field `x` is never read",
+  "source_sha256": "fa4d0cee51275df61332e907fdd73f61173e587b4e0c86627472f261753e1843",
+  "stderr_head": "error[E0451]: field `x` of struct `P` is private",
   "stdout": ""
  },
  "054_private_method.rs": {
@@ -243,6 +274,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "d3bdecd2ac3ce9d936e4026941322362cbcc39934989289ef3778fef619968f8",
   "stderr_head": "error[E0624]: method `hidden` is private",
   "stdout": ""
  },
@@ -250,6 +282,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "85a07dd5a2b6ad93329295fd1571ca61219caeeca99e3d74bc127edd9b76d808",
   "stderr": "",
   "stdout": "hi ada\nhi ada! :)\nwoof rex :)\nhi bob!\nwoof fido\n"
  },
@@ -259,6 +292,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "c157c10fc513f5412e583f37e181eafb8b03b0f4b137a6e6ce2e30e4b3e180f5",
   "stderr_head": "error[E0277]: the trait bound `S: A` is not satisfied",
   "stdout": ""
  },
@@ -268,6 +302,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "99ebd9f4bf99eff3b291ba0fa302fe81a533aa50dfe913bdcc3a67731c16fd5a",
   "stderr_head": "error[E0046]: not all trait items implemented, missing: `a`",
   "stdout": ""
  },
@@ -277,6 +312,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "cd5fde5ba4440561492946d1c3f5a93274a3fb9a323027acb727bb831dbe2538",
   "stderr_head": "error[E0038]: the trait `Dup` is not dyn compatible",
   "stdout": ""
  },
@@ -286,6 +322,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "c52889750515205e7b67a2b527e8eb9f4d72cd274570f618203a2b5beb057298",
   "stderr_head": "error[E0191]: the value of the associated type `Item` in `Store` must be specified",
   "stdout": ""
  },
@@ -293,6 +330,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "2e5a27e9b1051f5f9eb50febdde6c1cf52726d63a00a9742d8603ee532396f7f",
   "stderr": "",
   "stdout": "hel\nworld 5\n"
  },
@@ -300,6 +338,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "c8e2dbf666fdd41d579edf86eb2a0d4dcff5686a83d9702c79c4db453c314946",
   "stderr": "",
   "stdout": "3\n[1, 20, 3, 4, 5]\n[1, 30, 13, 14, 5]\n[100, 30] [200, 14, 5]\n[100, 30, 200, 14, 5]\n"
  },
@@ -307,6 +346,7 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "d783dfdb65dc093d8ebc4f405f3ed92689caadafec7da2bd0eaceca28b65e78b",
   "stderr": "",
   "stdout": "4\n1\n[1, 2, 3, 4, 5, 6]\n"
  },
@@ -316,6 +356,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "df71d8fedd60eab324fe0428b34862a67694fb2bb73b466dde9e60bd9cb16b77",
   "stderr_head": "error[E0502]: cannot borrow `x` as mutable because it is also borrowed as immutable",
   "stdout": ""
  },
@@ -325,6 +366,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "87173b0ab899a0de9b7c569021b58b85c618dbeab02909aaedb98e8497596f85",
   "stderr_head": "error[E0499]: cannot borrow `v` as mutable more than once at a time",
   "stdout": ""
  },
@@ -334,6 +376,7 @@
   ],
   "exit": 1,
   "mode": "compile-fail",
+  "source_sha256": "791012feaa7f8723f340205d56d6cfce8c11953194853df22ce9adce2fd56c95",
   "stderr_head": "error[E0597]: `x` does not live long enough",
   "stdout": ""
  },
@@ -341,7 +384,3171 @@
   "codes": [],
   "exit": 0,
   "mode": "run",
+  "source_sha256": "d9248429cbe8db98665bf604b7ba6e168b6e0375cbd23d97455bed3e376fb1f7",
   "stderr": "",
   "stdout": "[1, 2, 3, 4, 5] [-7, 3, 4, 99]\n[1, 20, 3, 40, 5]\n[3, 40, 5] 3 [1, 20] 2\n"
+ },
+ "070_branch_init.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c64a0f81d62a31d79bd30e2f6136f56528abb28b883eaeddf6624b56a0d5151d",
+  "stderr": "",
+  "stdout": "yes no 1 2 3\n"
+ },
+ "071_init_missing.rs": {
+  "codes": [
+   "E0381"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "41126d5629fb47563255f982db72c4df601b20e046760bf6a2fe51cd1e2283bc",
+  "stderr_head": "error[E0381]: used binding `x` is possibly-uninitialized",
+  "stdout": ""
+ },
+ "072_init_twice.rs": {
+  "codes": [
+   "E0384"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b00c993dbb7882ba25eb0bd782df0a29823e5ca3f96070ff4355bb7410feddc1",
+  "stderr_head": "error[E0384]: cannot assign twice to immutable variable `x`",
+  "stdout": ""
+ },
+ "073_loop_value.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "405b7a4ce7085b9d93b3ef33e10fa4615abace1d7797cc63aa100fc1157b5b2a",
+  "stderr": "",
+  "stdout": "1 15\n"
+ },
+ "074_loop_zero.rs": {
+  "codes": [
+   "E0381"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "1997d3305f1c2eea94a6c87cc0f9e92e27f12bbc2de919bd94f3e2fd9c809036",
+  "stderr_head": "error[E0381]: used binding `n` is possibly-uninitialized",
+  "stdout": ""
+ },
+ "075_break_outside.rs": {
+  "codes": [
+   "E0268"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0ec84f678a8572d08d715bd4b7669371167f6f8425589edf4bc65f0683909eba",
+  "stderr_head": "error[E0268]: `break` outside of a loop or labeled block",
+  "stdout": ""
+ },
+ "076_break_kind.rs": {
+  "codes": [
+   "E0571"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d11fc765ea4b612273a31262f9da7a6dc632684843ef9761e779eae0e300d382",
+  "stderr_head": "error[E0571]: `break` with value from a `for` loop",
+  "stdout": ""
+ },
+ "077_match_ownership.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "42ce8903c1f382c9275b243117f5ff07c9a7dd84fdd5f11ad312229d72d266de",
+  "stderr": "",
+  "stdout": "ok\nstill here\nok\n"
+ },
+ "078_short_circuit.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "96dfc833ab535bd24c90f5d2b3fb9bdf6bd6363e5168a7f3ab3e82ba350be1b0",
+  "stderr": "",
+  "stdout": "false true false true 12\n"
+ },
+ "079_move_value.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "41f0026f34f2c058659bdb8b3ffc211f004b61f2ff5b5bdb43d94c1db4edd0e8",
+  "stderr_head": "error[E0382]: borrow of moved value: `s`",
+  "stdout": ""
+ },
+ "080_utf8_io.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "48c4ad9a20ab2291982ef641c7bf12377871fa5e667c16abbf9397645561b9da",
+  "stderr": "5 chars\n",
+  "stdout": "13:螃蟹🦀é\n"
+ },
+ "081_guard_order.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "09e73dd75a8d80176a32e56ce2df83569d86f80fbd95bf93f425cf4990f79568",
+  "stderr": "",
+  "stdout": "-1\n3\nguard 2\n2\nguard 9\nfallback\n10\n"
+ },
+ "082_field_moves.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6a2626844c5ad01b0a7fc08cfb36f0c02da08e5fa2c3c6596283eda19697784e",
+  "stderr": "",
+  "stdout": "hi! world!\nagain world!\n"
+ },
+ "083_partial_move.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "6bb6b143492cd5f4829746a3208f0fa3a50dad621ef3075745115ea453289783",
+  "stderr_head": "error[E0382]: use of partially moved value: `p`",
+  "stdout": ""
+ },
+ "084_borrowed_field_move.rs": {
+  "codes": [
+   "E0507"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "202225578cbf21dae08402ce453055880ebedab4ab7c338ae47917e158dd7115",
+  "stderr_head": "error[E0507]: cannot move out of `r.body` which is behind a shared reference",
+  "stdout": ""
+ },
+ "085_array_move.rs": {
+  "codes": [
+   "E0508"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4514e3db12323ac0a54253f8de7e8cac202a959bd2c9d4fc1073cc742f83a035",
+  "stderr_head": "error[E0508]: cannot move out of type `[String; 2]`, a non-copy array",
+  "stdout": ""
+ },
+ "086_drop_field_move.rs": {
+  "codes": [
+   "E0509"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5a65b15778df4b0c9e03acf3e965b024687e462d5055a9bf08a2c6de23984395",
+  "stderr_head": "error[E0509]: cannot move out of type `Guard`, which implements the `Drop` trait",
+  "stdout": ""
+ },
+ "087_read_exclusive.rs": {
+  "codes": [
+   "E0503"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a5b6a27351360a5dde67b3e9e30a591c8d491b596bc2333746d035e5dd1bd270",
+  "stderr_head": "error[E0503]: cannot use `x` because it was mutably borrowed",
+  "stdout": ""
+ },
+ "088_borrowed_index.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "bc5c353166c53f58928bccd35196e2db5cd26e3730014204483cc0eed5b079b7",
+  "stderr_head": "error[E0502]: cannot borrow `values` as immutable because it is also borrowed as mutable",
+  "stdout": ""
+ },
+ "089_ref_moves.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5896ed174b1baba01e5e90af202364d400201d0079bcbcf80c9c354ee91d532f",
+  "stderr_head": "error[E0382]: use of moved value: `a`",
+  "stdout": ""
+ },
+ "090_ref_update.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d041b581d7bd73ef5dc74ccac325307b2cfdd10c11df5cc30aa6f687c5304787",
+  "stderr": "",
+  "stdout": "15 5\n"
+ },
+ "091_iter_mut.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "98bdbc7df6bd5de69d81dad5b2152dc7354dd9a2c0c128de33968862c7343b4e",
+  "stderr": "",
+  "stdout": "[14, 23, 38]\n"
+ },
+ "092_ref_binding.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d9f088d5089e0c64c4eb9928b50d51aff5f2f7c0ecb299645d874f1768e27e23",
+  "stderr": "",
+  "stdout": "11 10\n12\n13\n"
+ },
+ "093_index_once.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "16049e2c759c5df16b31f3012d057cc1f288220ef361210b1906efa8e48891cb",
+  "stderr": "",
+  "stdout": "rhs\nindex\nrhs\nindex\nindex\n[24, 2]\n"
+ },
+ "094_format_capture_loan.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "6883b59fdb4844a1f98b8f9fff3bfc06a215429ad9cb6c1553ffbbbc249db426",
+  "stderr_head": "error[E0506]: cannot assign to `x` because it is borrowed",
+  "stdout": ""
+ },
+ "095_iterator_loan.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f8d6b74b0d1a2e9fead2625ba0a6e7fbe859a01bef992246c803db482d7b6e2d",
+  "stderr_head": "error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "096_consumed_iterator.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "85ab3787dbdf961bd3f8819c17afa00f0e5f9f66bc73fbcaec39b64bd822b343",
+  "stderr_head": "error[E0382]: borrow of moved value: `v`",
+  "stdout": ""
+ },
+ "097_branch_loan.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "74e0ca8572befbbc6364c06d4cc24e739446ea6b6156b0173c1f9e38daa81345",
+  "stderr": "",
+  "stdout": "first!?\nfirst\nfirst?\n"
+ },
+ "098_reborrow_conflict.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5a640fcb79c6d4034d658969abff9357a3396f155c961cb2c4a018ee62f88455",
+  "stderr_head": "error[E0506]: cannot assign to `*parent` because it is borrowed",
+  "stdout": ""
+ },
+ "099_moved_while_borrowed.rs": {
+  "codes": [
+   "E0505"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f4a91f00f4fcc363958abcd2a4aa0e06e4dd1b20ff3e25fd5577cda2eff913aa",
+  "stderr_head": "error[E0505]: cannot move out of `row.data` because it is borrowed",
+  "stdout": ""
+ },
+ "100_drop_transfer.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "47d9755e5a1e80b7a02905ca0f06104dfe756a204535df69d1e210bda317e861",
+  "stderr": "",
+  "stdout": "pass 1\ndrop 3\ndrop 1\nback 2\ndrop 2\n"
+ },
+ "101_drop_paths.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "83b9794012cbb857e1504e9d0c7a929b9ed11b066f8ab7b210fc4615e95dfb9e",
+  "stderr": "",
+  "stdout": "drop 1\nNone\ndrop 2\ndrop 1\nSome(7)\n"
+ },
+ "102_drop_members.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "dd0c279f605bc4e63fd0897fcdcae069be476ca03e7c879791d12c890e4b23b0",
+  "stderr": "",
+  "stdout": "drop 7\ndrop 8\ndrop 5\ndrop 6\ndrop 3\ndrop 4\ngroup\ndrop 1\ndrop 2\n"
+ },
+ "103_drop_projection.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "73f3f9b834a8d862e32a6d56998de7448d92a67e387b0222c66cace505deeaf0",
+  "stderr": "",
+  "stdout": "drop 2\nfirst 1\ndrop 5\ndrop 7\ndrop 6\ndrop 1\ndrop 3\ndrop 4\n"
+ },
+ "104_drop_loops.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "11ec76992e247fe72aeef4244decdd0f382f039ed96e897398e29e651cc988ab",
+  "stderr": "",
+  "stdout": "drop 1\ndrop 4\nafter 2\nend 5\ndrop 5\ndrop 2\n"
+ },
+ "105_drop_nested.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "073d7266a8c3a48cb219c0550d0dc4a5b8bbe9e6f8a72ebe6b2edd81f9b68789",
+  "stderr": "",
+  "stdout": "drop 4\ndone 0\ndrop 3\ndrop 2\ndrop 1\ndrop 0\n"
+ },
+ "106_drop_methods.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c28207b325c98530ebdd5404f99b74ee363afc2f36dc8022f0a357ed31c5524f",
+  "stderr": "",
+  "stdout": "drop 9\n8\ndrop 8\n"
+ },
+ "107_drop_patterns.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7de9a121f56a6bb51582ca1f8b39bf0c1df824a24f5f4f9f4c776f1175f32331",
+  "stderr": "",
+  "stdout": "3\ndrop 3\n4\ndrop 4\n1 2\ndrop 2\ndrop 1\n"
+ },
+ "108_drop_for.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "112595337de6eccb0c47aab28d90ff21fe0f5138d4e7b204d059d039486e95cd",
+  "stderr": "",
+  "stdout": "visit 1\ndrop 11\ndrop 1\nvisit 2\ndrop 12\ndrop 2\ndrop 3\nafter\n"
+ },
+ "109_drop_replace.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6d344162ad04faa466d731b0b8ad2e737c52bf95dd2b5833babd5ad6c549efbf",
+  "stderr": "",
+  "stdout": "drop 1\ndone\ndrop 2\n"
+ },
+ "110_let_else.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "9bbe307a1b5becfdc7399441403b0133d4e5eb04742b7c2deff90e23a67cffed",
+  "stderr": "",
+  "stdout": "7 -1\n2\n7\n"
+ },
+ "111_let_refutable.rs": {
+  "codes": [
+   "E0005"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "48d78a5c9150213fe47ff1e50721aa239ecce61b9c880d63f321b6518485b470",
+  "stderr_head": "error[E0005]: refutable pattern in local binding",
+  "stdout": ""
+ },
+ "112_let_fallthrough.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "820345fb5e93d56aae04fa66bc2dbf99831a57d85afead68ffea0263ecb4d0ac",
+  "stderr_head": "error[E0308]: `else` clause of `let...else` does not diverge",
+  "stdout": ""
+ },
+ "113_nested_destructure.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "331cacae578dd9759546c5e7b24c2d3a0718f20a0f59f3a18d51ec9ec2d684b9",
+  "stderr": "",
+  "stdout": "data 18\n"
+ },
+ "114_tuple_wildcard.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "356163896544665464f52048cba77acb6ebe05cedabc8fa6389db842e7f0ffa7",
+  "stderr": "",
+  "stdout": "left center right\n"
+ },
+ "115_dup_pattern.rs": {
+  "codes": [
+   "E0416"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a15b5f9fc32d580f3d93f9c92cc3eb7d9dbd077db4399a7d8523cc17c2bc8db7",
+  "stderr_head": "error[E0416]: identifier `n` is bound more than once in the same pattern",
+  "stdout": ""
+ },
+ "116_pattern_ref.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "0fbd4fee7decd90a259aa0f27b643f86cb3950ea9e2797ac217a39bac8f35b3a",
+  "stderr": "",
+  "stdout": "Some(12)\n(3, 6)\n"
+ },
+ "117_tuple_partial.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "fd1a4fc0fbcbc61db471bed30c06e502630f71c15bbaead0b19c888943d087c5",
+  "stderr_head": "error[E0382]: borrow of partially moved value: `data`",
+  "stdout": ""
+ },
+ "118_drop_guard.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "178d6f12ba58e39232bd858104e797cda8d0ac5e0da5eeb89231fa647d4c7a35",
+  "stderr": "",
+  "stdout": "second 2\ndrop 2\ndrop 3\n4\ndrop 4\n"
+ },
+ "119_drop_else.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "15fb11e5063d2c02b06f88beb9372fcb9cf5cc98c39b75922edcac164eec90fc",
+  "stderr": "",
+  "stdout": "value 2\ndrop 2\ndrop 1\nmissing\ndrop 1\n"
+ },
+ "120_eval_left_to_right.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "87b7960368f0a1f46b4114e20d84d9a013cdef9493d97d7273ee9edeaf0ba47a",
+  "stderr": "",
+  "stdout": "tap 1\nblock\ntap 2\ntap 3\nshow 1 2 3\ntap 4\nnext\ntap 5\nsum 9\ntap 6\ntap 7\nprint 6 7\nshow 9 10 11\n"
+ },
+ "121_eval_aggregates.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "e50d1c14547540720e377c97114d03ffc116f1da109f1b78895fe424b32e35f2",
+  "stderr": "",
+  "stdout": "tap 1\ntap 2\ntap 3\ntap 4\ntap 5\ntap 6\ntap 7\ntap 8\n2 1 (3, 4) [5, 6] [7, 8]\n"
+ },
+ "122_lazy_assert.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "82fffb935b1b184b34afc120bbacba06dbe46f6629acc652bd5ea04d938aa49a",
+  "stderr": "",
+  "stdout": "passed\n"
+ },
+ "123_eval_try.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "07edca1974987d8da985edc0af8d47b9103f4bccac4c5e479f899296702ae6ec",
+  "stderr": "",
+  "stdout": "first\nsecond\nNone\n"
+ },
+ "124_eval_receiver.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "e9defdede8e9a343c20c7c012f0c1135d3f23fb6f7a4061c587ed069d51b11f4",
+  "stderr": "",
+  "stdout": "build\nargument\n5\n"
+ },
+ "125_swap_once.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "426499c4de823d04a6f66ee4072f0302cdc618a883c3a9433d796dba514ec76f",
+  "stderr": "",
+  "stdout": "index\n9 3\n(12, 11)\n"
+ },
+ "126_mutable_aggregate.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "443428d093dc8459dd3808b8e5f5bbc9cf16dd352f1d3fab5a9ec6d04bc816c7",
+  "stderr": "",
+  "stdout": "Some(8)\n(6, 7)\n"
+ },
+ "127_eval_range.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "3df96011d180b850d722f734af49465a3acee517c52e47a0bb8e6d58fc557403",
+  "stderr": "",
+  "stdout": "from\nto\n[2, 3]\nfrom\nend\n1\n2\n"
+ },
+ "128_drop_try_arg.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "490f7db8b01cfabe1c1fd6d0d4a7fbbf3a4d19d851c55641150d0fd75b5a9f56",
+  "stderr": "",
+  "stdout": "read\ndrop 2\ndrop 1\nNone\n"
+ },
+ "129_drop_unwind.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "30c07ce02764b8c62de732babd63bc60dad3f8ccecbf9b3194b23737184c67c4",
+  "stderr": "\nthread 'main' panicked at <source>:\ntest unwind\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": "drop 2\ndrop 1\n"
+ },
+ "130_main_ok.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "874f021251d29e57e36d9dea2871ff4cf77e29bfba24096b47747863b45ed779",
+  "stderr": "",
+  "stdout": "success\n"
+ },
+ "131_main_error.rs": {
+  "codes": [],
+  "exit": 1,
+  "mode": "run",
+  "source_sha256": "1c494ca3a458aa07ffb9bd41cb54498760429bdffb64dd61195946b5f7b1dcb2",
+  "stderr": "Error: \"missing data\"\n",
+  "stdout": "reading\n"
+ },
+ "132_main_params.rs": {
+  "codes": [
+   "E0580"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d36c014b9eb7c5c1e734e342a869d34b483769200c04bc13a24240908909b148",
+  "stderr_head": "error[E0580]: `main` function has wrong type",
+  "stdout": ""
+ },
+ "133_main_params_generic.rs": {
+  "codes": [
+   "E0131"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b1666d0700c3689c4ef63c8b586396cb2da26cb65398e5fd1305a91fa75fc9ce",
+  "stderr_head": "error[E0131]: `main` function is not allowed to have generic parameters",
+  "stdout": ""
+ },
+ "134_main_invalid_ret.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a14e4ec1afe837c02187466bce2b9b520cbe6dc27bfacdc69a637dd53f6b9707",
+  "stderr_head": "error[E0277]: `main` has invalid return type `i32`",
+  "stdout": ""
+ },
+ "135_main_nested_err.rs": {
+  "codes": [],
+  "exit": 1,
+  "mode": "run",
+  "source_sha256": "80494ffcf4401fb71f70b0e854bbfe130c40e783cf04b0dfff24e29b0ebbbd19",
+  "stderr": "Error: \"bad state\"\n",
+  "stdout": ""
+ },
+ "136_main_inner_invalid.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5b88c9265842871d4e9efe4e802440177f27f22a3b63f22e7897ec78ef5ad1e9",
+  "stderr_head": "error[E0277]: the trait bound `i32: Termination` is not satisfied",
+  "stdout": ""
+ },
+ "137_slice_transform.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "02a751c669ec4e5d5be3445b8e51391a76c84a19dac5a287aaa1f4a735d4afa9",
+  "stderr": "",
+  "stdout": "[99, 5, 7, 9, 3, 88]\n[99, 5, 7] [9, 3, 88]\n"
+ },
+ "138_sort_key.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "1cbfba81798c8bbe03f5871b794a2ed0756d2be5302102742bbc5c8588b3daed",
+  "stderr": "",
+  "stdout": "[(\"first\", 3), (\"third\", 3), (\"second\", 7)]\n[5, 1, 2, 3, 4]\n"
+ },
+ "139_swap_failure.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "ea7ce9646748d655c5159c6d9e15ca5b8ca0693233823a3ec52fc365833e51de",
+  "stderr": "\nthread 'main' panicked at <source>:\nindex out of bounds: the len is 2 but the index is 3\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "140_option_eq.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c535d2e215f8befc4e3df868742261efafb9a49ac74b9c5e0222b90f82f5ea4b",
+  "stderr": "",
+  "stdout": "true\n"
+ },
+ "141_distinct_lifetimes.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "42fd93ca55c19f4a7e3be4f9974bf505d0d9f417bb4f83f1204500d628d83e95",
+  "stderr": "",
+  "stdout": "other 7\n5 8\n6\n"
+ },
+ "142_returned_loan.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "762e6be7510af0eca3346776903aab39b3c0255fdb11bdad5f338b7b80ae0f81",
+  "stderr_head": "error[E0506]: cannot assign to `x` because it is borrowed",
+  "stdout": ""
+ },
+ "143_missing_lifetime.rs": {
+  "codes": [
+   "E0106"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "438a168ca2bf071d9c4145c7ee28a473510f4827d6b95f4b94274bc839b749d9",
+  "stderr_head": "error[E0106]: missing lifetime specifier",
+  "stdout": ""
+ },
+ "144_undeclared_lifetime.rs": {
+  "codes": [
+   "E0261"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "1be2ebeade01be22eb5e1ccd5dfa2aabed6d2f52126d3f90667204000ba00a80",
+  "stderr_head": "error[E0261]: use of undeclared lifetime name `'a`",
+  "stdout": ""
+ },
+ "145_explicit_lifetime.rs": {
+  "codes": [
+   "E0621"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d0e47a9db4270727c7ca9cb521f2ea4dce8894c0536c4e330af647580d0b5c1f",
+  "stderr_head": "error[E0621]: explicit lifetime required in the type of `b`",
+  "stdout": ""
+ },
+ "146_outlives.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "e9991b732d8da4e6596bf15c6ba6030bdf9b293fbde25229b8b4cf28502e1caa",
+  "stderr": "",
+  "stdout": "9\n"
+ },
+ "147_local_projection.rs": {
+  "codes": [
+   "E0515"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "3d5ae497627c110f99642ecc0da723488a38ff92cd8eac4c53746dc61aefa12b",
+  "stderr_head": "error[E0515]: cannot return reference to local data `local.n`",
+  "stdout": ""
+ },
+ "148_temporary_view.rs": {
+  "codes": [
+   "E0716"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a7aad6432f34dad6a72adcf2bb85afe9df340fbe870ca3aca766ffa4e9126c3f",
+  "stderr_head": "error[E0716]: temporary value dropped while borrowed",
+  "stdout": ""
+ },
+ "149_extended_temporary.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "530218178b8677b00613df830bee2049df87e4229db712e5f5b32cbeacfdcbe9",
+  "stderr": "",
+  "stdout": "example 7\n"
+ },
+ "150_nested_reborrow.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "2789f2994ac9f4e97682e1cafca3160ca62ec28c4516dab674c0ee04a502fb02",
+  "stderr": "",
+  "stdout": "3\n6\n"
+ },
+ "151_reborrow_return.rs": {
+  "codes": [
+   "E0503"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "7230d49986a1cf731248628ac2c6188d6fa6b51317c7a1a17039519e13739dc3",
+  "stderr_head": "error[E0503]: cannot use `*outer` because it was mutably borrowed",
+  "stdout": ""
+ },
+ "152_split_loan.rs": {
+  "codes": [
+   "E0499"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "415c84d1a80288cc7d5cadfecdae71490b5f3635bbd59b642f7d8c066a7ba313",
+  "stderr_head": "error[E0499]: cannot borrow `v` as mutable more than once at a time",
+  "stdout": ""
+ },
+ "153_option_loan.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "e4a0e78b952a3ce9d0b9aaedd2755418d469a1ba5e222a1809ddc608c44f2439",
+  "stderr_head": "error[E0506]: cannot assign to `n` because it is borrowed",
+  "stdout": ""
+ },
+ "154_escape_outer.rs": {
+  "codes": [
+   "E0597"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "518c1c35f2e696cc6ae21d08815883e1320a234a14b574bfaa2fa4642a59e137",
+  "stderr_head": "error[E0597]: `local` does not live long enough",
+  "stdout": ""
+ },
+ "155_param_return.rs": {
+  "codes": [
+   "E0515"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "6ee19a01f4d7e195d2848809dd62a95bf59c408897d7f744ca988215d0d67d74",
+  "stderr_head": "error[E0515]: cannot return reference to function parameter `value`",
+  "stdout": ""
+ },
+ "156_ref_shape.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f94874cd297c262bd48ddc3fda792a26ab841e73db1bc03300764402d45de70b",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "157_borrow_chain.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "dc96e95ec661d4c347c3784afebc61aa6aa161e21ec13fd74aae8341f141d135",
+  "stderr_head": "error[E0502]: cannot borrow `values` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "158_shadow_loan.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "e217d5cb092cb1dcdf4f7947c39cf38e85fb2c29723d01d472fdda62387d75ab",
+  "stderr_head": "error[E0506]: cannot assign to `n` because it is borrowed",
+  "stdout": ""
+ },
+ "159_return_borrow_if.rs": {
+  "codes": [
+   "E0515"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "86f17f15f7ed205550f84f06ab5edf9b787d411014a93c44359891a5ec616e2b",
+  "stderr_head": "error[E0515]: cannot return value referencing local variable `local`",
+  "stdout": ""
+ },
+ "160_move_closure.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a9d0dbde8f887383350fd75438cf15c7ce25043e5a586de5a605046c7674d90b",
+  "stderr": "",
+  "stdout": "2 3 1\n1\n8\n"
+ },
+ "161_shared_capture.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f49b72d3ef80e477eb1103c495c82d6753a803d6a0ea1fd2ebca2446ea95bd7b",
+  "stderr_head": "error[E0506]: cannot assign to `count` because it is borrowed",
+  "stdout": ""
+ },
+ "162_mut_capture.rs": {
+  "codes": [
+   "E0503"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4e2be9079545e63f04e982c9841a9e1c907df85beffed4dfd243fc44aae5a505",
+  "stderr_head": "error[E0503]: cannot use `x` because it was mutably borrowed",
+  "stdout": ""
+ },
+ "163_capture_once.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "125eeb5bdc5ba8097eab7219a95929103e12e718f24c5fcb8dca8c79ceb1bfa8",
+  "stderr_head": "error[E0382]: use of moved value: `run`",
+  "stdout": ""
+ },
+ "164_capture_move.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "e4233508da48b6a7a6d960fbe8b9a6ea78963d28f3070aec8a95453af35d768f",
+  "stderr_head": "error[E0382]: borrow of moved value: `text`",
+  "stdout": ""
+ },
+ "165_closure_shadow.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6f9181cf79ddef17b27ab92efbb847cbfe3a61c237aeff53d28554e17d59faf6",
+  "stderr": "",
+  "stdout": "4 12 4\n9\n"
+ },
+ "166_loop_borrow_escape.rs": {
+  "codes": [
+   "E0597"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f5d62ea8374e9105dac1db974cf03960494c2fbffbf842c250ce64907f4480d3",
+  "stderr_head": "error[E0597]: `local` does not live long enough",
+  "stdout": ""
+ },
+ "167_loop_borrow_reassign.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4ae8542a3d24c82b9b68dae37cc7e87aa80a31ad5402b49cfe8ebb41814951a4",
+  "stderr_head": "error[E0506]: cannot assign to `x` because it is borrowed",
+  "stdout": ""
+ },
+ "168_loop_borrow_join.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b37350d2b738c45dc86f0137cf620398eb8dafe32dc3dc7e9d48358defd227ef",
+  "stderr_head": "error[E0506]: cannot assign to `x` because it is borrowed",
+  "stdout": ""
+ },
+ "169_capture_return.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0c82a5075ca624640a10d483aaf8399f6e6025b9461c96e111c1b920c6cb078a",
+  "stderr_head": "error[E0506]: cannot assign to `n` because it is borrowed",
+  "stdout": ""
+ },
+ "170_closure_returns.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "934bc3cea8207f4d6b4c261a6f52332d02aaaeee3906ccf03007b30e69d560d7",
+  "stderr": "",
+  "stdout": "Some(4) None None\n3\n"
+ },
+ "171_closure_wrong_return.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4979371da2186dd60a712846602acae9ac541b8a2bb34a7e8a3708e446f27d2a",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "172_closure_local_reference.rs": {
+  "codes": [
+   "E0515"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0dcfe8300435e977063b6a241f7fc16bac002aa3731b3c858ba3980a40360af2",
+  "stderr_head": "error[E0515]: cannot return reference to function parameter `value`",
+  "stdout": ""
+ },
+ "173_generic_functions.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7c81966ff515b14ca98cf7ae4e71b483d801d7eb74e5b02eb2dabe7040a40c94",
+  "stderr": "",
+  "stdout": "(\"first\", 12) 3 [12]\n"
+ },
+ "174_generic_builtins.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "080bdd7b28ee03812832b09f5d9156664b4aa90b74ad52ee21c156b844cb3a24",
+  "stderr": "",
+  "stdout": "[[2, 4]] 1 Some(\"hello\") 7\n"
+ },
+ "175_explicit_variants.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "b14f375122ca9df7588b9ac4b2bba40746d716a5a1891aa9368cf0696689c074",
+  "stderr": "",
+  "stdout": "Some(4) None None Ok(2) Err(\"bad\")\n4\ndone\n"
+ },
+ "176_generic_method.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "ff4ca4034b63c5d849d9065661b600188f1f408003d753f72530f9bdf977d556",
+  "stderr": "",
+  "stdout": "(7, \"v\") 8 true\n"
+ },
+ "177_generic_struct.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "bd1b0882420e6f1eff6dfb34be912368706b2bf14e05d143c32e8b7e3d5c2c3b",
+  "stderr": "",
+  "stdout": "10 11\n"
+ },
+ "178_wrong_type_count.rs": {
+  "codes": [
+   "E0107"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "ad4fc0a1ab759002961776072907f2c8361b7d11f1403a6fbb53c1db886e8f14",
+  "stderr_head": "error[E0107]: function takes 1 generic argument but 2 generic arguments were supplied",
+  "stdout": ""
+ },
+ "179_explicit_wrong_type.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "8cb9628b2822d7b2f1a9ab9e09ef0197a32cc451281a3c19142918d054e066c4",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "180_generic_shadow.rs": {
+  "codes": [
+   "E0403"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "febbb34fa60b520c4c97c3deb1f31f5f74e2723635f4821769b469cf87e60db0",
+  "stderr_head": "error[E0403]: the name `T` is already used for a generic parameter in this item's generic parameters",
+  "stdout": ""
+ },
+ "181_generic_bounds.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "dab2c72f9912668d2c265e10638326cd96472b4555b70ea796ae4744b09a2119",
+  "stderr_head": "error[E0277]: the trait bound `String: Copy` is not satisfied",
+  "stdout": ""
+ },
+ "182_generic_local.rs": {
+  "codes": [
+   "E0109"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "7f05ab727cb93990f22ee697bf41e460c5a7d71f5d464190fd975678019a2a26",
+  "stderr_head": "error[E0109]: type arguments are not allowed on local variable",
+  "stdout": ""
+ },
+ "183_explicit_container_mismatch.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "8d17c78aa1d3648df0e5eea6969292feff0ea49af2c477374e6f3ed9d790deb2",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "184_generic_method_extra.rs": {
+  "codes": [
+   "E0107"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "67acebacde91653d3aead54068c50b3896477c725a56de0136600bbc94dc812b",
+  "stderr_head": "error[E0107]: method takes 0 generic arguments but 1 generic argument was supplied",
+  "stdout": ""
+ },
+ "185_map_views.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "37d7fce1fd059d03bb24c287af7d964b3ccf772fc31f677ec59f79a7084c9811",
+  "stderr": "",
+  "stdout": "{1: 1, 2: 4, 3: 9}\n[1, 2, 3] [2, 12, 10]\nSome(12) Some(6) false\n0 true\n"
+ },
+ "186_map_entry.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "fc7cbf901be5a20799dd3fa0c8f4bae9fa896377673bfa055308730e04ecd91a",
+  "stderr": "",
+  "stdout": "Some(1) Some(3) None\ntrue false true true\n"
+ },
+ "187_map_borrow.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0f937d7beb539da038bbb6cb731efa34feb6d13f6c1b5727694886a660b6c088",
+  "stderr_head": "error[E0502]: cannot borrow `counts` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "188_mutable_entry_borrow.rs": {
+  "codes": [
+   "E0499"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "9740267bc783201ceac31c84011feb613fbae8900dc9469f35d892b5b10e936d",
+  "stderr_head": "error[E0499]: cannot borrow `counts` as mutable more than once at a time",
+  "stdout": ""
+ },
+ "189_pattern_references.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "29ccb1413d631f7248901c4bbb860aec6556c2b3a4f389f45638543088583d4e",
+  "stderr": "",
+  "stdout": "5 6 Some(2)\n"
+ },
+ "190_collection_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c55ae4615dc4266a36a1cf2efed8fe5efc923c5864931288a14ab6245365bee2",
+  "stderr": "",
+  "stdout": "drop 1\ndrop 3\nbefore clear\ndrop 2\nafter clear\ndrop 4\nafter push\ndrop 5\n"
+ },
+ "191_iter_collect.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "4e802a7942256684a4e9bc152e57c445b79b34186aa05d3c37aa350cb1765f70",
+  "stderr": "",
+  "stdout": "[1, 2, 3] [2, 3, 9]\n[\"cat\", \"owl\"] [\"cat\", \"owl\"]\n"
+ },
+ "192_iter_search.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "b18264dcd8d191ab7c428d9d0405c755dae31f63c198238a4dbde3147bbed314",
+  "stderr": "",
+  "stdout": "Some(7) Some(4)\nSome(0) Some(5)\nSome(8) 4\n"
+ },
+ "193_iter_extrema.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "82039aa5685aeda7519592cc352f2cdc9ad611f1ae1d9994333e9287f22a84b2",
+  "stderr": "",
+  "stdout": "Some(1) Some(5) 15\nSome(3) Some(5)\nNone 0 1\nSome(45)\n"
+ },
+ "194_iter_laziness.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "2ce3efe366f8d634aa2d8d5100ec028f4e3f732f09f6968c92bd8d255bdd418b",
+  "stderr": "",
+  "stdout": "[0, 1, 2] 3\nmap 6\nmap 5\n[12, 10]\n[3, 5, 7]\n"
+ },
+ "195_iter_flatten.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "48556b8f6492ca62cef961936b1a2d1a1f49dc1bf4b6030bdb30a52180ea4da5",
+  "stderr": "",
+  "stdout": "[1, 2, 3]\n[1, 3]\n[1, -1, 2, -2, 3, -3] [0, 0, 1, 0, 1, 2]\n"
+ },
+ "196_iter_composition.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7679a22b62adadc4af4d749731705c7ec225c80c2dbb39baf586a40c53b8b249",
+  "stderr": "",
+  "stdout": "[(0, 2), (1, 4), (2, 6)] [0, 1, 2, 4, 6] [0, 1, 2, 0, 1, 2, 0]\n"
+ },
+ "197_iter_consumed.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "57145f292d470901895d71efce1db0842a8c521282286babc969313a4a496b77",
+  "stderr_head": "error[E0382]: use of moved value: `it`",
+  "stdout": ""
+ },
+ "198_iter_refs_stored.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "23037a0ecdff81105663de19f9bcccc321a9b87b977a3bf30dcdb383df099863",
+  "stderr_head": "error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "199_iter_owned_wrong.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "36c61dd2ef865932fabb6e644ca3cbc4f84624bdcd09ba5b1e0ba347b39eb12b",
+  "stderr_head": "error[E0277]: a value of type `Vec<i32>` cannot be built from an iterator over elements of type `&{integer}`",
+  "stdout": ""
+ },
+ "200_iter_mut_receiver.rs": {
+  "codes": [
+   "E0596"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "54534472880ed36839e3a4af9fea52a3304fed9b4018aa0abce675b265d6dd1d",
+  "stderr_head": "error[E0596]: cannot borrow `it` as mutable, as it is not declared as mutable",
+  "stdout": ""
+ },
+ "201_iter_sum_overflow.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "52f579aa4f418cb2edc0f9b8726ff312832bebcc8e371b9d8183e379fe82dc90",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to add with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "202_slice_views.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "4f22daef53c0e44d4e8a7bebfe605a2fc99b1eaa28281d5d223105b510fc78b9",
+  "stderr": "",
+  "stdout": "Some(1) Some(3) None\nSome([2, 3]) None Some([1, 2, 3])\n3 [1, 2] true\nNone None None\n"
+ },
+ "203_mutable_views.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "01135bb3a1c557b66abdeb9010ebcaea7e89de9ed772356d68ed087232794bd9",
+  "stderr": "",
+  "stdout": "Some(8) [8, 4, 3, 5, 5, 6]\n"
+ },
+ "204_slice_chunks.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "000fe4f855851e6478083c7aa539ea6d79f73ed66431cceafd40cec0f0e1cd94",
+  "stderr": "",
+  "stdout": "[2, 1, 4, 3, 5] [3, 7] [-1, 3, -1, 2]\n"
+ },
+ "205_vec_update.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "631f63bc8030e97f0e4deef18f71ec7e9e4d3b3cf2fe6941b2844d85eb413eb8",
+  "stderr": "",
+  "stdout": "1 2 [5, 7, 3, 4] []\n[6, 6, 6]\n"
+ },
+ "206_windows_zero.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "1113ee8c7627b8deb409adc0c82f4471e9e95360ceb04b265c33e4c4fbb59baf",
+  "stderr": "\nthread 'main' panicked at <source>:\nwindow size must be non-zero\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "207_get_typed_index.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "898a03f3449f2b87b573684f1db661a2fa02b5df83a7c90c806c60093c3580eb",
+  "stderr_head": "error[E0277]: the type `[{integer}]` cannot be indexed by `i32`",
+  "stdout": ""
+ },
+ "208_chunks_active.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "00b78f1c87e431bd0a2fbe1782a049c45b3e1e7944cea8b6994664a2ff1845cb",
+  "stderr_head": "error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "209_retain_unwind.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "31279f1b491a005ba57740009a0542608ec3da1bcf4dcc1ca58e4e8825ff4b5b",
+  "stderr": "\nthread 'main' panicked at <source>:\nstop\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": "drop 1\ndrop 2\ndrop 3\ndrop 4\n"
+ },
+ "210_vec_truncate_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "e912e465ebac8d27374207ce92642191af1c01091b3cff4e9500ccaef3899677",
+  "stderr": "",
+  "stdout": "drop 3\nshort\nremoved 1\ndrop 2\nempty\ndrop 1\n"
+ },
+ "211_option_transform.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c449215d0f0e90b76ce902ed69515057fe47c7bfab8ab386fc41236090f12241",
+  "stderr": "",
+  "stdout": "Some(6) 99 Some((6, \"twice\"))\nOk(7) 0\nSome(3) true\n"
+ },
+ "212_option_replace.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6b8d375284c0097d1649961ff3e4c1be7aeec560cbf8acf7a4cca8b007ab3c3d",
+  "stderr": "",
+  "stdout": "Some(10) Some(4) None\nSome(4) Some(\"text\")\n"
+ },
+ "213_result_transform.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "be387bee616cdf06dea3720a91aabae2888f9e9b17c9d5e2abe16fc8942a0974",
+  "stderr": "",
+  "stdout": "Ok(6) Err(3)\nOk(4)\nOk(3) bad Some(\"bad\")\nOk(Some(4)) Some(Ok(5))\n"
+ },
+ "214_collect_early.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "128e1799d76f1e0639459adf56c055e3544acd6328d090ebe9df845190158427",
+  "stderr": "",
+  "stdout": "Err(\"invalid\") 3\nNone\n"
+ },
+ "215_collect_borrowed_error.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c2e31543ab6d9565ba8c44fe8e5e782b4a0c14e4c364c198be31cf6b18573ddc",
+  "stderr": "",
+  "stdout": "Err(\"x\")\nOk([3, 4])\n"
+ },
+ "216_collect_local_error.rs": {
+  "codes": [
+   "E0515"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a91ffa0995379534756ecf1040690d26b9ee32863b188973edda73e970d4bfdb",
+  "stderr_head": "error[E0515]: cannot return value referencing local variable `text`",
+  "stdout": ""
+ },
+ "217_string_views.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "49acb79abf049a21283fa81bc252eec3c0c05a0c65d8d5dd311605b19d6e8a1b",
+  "stderr": "",
+  "stdout": "[\"a\", \"b\", \"\", \"c\\r\"]\nSome((\"a\", \"b:c\")) Some((\"a:b\", \"c\"))\nSome(\"b:c\") Some(\"a:b\")\n[\"x\", \"y\", \"z\"]\n[\"x\", \"y\\u{3000}z\"]\n"
+ },
+ "218_scalar_parse.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "5791ffdb3768f6c9eca528ed89c7a56e7ce16b58541c85e0e19adef3272ead1a",
+  "stderr": "",
+  "stdout": "3.75 100 Ok(true) Ok(false)\nErr(ParseIntError { kind: InvalidDigit }) Err(ParseIntError { kind: PosOverflow })\nOk('a') Err(ParseBoolError)\n"
+ },
+ "219_option_moved.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d9e422ef96e57d0e033d03606b8d7c6446d4ac73c22e886cd86c0b8c309415dd",
+  "stderr_head": "error[E0382]: borrow of moved value: `x`",
+  "stdout": ""
+ },
+ "220_option_borrow.rs": {
+  "codes": [
+   "E0499"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "2072481b97467305e8669406792f60c91a2b9592c52a677319afdcaf1dcfc25e",
+  "stderr_head": "error[E0499]: cannot borrow `x` as mutable more than once at a time",
+  "stdout": ""
+ },
+ "221_lines_borrow.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "122aca2c2176813c2c97a457b2eb96cc408f04507949da8ca577e1ebb29a8565",
+  "stderr_head": "error[E0502]: cannot borrow `s` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "222_option_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "299f7a7e34cba3212cbf1a0a6b77ce03b1be08b01686363502c2252c61fca15d",
+  "stderr": "",
+  "stdout": "drop 2\nholding 1\ndrop 3\ntaking\ndrop 4\nend\ndrop 1\n"
+ },
+ "223_lexical_forms.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "0cf0ba64339486a856c54c88d771989fdb889f2a5bf42fc4d3b103be29d229c6",
+  "stderr": "",
+  "stdout": "3890 A🐍 国 \"two \\\"# marks and \\\\n\" leftright\n"
+ },
+ "224_unterminated_raw.rs": {
+  "codes": [
+   "E0748"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "779596f63d7023237d559230fdb164ab825002799bc1b3eba5d1cd01b5ec24e1",
+  "stderr_head": "error[E0748]: unterminated raw string",
+  "stdout": ""
+ },
+ "225_nested_comment.rs": {
+  "codes": [
+   "E0758"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "46ae14d284cd913f6f974de009313c174b514a4c75b7d99a3ba2427270e7b1d8",
+  "stderr_head": "error[E0758]: unterminated block comment",
+  "stdout": ""
+ },
+ "226_bad_radix.rs": {
+  "codes": [
+   "E0768"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f050271ba849addd81d0cd6bc75507775a0a0b4368651c0482d460e0a294e63e",
+  "stderr_head": "error[E0768]: no valid digits found for number",
+  "stdout": ""
+ },
+ "227_named_patterns.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c460dbc259120a6fdfb42221a259b86d1014333cd7c620dfa95807434437f8d6",
+  "stderr": "",
+  "stdout": "Unit true\n10\n1 2\n3 4\n"
+ },
+ "228_pattern_partial_move.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "9038957396a0aae84d7e186d061d0b0d1648b1908fd86e0fb6eed3655114f20e",
+  "stderr": "",
+  "stdout": "L R\nup down up\n"
+ },
+ "229_struct_update.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "34e20c89da2e32451d4782ee44c103519fc6d313dccba3d05c45fc39e4be27f6",
+  "stderr": "",
+  "stdout": "one new two\n"
+ },
+ "230_struct_update_moved.rs": {
+  "codes": [
+   "E0382"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0db1d8a63bdcc571affa6c823cf0d1f5116b00612b763416024a4728b5c19f7d",
+  "stderr_head": "error[E0382]: borrow of moved value: `data.b`",
+  "stdout": ""
+ },
+ "231_record_variant.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "10a58b05367316a33654cc4def908cd4e5ed532a1f5b26d0af47143133c185be",
+  "stderr": "",
+  "stdout": "Message { key: 3, text: \"hello\" }\n3 hello\n"
+ },
+ "232_record_loan.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "538f5141e9dd350953c6392c152d79ca725d9382868648db45877efb4812299e",
+  "stderr_head": "error[E0506]: cannot assign to `data.a` because it is borrowed",
+  "stdout": ""
+ },
+ "233_record_mutable.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "56a04af8c8794b65f395538079f183f9a74ebce51b5cdbad6ac827df9bba0e4d",
+  "stderr": "",
+  "stdout": "12 7\n"
+ },
+ "234_record_missing.rs": {
+  "codes": [
+   "E0027"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a31114e745d293a08e67fef42a111555f66efc16d3ccc0d324d06890031c095e",
+  "stderr_head": "error[E0027]: pattern does not mention field `b`",
+  "stdout": ""
+ },
+ "235_record_exhaustive.rs": {
+  "codes": [
+   "E0004"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f50ab2b86a79289fd747430e2769a264c9cc31eccda4418c305f5c2691956bb3",
+  "stderr_head": "error[E0004]: non-exhaustive patterns: `Flags { loaded: false, .. }` not covered",
+  "stdout": ""
+ },
+ "236_record_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "71cc32aab94673f864037b18780a6e0472d95410533ed7bd6d620ce57c9a419e",
+  "stderr": "",
+  "stdout": "field\nbase\ndrop 1\nbefore pattern\n3 2\ndrop 2\ndrop 3\n"
+ },
+ "237_record_generic_update.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "54f8803eb223f235e4967ffa22a408395a37a13d0caf3f35b736a80db918489f",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "238_record_drop_move.rs": {
+  "codes": [
+   "E0509"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "643330f744cd819c0e6a913daeaa70e4479129f774c1b4cc7acca0d2f6718a0e",
+  "stderr_head": "error[E0509]: cannot move out of type `Item`, which implements the `Drop` trait",
+  "stdout": ""
+ },
+ "239_format_order.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "be0f17f738a7166ef72af85564274ca50c79712cf1e6aac38f1ff8bef2279bb7",
+  "stderr": "",
+  "stdout": "hit 1\nhit 2\n2 1 2 1\nhit 3\nhit 4\n0004 3 3\n"
+ },
+ "240_format_width.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "9d78b6a0a21a9fe94e85d098ec0ed379d66c0dae93f082ff9c53b373fdc64e25",
+  "stderr": "",
+  "stdout": "|====汉字🦀|🤍🤍🤍汉字🤍🤍🤍|4 0042\n3.14 汉字🦀 3.14\n{     tea} {} 100\n"
+ },
+ "241_format_numbers.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "9c7c009b6590e80262db09f0f20387d00a466da81ea77652cd4300749f426c29",
+  "stderr": "",
+  "stdout": "11111101 ffff 0xFFFFFFFF 0o10 0b00000011 0x002a\n0x0000FC ******fc 11111100 fc\n1.23e2 1E-2 1.00e-3 2E1 9.9e1 -2e0\n003.20 +0x000000c -015.50\n"
+ },
+ "242_format_debug.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8530a04f44e56a22108cc40f77b4243ed430c035e9176cdbd2cbc9588dad6c1d",
+  "stderr": "",
+  "stdout": "[\n    Point {\n        x: 3,\n        y: -2,\n    },\n    Point {\n        x: 1,\n        y: 4,\n    },\n]\nSome(\n    (\n        \"é\",\n        [\n            1,\n            2,\n        ],\n        true,\n    ),\n)\n(1, ()) () Some(())\n"
+ },
+ "243_format_sink.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "9af26c148a914c0fee655a00cde87f0c86d16761c0aeec4ef8c455fc4c81ba5e",
+  "stderr": "",
+  "stdout": "1 2    x len=8\n"
+ },
+ "244_format_trait.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f02b63d6f932b9eb304cd6ea7da48c2a08f946d967bdc5b74fc82ef8ddbe6f69",
+  "stderr_head": "error[E0277]: the trait bound `str: LowerHex` is not satisfied",
+  "stdout": ""
+ },
+ "245_format_count.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "473f909d9fb6929c462e68821125736b89068b140644b4b3f7900efd4cbe6f9f",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "246_format_capture.rs": {
+  "codes": [
+   "E0425"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0141ea0288e41de3c04856a3aee78a8e8b6e4a10c4c1f70794f650cf1a8bda0c",
+  "stderr_head": "error[E0425]: cannot find value `missing` in this scope",
+  "stdout": ""
+ },
+ "247_format_index.rs": {
+  "codes": [],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "fbc4d9d0861e1da5f3c98e24c40a26f55b521ea8e0e1a84f8df7fac42f9e6b1a",
+  "stderr_head": "error: invalid reference to positional argument 2 (there is 1 argument)",
+  "stdout": ""
+ },
+ "248_float_display.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "63be06e4edc58a479ed2df92ff965da1f65d6dc2120dc7b6b95336eceb494fe4",
+  "stderr": "",
+  "stdout": "0.2 0.010000001 [0.1] 0.01000000 0.1\nNaN -0 0.000\n"
+ },
+ "249_format_immutable.rs": {
+  "codes": [
+   "E0596"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "e1f317241a2861c6ff41b3e9bebaaf3650fcf16ed2eb59a01890401ad5dec9cb",
+  "stderr_head": "error[E0596]: cannot borrow `s` as mutable, as it is not declared as mutable",
+  "stdout": ""
+ },
+ "250_const_bits.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "50ca53260b884e5c26cc807e9fdc6ca278e710062448013581f709795b310a58",
+  "stderr": "",
+  "stdout": "0xfc 1 127 625 -1 340282366920938463463374607431768211455\n"
+ },
+ "251_const_arrays.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "f44625b39ed15f244d364b9d6c7a6d7f03bb7ee7305d4269c4bc9ca568f9a3eb",
+  "stderr": "",
+  "stdout": "[2, 5, 5, 5] [5, 5, 5, 5] (5, true) [[-1, -1, -1], [-1, -1, -1]]\n"
+ },
+ "252_const_control.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a86631a757e3a14745c23a8959b29536170ac226992e267403ac78c0d16ea838",
+  "stderr": "",
+  "stdout": "14 yes\n"
+ },
+ "253_const_scope.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "af16cb3eced7e2eaa50990188e463f44002ef06b5cdd7a291c45f2bb2bacfc26",
+  "stderr": "",
+  "stdout": "24 42 21 'A' 6 [7, 7, 7]\n"
+ },
+ "254_const_overflow.rs": {
+  "codes": [
+   "E0080"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "3191ed930355c91caac8b7f68a2f62457bebcf8c49ebb9bcd2c6c08f0e582f24",
+  "stderr_head": "error[E0080]: attempt to compute `u8::MAX + 1_u8`, which would overflow",
+  "stdout": ""
+ },
+ "255_const_cycle.rs": {
+  "codes": [
+   "E0391"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5e86e76f93c6e0696fdae71cda8f642e2c5e6b5e003859ccf9400f928dba8758",
+  "stderr_head": "error[E0391]: cycle detected when checking if `A` is a trivial const",
+  "stdout": ""
+ },
+ "256_const_oob.rs": {
+  "codes": [
+   "E0080"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "494ac3ef66752a595f8cfc9b14d6ab0aea7cd31141b74e29a8f6c148355bbad8",
+  "stderr_head": "error[E0080]: index out of bounds: the length is 3 but the index is 9",
+  "stdout": ""
+ },
+ "257_const_shift.rs": {
+  "codes": [
+   "E0080"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b062c7b9f48cbde2398aefc6f2dc9829345c680014878b21317e5e7ebc21c8e0",
+  "stderr_head": "error[E0080]: attempt to shift left by `8_i32`, which would overflow",
+  "stdout": ""
+ },
+ "258_const_dead_call.rs": {
+  "codes": [
+   "E0015"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "379a777b7a6eeb387518590f0cd1e4cecfef5f9763e1d92b13348f57d5e66690",
+  "stderr_head": "error[E0015]: cannot call non-const function `ordinary` in constants",
+  "stdout": ""
+ },
+ "259_const_dead_type.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d21b1d6ada7a2809edc8b848fb10bd4995e2a5f9c32e07360c38758fd46a64db",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "260_const_count_type.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "64157db170d8e28233db9c77830765453488842f514015da8a6b3655e5c6f065",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "261_const_method.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "80fd399ff1b33cafd52b52f409f3ada853bcce6314950524b4c9947c0f608a4d",
+  "stderr": "",
+  "stdout": "0 55\n"
+ },
+ "262_const_repeat.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "75983899ec733e04664a6546d84d6f31acc34a0c48f1a2c7f9cbd38b17c7cd69",
+  "stderr": "",
+  "stdout": "[] [\"once\"]\n"
+ },
+ "263_static_nonconst.rs": {
+  "codes": [
+   "E0015"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "9dcbdbc56e3c38db8acf40fe34446e4c4c4bb2e1aac000711b9752b34a3ea350",
+  "stderr_head": "error[E0015]: cannot call non-const function `get` in statics",
+  "stdout": ""
+ },
+ "264_const_module.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7f8495055a1a024f3ff7396fbfa32e1ab6fdf5c75561dadb9d64e9a4fc19a502",
+  "stderr": "",
+  "stdout": "[1, 1, 1]\n"
+ },
+ "265_recursive_type.rs": {
+  "codes": [
+   "E0072"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "701ffa1f1f8c8a4fb09763dc3230b26f1aca548f8bb967decb78b94ba9b67266",
+  "stderr_head": "error[E0072]: recursive type `Loop` has infinite size",
+  "stdout": ""
+ },
+ "266_recursive_enum.rs": {
+  "codes": [
+   "E0072"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "78ac1049c7af9ec3bc08d0fe500d470ac7da5ed5204c980b2c61b4ee594bf529",
+  "stderr_head": "error[E0072]: recursive type `List` has infinite size",
+  "stdout": ""
+ },
+ "267_recursive_box.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8f7d1b27474e412671700dd8a368936df1afde8230f99cca79516e746789c313",
+  "stderr": "",
+  "stdout": "0\n"
+ },
+ "268_duplicate_field.rs": {
+  "codes": [
+   "E0124"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "6ef9cfc4e12233c12f88e749eb65e7103c4a3a7ad5ef138c3e75fd5a3153acb0",
+  "stderr_head": "error[E0124]: field `id` is already declared",
+  "stdout": ""
+ },
+ "269_duplicate_type.rs": {
+  "codes": [
+   "E0428"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "47500d95a09f29133f42a189796d52a6608c8c02f55f39f26be15f115798f47c",
+  "stderr_head": "error[E0428]: the name `Tag` is defined multiple times",
+  "stdout": ""
+ },
+ "270_duplicate_method.rs": {
+  "codes": [
+   "E0592"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b3d10ba09f4283b0a393816087ed5f0e0164217a414fb9b885995aca35681370",
+  "stderr_head": "error[E0592]: duplicate definitions with name `size`",
+  "stdout": ""
+ },
+ "271_signature_wildcard.rs": {
+  "codes": [
+   "E0121"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a6b6de498941a454bdac11759e11662bac82133ab2b4889b759429139bb94c3e",
+  "stderr_head": "error[E0121]: the placeholder `_` is not allowed within types on item signatures for functions",
+  "stdout": ""
+ },
+ "272_unused_type_parameter.rs": {
+  "codes": [
+   "E0392"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d3411dc19010a6a6712bc57ff6b549cb4b013661eab8765af14466841a431ed9",
+  "stderr_head": "error[E0392]: type parameter `T` is never used",
+  "stdout": ""
+ },
+ "273_bad_generic_arity.rs": {
+  "codes": [
+   "E0107"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "144ddb56fd78bce02130f5b243770df8ae27b89703635316fc5c07c11db64b64",
+  "stderr_head": "error[E0107]: enum takes 2 generic arguments but 1 generic argument was supplied",
+  "stdout": ""
+ },
+ "274_field_lifetime.rs": {
+  "codes": [
+   "E0106"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5de3c92187eb4ef7a50c5e71fe8a61257cf0a4c7876cd3915be406f4fdcb4268",
+  "stderr_head": "error[E0106]: missing lifetime specifier",
+  "stdout": ""
+ },
+ "275_symbol_names.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8505ca3ce92be07c0e8caa1ec440b72889c040d99386dda9e679fd99c7d7595f",
+  "stderr": "",
+  "stdout": "42\n"
+ },
+ "276_backend_names.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "97decf757d0e198e67c53e942d6ede96543f049c207dc257c1a9b416747d662a",
+  "stderr": "",
+  "stdout": "13 4 false\n"
+ },
+ "277_forward_assoc.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6ad8c8329246fe0001fbc6b5f0e410e31eaaf4567e732cd7de3277e1fe0b16e3",
+  "stderr": "",
+  "stdout": "42 5\n"
+ },
+ "278_closure_infer.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "baa5e2974190d34acb96eca697989b7b65ac674bcddee4615aa53cfa03deb9d5",
+  "stderr": "",
+  "stdout": "7 12 4 rust\n"
+ },
+ "279_closure_infer_iterator.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c85a744e283e1dad817cb4b75026b91d35be6c97ee031c9afcdf22909c370e7e",
+  "stderr": "",
+  "stdout": "[4, 6, 8, 10]\n"
+ },
+ "280_closure_infer_overflow.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "52531cfc975571f88a475cfce51373cebde020a0518742719eeb549307b17cba",
+  "stderr": "\nthread 'main' panicked at <source>:\nattempt to add with overflow\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "281_closure_infer_conflict.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "93cf34386bbbde527b9c3db163e1c9a2859a093e3de1a4b2718ca7420a3948d0",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "282_unresolved_shadow.rs": {
+  "codes": [
+   "E0282"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a3156a586ee207f25f1771aec6c7119915dd5e44c9de5d4223a988da8e5e2e1f",
+  "stderr_head": "error[E0282]: type annotations needed for `Vec<_>`",
+  "stdout": ""
+ },
+ "283_unresolved_tail.rs": {
+  "codes": [
+   "E0282"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "7f9c4781745cc2715227702f8dccb2994ecb28898bd52ee0a61ac9b9969b2047",
+  "stderr_head": "error[E0282]: type annotations needed for `Vec<_>`",
+  "stdout": ""
+ },
+ "284_infer_return.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "3d66cf8fb86a08bc2e2456e19880ff41dd9a1b687c022f27687aedbcea2b3058",
+  "stderr": "",
+  "stdout": "[] None\n"
+ },
+ "285_pattern_ref_storage.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "3385040f381e73bfa779fcd337e49042fd929bfa26094533390ddeeab3147755",
+  "stderr": "",
+  "stdout": "5\n(1, (3, 6))\n[5, 3]\n"
+ },
+ "286_payload_loan.rs": {
+  "codes": [
+   "E0506"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4d5c0400266ef54822f758766e909d479b5ee8eab3d7dc629606a534791ffeef",
+  "stderr_head": "error[E0506]: cannot assign to `data` because it is borrowed",
+  "stdout": ""
+ },
+ "287_payload_mutability.rs": {
+  "codes": [
+   "E0596"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "de908105ae97aca8c4dc81a2d6019e9c06ba2b785da1d956faa943adb9bdaced",
+  "stderr_head": "error[E0596]: cannot borrow `data.0` as mutable, as `data` is not declared as mutable",
+  "stdout": ""
+ },
+ "288_payload_move.rs": {
+  "codes": [
+   "E0505"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0c0484e197c7f57ced99ebcff311a8565596fad88e102566d957bfc7ba52f6b6",
+  "stderr_head": "error[E0505]: cannot move out of `data` because it is borrowed",
+  "stdout": ""
+ },
+ "289_ref_pattern_wrong_type.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "51f5f22f5bb9dfb59f11d64094e0228634aa63ad654175725de7300237c6486b",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "290_ref_payload_loop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c9976fb3f30e5485a004ac8d8efd51f310330a39efa50d9e26cb88ac655468ca",
+  "stderr": "",
+  "stdout": "Some(0)\n"
+ },
+ "291_generic_record_variant.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "1a4afb2f40e609f0a024a9b811f9f88f7c05401960a702c124c17fd59a671d87",
+  "stderr": "",
+  "stdout": "Data { v: 5 }\n"
+ },
+ "292_ref_temporary_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d40273bdcf4850b8eabadebcfad97fb65aea86bb73f892eb7ef0d04fc0980de1",
+  "stderr": "",
+  "stdout": "read 7\nend\ndrop 7\n"
+ },
+ "293_alias_result.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7ed8e43f8c20049ed280c04411cc8dd9f7f6154dfca2499cd389a24cd4bae007",
+  "stderr": "",
+  "stdout": "400\n"
+ },
+ "294_alias_generic.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7fb4deb7d7296bea55f42df4d28297b76d5f1bc870d1a87f052e1cb1ef6db2b3",
+  "stderr": "",
+  "stdout": "[[1, 2, 3]]\n"
+ },
+ "295_alias_variant.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6f3de566b17e7c12412cd26cfa292a8228798b9612cba5b77a49bc7e8e6ace5e",
+  "stderr": "",
+  "stdout": "23\n"
+ },
+ "296_alias_cycle.rs": {
+  "codes": [
+   "E0391"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "7c7a7b32d04c483b4494b589987f1affd970ac3bf6d9a351dd0ee9ec4ebd07ea",
+  "stderr_head": "error[E0391]: cycle detected when expanding type alias `A`",
+  "stdout": ""
+ },
+ "297_alias_unused.rs": {
+  "codes": [
+   "E0091"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "40ea36b047196843463fa0e8f13c9c80eb6cedeca5a79428b67315fe19f970cf",
+  "stderr_head": "error[E0091]: type parameter `T` is never used",
+  "stdout": ""
+ },
+ "298_alias_arity.rs": {
+  "codes": [
+   "E0107"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "45e6da12066f17f5cde7e0a42313b54fc42edaf80aa8c1b852e8850b158fc3a6",
+  "stderr_head": "error[E0107]: type alias takes 1 generic argument but 2 generic arguments were supplied",
+  "stdout": ""
+ },
+ "299_alias_constructor.rs": {
+  "codes": [
+   "E0423"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "062d84b13699f752d9c9cc26132b0c6514257064cced465e486b06150c28692a",
+  "stderr_head": "error[E0423]: expected function, tuple struct or tuple variant, found type alias `Count`",
+  "stdout": ""
+ },
+ "300_alias_regions.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8a4499809625b3941799f402669e3381eddf6feff7ccd7fa7db1433885acd8e2",
+  "stderr": "",
+  "stdout": "5 8\n"
+ },
+ "301_alias_lifetime_error.rs": {
+  "codes": [
+   "E0621"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "c08c3fdad1d5057b8f11de11be6c913b8ddb71100115d98ddb42f97d3c7729cb",
+  "stderr_head": "error[E0621]: explicit lifetime required in the type of `b`",
+  "stdout": ""
+ },
+ "302_alias_record.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d5786e348bcfbdd659368e90bb4180b6660859dc62db9a3c0bda66de2dcc365b",
+  "stderr": "",
+  "stdout": "25\n"
+ },
+ "303_tuple_arity.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "1aeee6b44f3ae34a0ebec31e3c3cd7329584b4dd0a7e808f192a9359f72ddba6",
+  "stderr": "",
+  "stdout": "(5,) 5\n"
+ },
+ "304_cast_inference.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "3c1a833e4009de4a80aaa263a056c7ac6138ca455d98035e04fef5436ebd6502",
+  "stderr": "",
+  "stdout": "3000000000 0 A\n"
+ },
+ "305_cast_negative.rs": {
+  "codes": [
+   "E0600"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "bd931d3b88dffb367a50284a3be9d240aaad220721fcd91abb244f22a1d980da",
+  "stderr_head": "error[E0600]: cannot apply unary operator `-` to type `u8`",
+  "stdout": ""
+ },
+ "306_byte_literals.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a298f72da46593138aedf7f6d053a55024e2b136480a452858bc947a18a816ed",
+  "stderr": "",
+  "stdout": "[65, 255, 0] [92, 34, 111, 107, 34] 127\nA\nZ\n"
+ },
+ "307_byte_array.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "01aeda2b19108e0de40f5c5fb1fb7411b88b4a519d5d92c07046b8636c9d58c6",
+  "stderr": "",
+  "stdout": "[82, 117, 115, 116] [114, 117, 115, 116]\n"
+ },
+ "308_stdin_text.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d16c89d74615dd81cc0447dcf00c68ea364b9dda5deb08d5cf7746692c5faafb",
+  "stderr": "",
+  "stdout": "3 13 \"a\\r\\n水🦀\\nlast\\r\"\n"
+ },
+ "309_buffered_lines.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "ee153e53dc0d3694fee6b724697e6b80271580bc8c7715b986545bd9edce24eb",
+  "stderr": "",
+  "stdout": "1 \"alpha\"\n2 \"\"\n3 \"βeta\"\n4 \"last\\r\"\n"
+ },
+ "310_cursor_errors.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "f0c4bb303685bc22a155fbfbf86ad168bc5dfe2e4b5462848ab072674679ec8d",
+  "stderr": "",
+  "stdout": "Some(\"good\")\nNone\nSome(\"again\")\n"
+ },
+ "311_input_slice.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "9a0ef4a3a8c6ff6fa1c079c4e380eca3007ee4f1b31358eb8a7c6dd2f75c11f4",
+  "stderr": "",
+  "stdout": "\"a\\n\" [98, 10] [97, 10, 98, 10]\n\"a\\nb\\n\" [] [97, 10, 98, 10]\n"
+ },
+ "312_file_roundtrip.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c62c4fd9dfabfafb147651ffa8b2d303fbeac5ac3783297c222e96e9edac2f4a",
+  "stderr": "",
+  "stdout": "\"café\\r\\n猫\"\n[99, 97, 102, 195, 169, 13, 10, 231, 140, 171]\n"
+ },
+ "313_file_handle.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "71cc82dfa259649ce30383af0872722e4b7c55a714976b41d5a0006462c9929c",
+  "stderr": "",
+  "stdout": "6 \"hi 42\\n\"\n"
+ },
+ "314_io_type.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4c9facb35dda69000d1dac1b7b3c9ad442bdb31711f5bafb1fd88c10fbc2f4f1",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "315_input_count.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "b78956527f72100d7dcf3f9b580213bfe57fd31beb537f3eeb30f2a3384830d2",
+  "stderr": "",
+  "stdout": "9 [82, 117, 115, 116, 240, 159, 166, 128, 10]\n"
+ },
+ "316_for_references.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "bec0faca010d87266d87bec8e322f51a84bf435bfd196f79b77649ece178d75d",
+  "stderr": "",
+  "stdout": "2\n3\n"
+ },
+ "317_for_map.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "65c9db8da8a0cb295c4ed368977009aee17b607abda86bb0e5af84dc17f5b37f",
+  "stderr": "",
+  "stdout": "1 21\n2 12\n"
+ },
+ "318_for_option.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "85e83f96da28e6316848464f9f0c6cd6d2a983bb212c0d08e95f9c09eaff33da",
+  "stderr": "",
+  "stdout": "42\n"
+ },
+ "319_for_range_width.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "3730cb7f42aabd843d40c5f3183afd7c55aaa105700110b56e046b9f9a7e498e",
+  "stderr": "",
+  "stdout": "012234"
+ },
+ "320_temporary_condition.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "f4014cc1498933549f61e65e9e622f95fb63d69c049b0f6ff418ffa175b3ef10",
+  "stderr": "",
+  "stdout": "[1, 2, 3]\n"
+ },
+ "321_pattern_condition.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "643b275af786dd9fbc5b3227266630955fcdff1e2d67740c906a8e0ca9061d9c",
+  "stderr_head": "error[E0502]: cannot borrow `rows` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "322_mem_take.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "720442863d68c34bf8eaf91a69ffb356dfe7ee35544173d8d3cdc8a8e883a5f1",
+  "stderr": "",
+  "stdout": "hello \"\" [1, 2]\n[]\n"
+ },
+ "323_default_entry.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d1d65b22cd62528dfbc6926b8f7d4e54477504951c4d0bfe2ca8a77062c8eabc",
+  "stderr": "",
+  "stdout": "{0: [0, 2], 1: [1, 3]}\n"
+ },
+ "324_derived_default.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "715fdb9a2d714c5b8576621a67629a7ced0b2738df3641e720d38501e7b8e2c5",
+  "stderr": "",
+  "stdout": "Queue { state: Ready, item: \"now\", pending: [\"later\"] } Queue { state: Idle, item: \"\", pending: [] }\n"
+ },
+ "325_lazy_default.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "b3b42dd2a15d0994b6584a00403950aae25045ef79a569bd244397d4131ff7c7",
+  "stderr": "",
+  "stdout": "Ticket(3)\nmake\nTicket(7)\nmake\nmake\n[Ticket(7), Ticket(7)]\n"
+ },
+ "326_default_entry_once.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "efdf1b09bfd6ae7c364d66e4757d71f93cbab2951e664ea2ebbc29b6d077d20a",
+  "stderr": "",
+  "stdout": "key\nkey\n{1: \"first!\"}\n"
+ },
+ "327_default_constructor.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "5d96448dcf03048e37f9e017757aaa0ff0b2feb103a0cc8e0f85aa0777abc826",
+  "stderr": "",
+  "stdout": "{0: [0, 2, 4], 1: [1, 3]}\n"
+ },
+ "328_string_mutation.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "91fe5d60e99a0fe2890e06a663aecd295c3b9d2922fdd29464f38e5395307f3b",
+  "stderr": "",
+  "stdout": "Some('猫')\nend\nNone\n"
+ },
+ "329_default_enum.rs": {
+  "codes": [
+   "E0665"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5e6aa69cfe8493be90153a980bbbf2a3e184b14880ee8f3fadbe194c350b9386",
+  "stderr_head": "error[E0665]: `#[derive(Default)]` on enum with no `#[default]`",
+  "stdout": ""
+ },
+ "330_default_conflict.rs": {
+  "codes": [
+   "E0119"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "01c33df488e464e53f60e4f8986404795e67794fe40b8c8ef975c601e38da7cd",
+  "stderr_head": "error[E0119]: conflicting implementations of trait `Default` for type `Marker`",
+  "stdout": ""
+ },
+ "331_default_required.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "e3c457bf9dbdc5de0adfdcc6a419dad4d69837968afb9b09142ac0f53756db1f",
+  "stderr_head": "error[E0277]: the trait bound `NoDefault: Default` is not satisfied",
+  "stdout": ""
+ },
+ "332_default_missing_type.rs": {
+  "codes": [
+   "E0790"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "9a33f65976b2fd6bbb023d85ead882eddd030f81e1b602cc25584a7cc0d2ae2e",
+  "stderr_head": "error[E0790]: cannot call associated function on trait without specifying the corresponding `impl` type",
+  "stdout": ""
+ },
+ "333_return_in_const.rs": {
+  "codes": [
+   "E0572"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b9f3e09d76de9d0d77dea6d924736254b92c126c32702ef0658eb48c41c95d96",
+  "stderr_head": "error[E0572]: return statement outside of function body",
+  "stdout": ""
+ },
+ "334_string_double_borrow.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f4b549a9f208323376ef1e66cd5bf2eeff313610873ae4144297ce17820e4775",
+  "stderr_head": "error[E0502]: cannot borrow `text` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "335_recursive_drop_overflow.rs": {
+  "codes": [
+   "E0320"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "42ee572d3b5d6afaa923706f63dd5f16cab496c992cb029530f4437533388a54",
+  "stderr_head": "error[E0320]: overflow while adding drop-check rules for `Chain<i32>`",
+  "stdout": ""
+ },
+ "336_const_array_independence.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "20f3c24d7bd46fc3fa858c5f0adc368048e37374c3ff42345925ddf9dec38baf",
+  "stderr": "",
+  "stdout": "[[0, 0, 0], [1, 0, 0]] [[0, 0, 0], [0, 0, 0]]\n"
+ },
+ "337_invalid_file_path.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "dab152b5e7dbc7487ef327b37e4f5955c338344dd2625ff6675e9a92e67b38e1",
+  "stderr": "",
+  "stdout": "true true\ntrue true\ntrue\n"
+ },
+ "338_buffered_file.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d612e5035b6083e3cbc8c53464cfd891c6c275dbc408c87364db7a12cebb0c46",
+  "stderr": "",
+  "stdout": "line 1\nline 2\n"
+ },
+ "339_const_macros.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "f0ec2d908e4d71c3c5feaa2c43b4a7b5ed334d4c8ba1202969a119d0982448b2",
+  "stderr": "",
+  "stdout": "build-255-3.20-true a::b(x, y)\nsome tokens + r#\"raw\"#\n"
+ },
+ "340_debug_assert.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6359472f09e3d619d2efd9005df233fd7ac432c5b8b4822ab02a2a8d1417976a",
+  "stderr": "",
+  "stdout": "1\n"
+ },
+ "341_release_debug_assert.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "5f434f6c780dc1e4c5394ba85e1fea8c100011c231e8b666cdb853780b072412",
+  "stderr": "",
+  "stdout": "0\n"
+ },
+ "342_release_assert_checked.rs": {
+  "codes": [
+   "E0277",
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "74ce5c6c59560a7ef4f6257f72c1ad95c764ffebc2db2c5d0c93b15beb3f4ede",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "343_todo_panic.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "b241082f5fd99b506ee01c766041c3bc55ef92261163750a3f27b7bb5f1609ee",
+  "stderr": "\nthread 'main' panicked at <source>:\nnot yet implemented: step 2\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "344_unreachable_panic.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "2ae37e7be2d2ba8eff84c2714fc036a95bc673be1aa8b1ebc9fd637e87bd3734",
+  "stderr": "\nthread 'main' panicked at <source>:\ninternal error: entered unreachable code: detail\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "345_self_context.rs": {
+  "codes": [
+   "E0433"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "2693443f02e6db3bd6ae1e02361f8b74fd0abe87e63029665122aae5e4c712e4",
+  "stderr_head": "error[E0433]: cannot find `Self` in this scope",
+  "stdout": ""
+ },
+ "346_const_bytes.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "4935bce6e4cb38b6631642763fdee9687f5c3133eadbdf63bd083721000995e1",
+  "stderr": "",
+  "stdout": "4 255 [120, 121, 122, 255]\n"
+ },
+ "347_concat_not_literal.rs": {
+  "codes": [],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f3c5f7e9e4f23b029b2599db66a49b8f18ecec820e708f3d89dd105c326fd146",
+  "stderr_head": "error: expected a literal",
+  "stdout": ""
+ },
+ "348_derive_order.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "4427b0ddb8d8b80adaa902c982586f9602e9c352eb19812883fff99808ae1790",
+  "stderr": "",
+  "stdout": "[Urgent(3), Urgent(7), Normal { id: 2 }, Idle]\nSome(Idle)\n"
+ },
+ "349_derive_keys.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "57d21473e262152dcc3e1bdbc9fc4276f27710f2340cee3ade6914c57316a55a",
+  "stderr": "",
+  "stdout": "Some(4)\ntrue\nfalse\n"
+ },
+ "350_btree_keys.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "f3da50216ef6ab7140bafcc94506329de21a5ae666dc0525506de8d444520614",
+  "stderr": "",
+  "stdout": "{Key(7): 1, Key(9): 3}\nSome(1)\n"
+ },
+ "351_aggregate_order.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "75764e9ae05e1a0ca33c5a0c07451da70f8d6bb284aa97e13095a59022174011",
+  "stderr": "",
+  "stdout": "[None, None, Some(1), Some(2)] [Ok(2), Ok(9), Err(1), Err(3)]\nSome(Ok(2))\n"
+ },
+ "352_cmp_bounds.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "e003752fb87992e9e8fc2f548ebe2d19b28a3780835dc2254af169cbdaca1a07",
+  "stderr": "",
+  "stdout": "true\nNone\n(1, 3)\n"
+ },
+ "353_nested_copy.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "66ef70d177fb168367da5f37b90b1a81ef7c836eafcf95debee181e0bd999fa1",
+  "stderr": "",
+  "stdout": "Wrapper(Wrapper(7)) Wrapper(Wrapper(7))\n"
+ },
+ "354_eq_float.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "eedd455347810b7a6e14fb4a85e53dfa507078dadae5b7e0a62eaa0864841b60",
+  "stderr_head": "error[E0277]: the trait bound `f64: Eq` is not satisfied",
+  "stdout": ""
+ },
+ "355_copy_drop.rs": {
+  "codes": [
+   "E0184"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "2b363b9c425d0b69cf3ae0e65880169784962ed5c7abc8e0b26e9e35c6834753",
+  "stderr_head": "error[E0184]: the trait `Copy` cannot be implemented for this type; the type has a destructor",
+  "stdout": ""
+ },
+ "356_missing_clone.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "c8a5810c5806c2e42c1e3c900d38607686946f13c1fe11c6a3ad229f3bbce3bf",
+  "stderr_head": "error[E0277]: the trait bound `Flag: Clone` is not satisfied",
+  "stdout": ""
+ },
+ "357_no_comparison.rs": {
+  "codes": [
+   "E0369"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "5d74e8c891d3c4d05a3e9ae82f023c68875b32094d3a3183689b75236bb78ef2",
+  "stderr_head": "error[E0369]: binary operation `==` cannot be applied to type `Item`",
+  "stdout": ""
+ },
+ "358_float_key.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "86bf889b6e31cdf5dc69dd05e2e3799b5c9bf837ade292a3a165e2f2a101aa89",
+  "stderr_head": "error[E0277]: the trait bound `{float}: Eq` is not satisfied",
+  "stdout": ""
+ },
+ "359_sort_float.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "d9ff2d875226c3e3f2da61663334006127b17c8d6a20cb64fdd421399d9f2d30",
+  "stderr_head": "error[E0277]: the trait bound `{float}: Ord` is not satisfied",
+  "stdout": ""
+ },
+ "360_format_bound.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "c32c423a194902e26ef7e2c8638dff9fae0fc456fc13802f4269c8664d415579",
+  "stderr_head": "error[E0277]: `T` doesn't implement `Debug`",
+  "stdout": ""
+ },
+ "361_set_arrays.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "676cb1d7414fcf8f7fb68f439a8e30ee51928a04890e9a62d8b75229e4b76f86",
+  "stderr": "",
+  "stdout": "true\ntrue\n"
+ },
+ "362_generic_iterator.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "88e4416501e574aaa55286fa8c385d6ca43461fd4c0ba68711a556f251b44205",
+  "stderr": "",
+  "stdout": "Some(7)\n42\n"
+ },
+ "363_literal_repeat_clone.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "60664106ad5f2046223b142a21685a11f0fb91018205528af7fd9bfc7559685e",
+  "stderr_head": "error[E0277]: the trait bound `Item: Clone` is not satisfied",
+  "stdout": ""
+ },
+ "364_duplicate_derive.rs": {
+  "codes": [
+   "E0119"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "88056f6e827f5cb93fcfd9984563d030cd5e5c9914cef7979d2c827d6cd7c943",
+  "stderr_head": "error[E0119]: conflicting implementations of trait `Clone` for type `Counter`",
+  "stdout": ""
+ },
+ "365_struct_fmt_module.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "384811d69c37bd2d93e4965657177f814e704a785ffe8f932496c0d56696d54c",
+  "stderr": "",
+  "stdout": "Count { n: 2 } / 4\n"
+ },
+ "366_custom_display.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d2a49c20a79450a57c19569b9e56a803f29778e2ee18119d369176068d3cc0fc",
+  "stderr": "",
+  "stdout": "3..7 span: 3..7 Span { start: 3, end: 7 }\n3..7\n"
+ },
+ "367_custom_debug.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6516d6582d4109c40317c7a0900bce13a20d7bf2c72ae93d019b955cb90dbde3",
+  "stderr": "",
+  "stdout": "[01, ff]\n[\n    hex:01,\n    hex:ff,\n]\n"
+ },
+ "368_formatter_pad.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "dac79cfc6db372aaf700fbb851b794822368aca1c2e376855ab052ea0087a4dc",
+  "stderr": "",
+  "stdout": "<****café> <caf>\n"
+ },
+ "369_fmt_result.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "b8686bc96acefd2079215d60c4e16e91daedcc27abbb034cd810dea2095412a8",
+  "stderr": "",
+  "stdout": "Hello, Rust!\n"
+ },
+ "370_generic_display.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "e19f98ddc4e6353e4a9328bce296d0fb799b0e41ef724b37db2edd0ec7697bb7",
+  "stderr": "",
+  "stdout": "1:2\n"
+ },
+ "371_fmt_wrong_receiver.rs": {
+  "codes": [
+   "E0053"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "7a597933f8fd4be5cf00738888cd45fb2712b392418db636d27d9023162b5c79",
+  "stderr_head": "error[E0053]: method `fmt` has an incompatible type for trait",
+  "stdout": ""
+ },
+ "372_double_debug.rs": {
+  "codes": [
+   "E0119"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "df6f049136cc618e2c8e7a1923710bbbe776f5728bcd83cd9191ee3b1e3d631d",
+  "stderr_head": "error[E0119]: conflicting implementations of trait `Debug` for type `Point`",
+  "stdout": ""
+ },
+ "373_into_iterator.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "6fa252747e0ee7599cfd9f9cd13ed9ae0c4b4c34d1b5faebe88a3bae8280ed6b",
+  "stderr": "",
+  "stdout": "1\n2\n[3, 4, 5]\n"
+ },
+ "374_iter_borrow.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "3bfc178a8b4a517636cc55fb0327fa59fc4cc0258dad47be2f608fd1aac70a7d",
+  "stderr": "",
+  "stdout": "[1, 2] Some(3)\n"
+ },
+ "375_invalid_into_iter.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "cec42d5efe69e834eb21ec73f242cfcba882390b18459bfc05b080b9d12ccad5",
+  "stderr_head": "error[E0277]: `i32` is not an iterator",
+  "stdout": ""
+ },
+ "376_wrong_item.rs": {
+  "codes": [
+   "E0271"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "016123889c7ac1644f22fcbcfd4562c9fee5d84fd42bb874c3c438e190a25f0c",
+  "stderr_head": "error[E0271]: expected `IntoIter<u8>` to be an iterator that yields `i32`, but it yields `u8`",
+  "stdout": ""
+ },
+ "377_iterator_no_item.rs": {
+  "codes": [
+   "E0046"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "b3d052edbb6773ab104eb7a97a71113d3ac6bd9b01c8c1910e0b4737cccc9a75",
+  "stderr_head": "error[E0046]: not all trait items implemented, missing: `Item`",
+  "stdout": ""
+ },
+ "378_vec_extend.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a2d54cf942e7e54be5fb96a4b858e4d535555573be8057f97c7ed336b1b86bfb",
+  "stderr": "",
+  "stdout": "[0, 1, 2, 3, 4, 5]\n"
+ },
+ "379_vec_extend_wrong_type.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "3ef74d8ec4beffdc98f1f538723be0bc2fc230a5db339e326657affe206b2e52",
+  "stderr_head": "error[E0277]: the trait bound `Vec<u8>: Extend<i32>` is not satisfied",
+  "stdout": ""
+ },
+ "380_wildcard_place.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "4519ac9ec06c6be2d7c518a6d97ca654e2112484da1d2010d73a32e936668c70",
+  "stderr": "",
+  "stdout": "ok\n"
+ },
+ "381_wildcard_index.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "5109baa7c452e286aee49102ae92ad9fde524b8238886c14d1f555ab949804f8",
+  "stderr": "",
+  "stdout": "index\n[7]\n"
+ },
+ "382_iterator_loan.rs": {
+  "codes": [
+   "E0499"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "1ecfb403adf1244cbf658555105aeb541ff2a2e91b3edc69c6656f0912493b7f",
+  "stderr_head": "error[E0499]: cannot borrow `it` as mutable more than once at a time",
+  "stdout": ""
+ },
+ "383_clone_nested.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "805c7f7f1b8f45f3633514428f4119683bd063b4daca0d9bfb74312eb344fe97",
+  "stderr": "",
+  "stdout": "[Row([1]), Row([1, 4]), Row([1])]\n"
+ },
+ "384_clone_handwritten.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "34d66f61b07d1bf8b52782823e46328a752eb8e86d37f39cd37a74aec7297528",
+  "stderr": "",
+  "stdout": "clone 5\nclone 5\nclone 8\n[Wrapper(Token(6)), Wrapper(Token(6)), Wrapper(Token(5)), Wrapper(Token(9)), Wrapper(Token(8))]\nclone 6\nclone 6\nclone 5\nclone 9\nclone 8\n[Wrapper(Token(7)), Wrapper(Token(7)), Wrapper(Token(6)), Wrapper(Token(10)), Wrapper(Token(9))]\n"
+ },
+ "385_clone_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8e04c9c9b07073bed9336d0d0512df73118b37939927bbdc572ac3cffad85ae5",
+  "stderr": "",
+  "stdout": "drop 1\nlen 0\ndrop 3\ndrop 2\ndrop 2\n"
+ },
+ "386_clone_conflict.rs": {
+  "codes": [
+   "E0119"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4ca00195dda61cc921877cef8a25f53f8593f67947c38a994f54bbfac628b8ac",
+  "stderr_head": "error[E0119]: conflicting implementations of trait `Clone` for type `Item`",
+  "stdout": ""
+ },
+ "387_ordering_match.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "395250a08c5e192a62a41ff41d9fbc655940b9b6b3688a2e87816ee41ebba209",
+  "stderr": "",
+  "stdout": "3 < 4 Greater -1\n4 = 4 Equal 0\n5 > 4 Less 1\n"
+ },
+ "388_ordering_then.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a51bb8c2f9a7d4a1dcbc57898381f8d3cedae7d9bb1e7e85c07a07e1bbb744dc",
+  "stderr": "",
+  "stdout": "Less 0 true false\nGreater 1 false true\nGreater 1 false true\n"
+ },
+ "389_sort_multikey.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a0fdf26f40e81e7b7c4c187feccacc2bf2da97e7221c12d3d29dcba3aa30b499",
+  "stderr": "",
+  "stdout": "[(3, 1), (3, 2), (2, 2), (2, 3)]\n[(3, 1), (2, 2), (2, 3), (3, 2)]\n"
+ },
+ "390_reverse_key.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "0c185d11ac9f956c8094d76fd1bc535a64e1073ea528ebd81c1f5497c1b5472c",
+  "stderr": "",
+  "stdout": "[(3, 1), (3, 2), (2, 2), (2, 3)]\n{Reverse(6): \"b\", Reverse(3): \"a\"}\n"
+ },
+ "391_ordering_non_exhaustive.rs": {
+  "codes": [
+   "E0004"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "3c3de5c4294ff33caef9d525cf3455c56feca5bf28b26709bd746fb514335c15",
+  "stderr_head": "error[E0004]: non-exhaustive patterns: `std::cmp::Ordering::Greater` not covered",
+  "stdout": ""
+ },
+ "392_sort_bad_comparator.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "1b532316f5ec29eebe708bd27fdd234d588f8182967440af3328124520d3e8cd",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "393_sort_borrow_conflict.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "f66c84f3bbdd72c1193ced111884edba374b09ddde2ba23d31ee2711dc589556",
+  "stderr_head": "error[E0502]: cannot borrow `values` as immutable because it is also borrowed as mutable",
+  "stdout": ""
+ },
+ "394_min_max_by.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "d8d8b429e95bfda6f78d5f66e3fdcb047ec820f131ee4a15b6ca2367adaf5612",
+  "stderr": "",
+  "stdout": "Some((3, 3))\nSome((1, 4))\nSome(0)\n"
+ },
+ "395_min_by_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "cc5602de8de5af364710f981ada2140bc24ef59cc78a15f7216086c747a77d02",
+  "stderr": "",
+  "stdout": "drop 3\ndrop 2\nbest 1\ndrop 1\n"
+ },
+ "396_binary_search.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "ea299d0bf80151ffae857db5eeb820f9dfa1246d7b00cf61221ce580a00657db",
+  "stderr": "",
+  "stdout": "Err(0)\nOk(0)\nOk(1)\nErr(2)\nOk(3)\nErr(4)\nErr(2)\nOk(1)\n"
+ },
+ "397_partition_point.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "c19b0319c11d90057da52c75e9cc30a291981828a0fa03062914a596d78de019",
+  "stderr": "",
+  "stdout": "2 4\nErr(0) 0\n"
+ },
+ "398_is_sorted.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "5422df669c7b5c6d4889e2045207b38ab3a722bc349933fb967d2aa54ce0b742",
+  "stderr": "",
+  "stdout": "false true true\n[1.0, 2.0, 3.5]\n"
+ },
+ "399_search_bad_key.rs": {
+  "codes": [
+   "E0308"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "68626701493d9a030d74e6c11bea81df1db6461ae0554afeaa787b3eca1be19e",
+  "stderr_head": "error[E0308]: mismatched types",
+  "stdout": ""
+ },
+ "400_cmp_bad_signature.rs": {
+  "codes": [
+   "E0631"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "c8c26679dd8d9de35bd341c8eaadb8802a4813f93c1a621b74e7d99bd30dc00c",
+  "stderr_head": "error[E0631]: type mismatch in closure arguments",
+  "stdout": ""
+ },
+ "401_scoped_aliases.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "ab6568a0e8431a0e490b1a7c5aabc9a29ad4227595b1e7a260129db781330bfb",
+  "stderr": "",
+  "stdout": "1 3\n"
+ },
+ "402_alias_super.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8552cf7c9c6bde70a81cf881501566f65b5d46c512c85c90d32c55b654d81926",
+  "stderr": "",
+  "stdout": "3\n"
+ },
+ "403_alias_hidden.rs": {
+  "codes": [
+   "E0425"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "e11141988392ac92fdbb0b06a6417343751a9a08217522dedbf645c20bce49e0",
+  "stderr_head": "error[E0425]: cannot find function `pick` in this scope",
+  "stdout": ""
+ },
+ "404_alias_conflict.rs": {
+  "codes": [
+   "E0252"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "ae8996f396a7a028944d4ddf7d939fd4df78a809ce0f871f6ed1aaad0b7eb4f0",
+  "stderr_head": "error[E0252]: the name `pick` is defined multiple times",
+  "stdout": ""
+ },
+ "405_alias_local.rs": {
+  "codes": [
+   "E0255"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "04fb95835f34b6207ee9ab134602f58c347aae75fba5d2e09768f65c9457cf4e",
+  "stderr_head": "error[E0255]: the name `max` is defined multiple times",
+  "stdout": ""
+ },
+ "406_alias_types.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "aa285dfbc8f90436cb37c6b2dd0fe8dce909f61e744456949960063699f8dffd",
+  "stderr": "",
+  "stdout": "{\"a\": [3]}\n"
+ },
+ "407_alias_format.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "bccf2f5ba8fd13d8982f3c48c253a3d6da9557e85a938b823003890331e6e2a7",
+  "stderr": "",
+  "stdout": "#0017\n"
+ },
+ "408_trait_scope.rs": {
+  "codes": [
+   "E0599"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0594c22970f6cb6554da37002a0d42d4a4e5a6e2490b4a723f8cd69110a1e430",
+  "stderr_head": "error[E0599]: no method named `read_to_string` found for struct `std::io::Cursor<T>` in the current scope",
+  "stdout": ""
+ },
+ "409_write_traits.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "7751f155a3aed51a3b94e7a57a337d6e8d4153e68c8dfe3f78fd81005420c419",
+  "stderr": "",
+  "stdout": "[104, 105, 10]\n"
+ },
+ "410_variant_import.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "ff34e603f2413985702444339e801526e43f9576b3545f873ec7375ed63ee905",
+  "stderr": "",
+  "stdout": "0\n1\n2\n3\n"
+ },
+ "411_variant_glob.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "acd372d9035c1490198fac97b9663d4b3f8a1a6cc0543f572161ef25eec26765",
+  "stderr": "",
+  "stdout": "0\n3\n"
+ },
+ "412_variant_alias.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "0ec5d6206eaf8b4c381ced559fb5847a38a6a5eef5bd34ef05ccb53f8b97bf80",
+  "stderr": "",
+  "stdout": "7\n"
+ },
+ "413_map_index.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "02d1fb467d4b1b8935c78e60455cfc2baf8d4d946f2be8a39665ef42f81754da",
+  "stderr": "",
+  "stdout": "7\n6\n"
+ },
+ "414_map_index_missing.rs": {
+  "codes": [],
+  "exit": 101,
+  "mode": "run",
+  "source_sha256": "faabc3a56c8ca8407ea91a7075aa94d56e4a1b1e87f3be321b5f89292122c89f",
+  "stderr": "\nthread 'main' panicked at <source>:\nno entry found for key\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+  "stdout": ""
+ },
+ "415_map_index_assign.rs": {
+  "codes": [
+   "E0594"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "99bca2a54661fba84bb970464be46745c1e4d47877798c2a540b5a6147b86c2e",
+  "stderr_head": "error[E0594]: cannot assign to data in an index of `HashMap<i32, i32>`",
+  "stdout": ""
+ },
+ "416_map_index_borrow.rs": {
+  "codes": [
+   "E0502"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "457c6a6fb2d0604a330a6b2a8e95babe006efdfa66f339a1291ab38b246a1163",
+  "stderr_head": "error[E0502]: cannot borrow `m` as mutable because it is also borrowed as immutable",
+  "stdout": ""
+ },
+ "417_map_key_integer.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a6d6d7f3558ab8754dab68f7f025b8079711d2eed4e694aa3df6c04f9f0526d9",
+  "stderr": "",
+  "stdout": "6\n[3, 4]\n"
+ },
+ "418_temp_take_infer.rs": {
+  "codes": [
+   "E0282"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "a89009a54a5c6c51488d5ae10e3300a70e7c4cd99fc3bd465e69496e982b1719",
+  "stderr_head": "error[E0282]: type annotations needed",
+  "stdout": ""
+ },
+ "419_temp_take.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "8c76039281bed5fc050b88c03f78cd3e0d81c10a6bf36211d8805621103ad88a",
+  "stderr": "",
+  "stdout": "None 3\n42\n"
+ },
+ "420_temp_replace_drop.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "614233903a7e5209bc685f2ed2b7bf7b145b66a5e1c79b840f7260c776a83fd3",
+  "stderr": "",
+  "stdout": "d4\nbefore\nd3\nd5\nend\n"
+ },
+ "421_temp_borrow_escape.rs": {
+  "codes": [
+   "E0716"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "4d0c8bf2dc6522f64bda079f4a876dbe37c0e1163f504dbf6a2a72278fb0062f",
+  "stderr_head": "error[E0716]: temporary value dropped while borrowed",
+  "stdout": ""
+ },
+ "422_index_width.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "bd7126f5e97ef381a82d778bd0427294770d6296b8667d0187dca4213a78fa82",
+  "stderr_head": "error[E0277]: the type `[{integer}]` cannot be indexed by `i32`",
+  "stdout": ""
+ },
+ "423_index_range.rs": {
+  "codes": [
+   "E0277"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "761e94578e384965324f748514e0ee6507a2be98c930d4a2171867f4ace7c318",
+  "stderr_head": "error[E0277]: the type `[{integer}]` cannot be indexed by `std::ops::Range<u8>`",
+  "stdout": ""
+ },
+ "424_index_propagation.rs": {
+  "codes": [],
+  "exit": 0,
+  "mode": "run",
+  "source_sha256": "a06b5dcb204d57a578a50a3a39245a2b1a6302313b0622c60aa72a864c7c1132",
+  "stderr": "",
+  "stdout": "[1, 2, 2, 3, 2, 4]\n"
+ },
+ "425_map_index_no_move.rs": {
+  "codes": [
+   "E0507"
+  ],
+  "exit": 1,
+  "mode": "compile-fail",
+  "source_sha256": "0959611d0d1013dc0fdf952a08c68d2f001c0100d890accc1718a61eb5d1847d",
+  "stderr_head": "error[E0507]: cannot move out of index of `BTreeMap<i32, String>`",
+  "stdout": ""
  }
 }

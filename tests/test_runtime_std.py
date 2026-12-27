@@ -491,7 +491,7 @@ fn main() {{
             out_py = os.path.join(td, "prog.py")
             with open(out_py, "w", encoding="utf-8") as f:
                 f.write(py)
-            proc = subprocess.run([sys.executable, out_py], capture_output=True, text=True, check=True)
+            proc = subprocess.run([sys.executable, out_py], capture_output=True, encoding="utf-8", check=True)
             self.assertEqual(proc.stdout, "11:hello world\n")
 
 
@@ -532,7 +532,7 @@ fn main() {
             out_py = os.path.join(td, "prog.py")
             with open(out_py, "w", encoding="utf-8") as f:
                 f.write(py)
-            proc = subprocess.run([sys.executable, out_py], capture_output=True, text=True, check=True)
+            proc = subprocess.run([sys.executable, out_py], capture_output=True, encoding="utf-8", check=True)
             self.assertEqual(proc.stdout, "inf -inf NaN\n11 7\n")
 
     def test_map_get_helper(self):
@@ -585,6 +585,9 @@ fn main() {
         fl.ty = "f32"
         fr = A.FloatLit(0.0)
         fr.ty = "f32"
+        self.assertEqual(cg.gen_binary(A.Binary(op="/", left=fl, right=fr)),
+                         "_rp_f32(_rp_fdiv(_rp_f32(1.0), _rp_f32(0.0)))")
+        fl.ty = fr.ty = "f64"
         self.assertEqual(cg.gen_binary(A.Binary(op="/", left=fl, right=fr)), "_rp_fdiv(1.0, 0.0)")
 
     def test_codegen_hir_parity(self):
@@ -662,7 +665,8 @@ fn main() {
         )
         swap_locals.call_kind = "mem_swap"
         self.assertEqual(cg.gen_call(swap_locals), "None")
-        self.assertIn("a = b", "\n".join(cg.lines))
+        self.assertIn("[0], ", cg.lines[-1])
+        self.assertIn("] = ", cg.lines[-1])
 
         idx_place = A.Index(
             recv=A.Field(recv=A.Ident("self"), name="stack"),
@@ -677,15 +681,15 @@ fn main() {
         swap_idx.call_kind = "mem_swap"
         self.assertEqual(cg.gen_call(swap_idx), "None")
         emitted = "\n".join(cg.lines)
-        self.assertIn("self.stack[0] = self.curr", emitted)
-        self.assertIn("self.curr =", emitted)
+        self.assertEqual(emitted.count("_rp_index_ref(self.stack, 0,"), 1)
+        self.assertEqual(emitted.count("_RpAttrRef(self, 'curr')"), 1)
 
         pat = A.PatIdent(name="leaf")
         pat.subpat = A.PatPath(parts=["Some"], sub=[A.PatWild()])
         cond, binds = cg.gen_pattern(pat, "_m")
         self.assertEqual(cond, "isinstance(_m, _RpSome)")
-        self.assertEqual(binds[0][0], "leaf")
-        self.assertEqual(binds[0][1], "_m")
+        self.assertEqual(binds[0].node.name, "leaf")
+        self.assertEqual(binds[0].value, "_m")
 
 
 if __name__ == "__main__":

@@ -3,3 +3,8 @@ target/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# local Python packaging
+/build/
+/dist/
+*.egg-info/

@@ -1,5 +1,4 @@
-//@ 
-// lifetime parameters are erased; references borrow strings and structs.
+// Shared lifetime parameters link an output reference to its input.
 fn first<'a>(s: &'a str) -> &'a str {
     &s[0..3]
 }

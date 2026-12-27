@@ -1,6 +1,5 @@
 """End-to-end tests for `macro_rules!` wired into `cli.py`."""
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,14 +12,7 @@ if str(ROOT) not in sys.path:
 from rustinpeace.macro_expand import preprocess_macros
 
 
-def run_cli(*args):
-    return subprocess.run(
-        [sys.executable, "-m", "rustinpeace", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+from tests.cli_support import run_cli
 
 
 class MacroPipelineTest(unittest.TestCase):

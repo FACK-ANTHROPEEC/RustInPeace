@@ -51,17 +51,26 @@ class CompileError(Exception):
         super().__init__(title)
 
     @property
+    def primary_span(self):
+        """Use the same location for JSON, source selection and sort order."""
+        if self.span is not None:
+            return self.span
+        spans = [lab for lab in self.labels if lab.span is not None]
+        return next((lab.span for lab in spans if lab.primary), spans[0].span if spans else None)
+
+    @property
     def level(self) -> str:
         return "warning" if getattr(self, "is_warning", False) else "error"
 
     def to_dict(self, source: str = "", filename: str = "", sources=None) -> dict:
         """Return a JSON-serializable representation of this diagnostic."""
-        src, fname = _source_for(self, source, filename, sources)
+        sources = sources or getattr(self, "sources", None)
+        _, fname = _source_for(self, source, filename, sources)
         return {
             "code": self.code,
             "level": self.level,
             "message": self.title,
-            "span": _span_to_dict(self.span, fname),
+            "span": _span_to_dict(self.primary_span, fname),
             "labels": [
                 {
                     "span": _span_to_dict(lab.span, fname),
@@ -101,6 +110,7 @@ class CompileErrors(CompileError):
 
 def render_all(err, source: str, filename: str, sources=None) -> str:
     """Render one error, or all collected errors plus rustc's abort summary."""
+    sources = sources or getattr(err, "sources", None)
     errors = getattr(err, "errors", None)
     if not errors:
         return render(err, source, filename, sources)
@@ -112,6 +122,7 @@ def render_all(err, source: str, filename: str, sources=None) -> str:
 
 def diagnostics_to_list(err, source: str = "", filename: str = "", sources=None) -> list[dict]:
     """Return a flat list of `to_dict()` dicts for one or more diagnostics."""
+    sources = sources or getattr(err, "sources", None)
     errors = getattr(err, "errors", None)
     if not errors:
         return [err.to_dict(source, filename, sources)]
@@ -121,9 +132,7 @@ def diagnostics_to_list(err, source: str = "", filename: str = "", sources=None)
 def _source_for(err, source: str, filename: str, sources):
     if not sources:
         return source, filename
-    sp = getattr(err, "span", None)
-    if sp is None and getattr(err, "labels", None):
-        sp = err.labels[0].span
+    sp = err.primary_span
     if sp is not None and getattr(sp, "file", "") and sp.file in sources:
         return sources[sp.file], sp.file
     return source, filename
@@ -251,6 +260,7 @@ def _render_multiline_label(
 
 def render(err: CompileError, source: str, filename: str, sources=None) -> str:
     """Render a CompileError the way rustc would (roughly)."""
+    sources = sources or getattr(err, "sources", None)
     source, filename = _source_for(err, source, filename, sources)
     lines = source.splitlines()
     out = []
@@ -260,7 +270,7 @@ def render(err: CompileError, source: str, filename: str, sources=None) -> str:
     else:
         out.append(f"{sev}: {err.title}")
 
-    labels = list(err.labels)
+    labels = [lab for lab in err.labels if lab.span is not None]
     if not labels and err.span is not None:
         labels = [Label(err.span, "", True)]
 
@@ -287,7 +297,10 @@ def render(err: CompileError, source: str, filename: str, sources=None) -> str:
             ln = lab.span.line
             col = max(int(lab.span.col), 1)
             if prev_file is None:
-                out.append(f"{' ' * width}--> {lab_file}:{ln}:{col}")
+                # The heading is a jump target for editors. Source excerpts
+                # below remain in line order, including earlier secondary labels.
+                anchor = err.primary_span
+                out.append(f"{' ' * width}--> {lab_file}:{anchor.line}:{max(anchor.col, 1)}")
                 out.append(_gutter(width))
             elif lab_file != prev_file:
                 out.append(f"{' ' * width}::: {lab_file}:{ln}:{col}")
@@ -323,6 +336,112 @@ def render_warning(w, source: str, filename: str, sources=None) -> str:
 # ------------------------------------------------------------------ explain
 
 EXPLANATIONS = {
+    "E0005": """\
+error[E0005]: refutable pattern in local binding
+
+A plain `let` binding must work for every possible value. For example,
+`let Some(n) = value;` cannot bind `n` when `value` is `None`.
+
+Use `let Some(n) = value else { return; };` when the failure case
+leaves the current scope. Use `if let` or `match` for other control flow.
+""",
+    "E0416": """\
+error[E0416]: identifier bound more than once in the same pattern
+
+Each binding in a pattern introduces a distinct variable. Use two
+different names, or replace an unused binding with `_`. To compare the
+two fields for equality, add a match guard such as `(a, b) if a == b`.
+""",
+    "E0107": """\
+error[E0107]: wrong number of generic arguments
+
+Supply the declared number of type arguments, or omit them and let the
+compiler infer them. For `fn pair<T, U>(a: T, b: U)`, use `pair::<i32, _>`
+to choose the first type and infer the second. In `Vec::<i32>::new()` the
+type argument belongs to Vec, while new takes no type arguments.
+""",
+    "E0109": """\
+error[E0109]: type arguments are not allowed on this value
+
+A local value already has a type. Supply the type arguments when creating
+it, or annotate the binding instead of using `value::<T>`.
+""",
+    "E0403": """\
+error[E0403]: the name is already used for a generic parameter
+
+Generic names in an impl are in scope in its methods. Choose a different
+name for an independent method parameter, or reuse the existing type
+without declaring it again.
+""",
+    "E0748": """\
+error[E0748]: unterminated raw string
+
+A raw string must end with a quote followed by the same number of hashes
+as in its opening delimiter. For example, r##"quoted text"## uses two.
+""",
+    "E0758": """\
+error[E0758]: unterminated block comment
+
+Each opening /* needs its own closing */. Rust block comments can nest.
+""",
+    "E0765": """\
+error[E0765]: unterminated double quote string
+
+Add the closing double quote and check that a backslash did not escape it.
+""",
+    "E0768": """\
+error[E0768]: no valid digits found for number
+
+A radix prefix such as 0x, 0b or 0o must be followed by at least one
+digit from the specified base. Underscores alone do not count.
+""",
+    "E0106": """\
+error[E0106]: missing lifetime specifier
+
+A returned reference must have a lifetime tied to an input, or a named
+lifetime such as `'static`. With one input reference the relationship can
+usually be inferred. With several, state it explicitly, for example
+`fn first<'a>(x: &'a str, y: &str) -> &'a str { x }`.
+""",
+    "E0261": """\
+error[E0261]: use of undeclared lifetime name
+
+Declare a lifetime on the item before using it. For example,
+`fn identity<'a>(x: &'a str) -> &'a str { x }` names the same lifetime
+on the argument and the returned reference.
+""",
+    "E0631": """\
+error[E0631]: type mismatch in function arguments
+
+A callback has incompatible argument types. For example, a comparator
+passed to `sort_by` takes two shared references to elements and returns
+`std::cmp::Ordering`. Borrow the inputs or wrap the function in a closure.
+""",
+    "E0621": """\
+error[E0621]: explicit lifetime required in the type of a parameter
+
+The body returns a reference derived from a parameter whose lifetime
+does not match the declared return lifetime. Name that lifetime on the
+parameter too, or return data from an input that already carries it.
+""",
+    "E0716": """\
+error[E0716]: temporary value dropped while borrowed
+
+The borrowed temporary would be destroyed at the end of this statement.
+Bind the owner to a local first, then borrow it in the next statement.
+""",
+    "E0131": """\
+error[E0131]: main function is not allowed to have generic parameters
+
+The program starts without any type arguments. Move the type parameters
+to a helper function and choose concrete types when calling it from main.
+""",
+    "E0580": """\
+error[E0580]: main function has wrong type
+
+The entry point takes no parameters. Use `std::env::args()` to access
+the program's command line. A typical entry point is `fn main() {}`.
+""",
     "E0004": """\
 error[E0004]: non-exhaustive patterns
 
@@ -340,6 +459,30 @@ Good:
         true => 1,
         false => 0,
     }
+""",
+    "E0025": """\
+error[E0025]: field bound multiple times in the pattern
+
+Mention each field once. Use `field: local_name` to choose a different
+local binding for that field.
+""",
+    "E0026": """\
+error[E0026]: pattern refers to an unknown field
+
+Check the field names on the struct or enum variant being matched.
+The name before a colon selects the field.
+""",
+    "E0027": """\
+error[E0027]: pattern does not mention all fields
+
+Bind each field, ignore one using `field: _`, or add `..` at the end
+to ignore all remaining fields.
+""",
+    "E0436": """\
+error[E0436]: functional record update syntax requires a struct
+
+Use `..base` with an instance of the same struct. Enum variant fields
+must be written explicitly.
 """,
     "E0023": """\
 error[E0023]: this pattern has the wrong number of fields
@@ -441,6 +584,19 @@ A struct or enum can only derive or implement `Copy` when all of its fields
 are also `Copy` (for example, `i64`, `f64`, `bool`, `char`). Types containing
 `String` or `Vec<T>` cannot be `Copy`.
 """,
+    "E0284": """\
+error[E0284]: type annotations needed
+
+An operation did not provide enough information to determine the operand
+or result type. Add a concrete type to a closure parameter or a local binding.
+""",
+    "E0271": """\
+error[E0271]: type mismatch resolving an associated type
+
+A trait method requires a different associated type. For example, copied()
+needs an iterator yielding shared references. An owning iterator over a
+Vec already yields values, so it does not need copied().
+""",
     "E0277": """\
 error[E0277]: the trait bound / `?` usage is not satisfied
 
@@ -468,6 +624,56 @@ Bad:
 
 Good:
     let v: Vec<i64> = Vec::new();
+""",
+    "E0184": """\
+error[E0184]: cannot implement Copy on a type with a destructor
+
+A Copy value can be duplicated implicitly, while a destructor needs one
+owner for each resource. Remove Copy and pass a reference, move the value
+or implement an explicit clone operation.
+""",
+    "E0320": """\
+error[E0320]: overflow while adding drop-check rules
+
+The checker must determine how to destroy every owned field. A recursive
+type whose type arguments keep growing can require infinitely many distinct
+destructors. For example, a Node<T> that owns a Box<Node<Vec<T>>> grows one
+more Vec at every level. Reuse the same type arguments along the cycle.
+""",
+    "E0268": """\
+error[E0268]: break or continue outside of a loop
+
+A jump must target a loop in the same function or closure. To leave a
+function early, use return instead.
+""",
+    "E0381": """\
+error[E0381]: used binding isn't initialized
+
+Every path reaching a read must have initialized the variable. Assign a
+value in each branch, return from the other branches, or initialize it
+when declaring it. A while or for loop may run zero times.
+""",
+    "E0571": """\
+error[E0571]: break with value from a while or for loop
+
+Only a loop expression can produce a value via break in this subset.
+Use a plain break to exit while, while let or for.
+""",
+    "E0503": """\
+error[E0503]: cannot use a value while it is mutably borrowed
+
+Finish using the exclusive reference before accessing the original place.
+""",
+    "E0508": """\
+error[E0508]: cannot move out of a non-Copy array by indexing
+
+Borrow the indexed element or clone it if an owned value is required.
+""",
+    "E0509": """\
+error[E0509]: cannot move out of a type that implements Drop
+
+The destructor must see the whole value. Borrow the field instead or use
+std::mem::replace to leave a valid value in its place.
 """,
     "E0308": """\
 error[E0308]: mismatched types
@@ -597,6 +803,18 @@ error[E0432]: unresolved import
 A `use` statement refers to a module or item that does not exist or is not
 supported by this compiler.
 """,
+    "E0252": """\
+error[E0252]: a name was imported more than once
+
+Two imports in the same module introduce the same name. Rename one
+with `as` or refer to it through its module path.
+""",
+    "E0255": """\
+error[E0255]: an import conflicts with a local declaration
+
+The imported name is already defined in this module. Use a distinct
+alias for the import or qualify its uses.
+""",
     "E0433": """\
 error[E0433]: failed to resolve: use of undeclared type or module
 
@@ -699,6 +917,12 @@ error[E0583]: file not found for module
 A `mod foo;` declaration requires either `foo.rs` or `foo/mod.rs` relative to
 the declaring file. Create the missing file or fix the module name.
 """,
+    "E0761": """\
+error[E0761]: file for module found at two paths
+
+The same module has both a sibling source file and a directory containing
+mod.rs. Keep one definition so the module loader can resolve it uniquely.
+""",
     "E0593": """\
 error[E0593]: closure is expected to take N arguments, but it takes M
 
@@ -777,6 +1001,108 @@ error[E0618]: expected function, found another type
 
 You tried to call a value with `(...)` that is not a function or closure.
 Check the expression before the parentheses.
+""",
+    "E0072": """\
+error[E0072]: recursive type has infinite size
+
+A value would have to contain another value of its own type inline. Put the
+recursive field behind a Box, a reference or a collection such as Vec.
+""",
+    "E0124": """\
+error[E0124]: a field is already declared
+
+Every named field within a struct or enum variant must have a unique name.
+""",
+    "E0121": """\
+error[E0121]: the placeholder `_` is not allowed in item signatures
+
+Choose an explicit parameter or return type. Use a generic type parameter
+when the caller should choose the type.
+""",
+    "E0392": """\
+error[E0392]: a type parameter is never used
+
+A struct or enum must use each of its type parameters in a field. Remove
+the unused parameter or give the type a field that uses it.
+""",
+    "E0415": """\
+error[E0415]: an identifier is bound more than once in a parameter list
+
+Give each parameter a distinct name. Use `_` to ignore a parameter.
+""",
+    "E0573": """\
+error[E0573]: expected a type
+
+This position requires a type. Check the name and whether it refers to a
+module or a value.
+""",
+    "E0592": """\
+error[E0592]: duplicate definitions with the same name
+
+An inherent method and an associated function share a namespace across impl
+blocks for a type. Rename one of the items.
+""",
+    "E0080": """\
+error[E0080]: evaluation of a constant value failed
+
+A constant initializer or array length must evaluate successfully at compile
+time. Check for arithmetic overflow, division by zero, out-of-bounds indexing
+and panics in `const fn` calls. Optimization does not disable these checks.
+""",
+    "E0391": """\
+error[E0391]: cycle detected
+
+A constant needs its own value or a type alias expands to itself. Move a
+shared calculation into a separate constant. For a recursive data type use
+a named struct or enum and put recursive fields behind indirection.
+""",
+    "E0665": """\
+error[E0665]: deriving Default for an enum requires a default variant
+
+Mark exactly one unit variant with `#[default]` or implement Default yourself.
+""",
+    "E0790": """\
+error[E0790]: cannot call an associated function on a trait without an implementation type
+
+Specify which type should supply the function, or annotate the expected result.
+For example, use `let s: String = Default::default();`.
+""",
+    "E0185": """\
+error[E0185]: a method has a receiver in an impl but not in the trait
+
+Use the same signature as the trait. An associated function such as
+`Default::default` takes no self argument.
+""",
+    "E0091": """\
+error[E0091]: unused type parameter in a type alias
+
+Each generic parameter of a type alias must appear in its definition.
+Remove the unused parameter or use it in the aliased type.
+""",
+    "E0423": """\
+error[E0423]: expected a value, found a type
+
+Aliases name types. Use the original tuple struct or unit struct name when
+constructing a value, or use the named fields of a record.
+""",
+    "E0572": """\
+error[E0572]: return statement outside of a function body
+
+A constant initializer is an expression. Use its final expression for the
+value, or move the return into a `const fn`.
+""",
+    "E0608": """\
+error[E0608]: cannot index into a value of this type
+
+Use a collection such as an array or slice with an integer index.
+Tuple fields use dot syntax, for example `pair.0`.
+""",
+    "E0600": """\
+error[E0600]: cannot apply a unary operator to this type
+
+For example, `usize` and unsigned integer types cannot represent negative
+values. Choose a signed type for negative values or use an explicit wrapping
+operation when that is the intended behavior.
 """,
     "E0015": """\
 error[E0015]: cannot call non-const fn in constants

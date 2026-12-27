@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from typing import TYPE_CHECKING, Optional
 
 from . import ast_nodes as A
-from .cfg import Cfg, build_cfg
+from .cfg import Cfg, build_cfg, validate_cfg
 from .trait_resolve import TraitResolver
 
 if TYPE_CHECKING:
@@ -114,6 +114,18 @@ def lower_to_hir(checker: Checker) -> HirProgram:
         for item in getattr(program, "items", ()) or ():
             if isinstance(item, A.FnDecl):
                 cfgs[item.name] = build_cfg(item)
+            elif isinstance(item, A.ImplBlock):
+                target = item.target + ("<" + ", ".join(item.args) + ">" if item.args else "")
+                trait = item.trait_name
+                if trait and item.trait_args:
+                    trait += "<" + ", ".join(item.trait_args) + ">"
+                owner = f"<{target} as {trait}>" if trait else target
+                for method in item.methods:
+                    if method.body is not None:
+                        name = f"{owner}::{method.name}"
+                        cfg = build_cfg(method)
+                        cfg.fn_name = name
+                        cfgs[name] = cfg
 
     trait_resolver = TraitResolver.from_checker(checker)
 
@@ -144,6 +156,9 @@ def validate_hir(hir: HirProgram) -> list[str]:
     errors: list[str] = []
     if not isinstance(hir, HirProgram):
         return [f"expected HirProgram, got {type(hir).__name__}"]
+
+    for name, cfg in hir.cfgs.items():
+        errors.extend(f"{name}: {issue}" for issue in validate_cfg(cfg))
 
     for local, target in hir.glob_variants.items():
         if not isinstance(local, str) or not local:

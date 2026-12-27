@@ -40,9 +40,9 @@ fn main() {
     let replaced = String::from("hello world").replace("world", "rust");
     println!("{replaced}");
 
-    let n = String::from("42").parse().unwrap();
+    let n = String::from("42").parse::<i64>().unwrap();
     println!("parsed + 1 = {}", n + 1);
-    match String::from("4x2").parse() {
+    match String::from("4x2").parse::<i64>() {
         Ok(v) => println!("unexpected {v}"),
         Err(e) => println!("parse error: {e}"),
     }

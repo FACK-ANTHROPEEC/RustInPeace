@@ -217,8 +217,12 @@ class BorrowUnitTests(unittest.TestCase):
         h.scopes.append({})
         h.bind("local", "i64", depth=-1)
 
-        # Returning reference to parameter is allowed
-        h.check_return_borrow(A.Unary("&", A.Ident("param", _sp(1, 2)), _sp(1, 1)))
+        # A by-value parameter is owned by this function, just like a local.
+        with self.assertRaises(CompileError) as ctx:
+            h.check_return_borrow(A.Unary("&", A.Ident("param", _sp(1, 2)), _sp(1, 1)))
+        self.assertEqual(ctx.exception.code, "E0515")
+        h.bind("input", "&i64", depth=0)
+        h.check_return_borrow(A.Ident("input", _sp(1, 2)))
 
         # Returning reference to local variable is rejected (E0515)
         with self.assertRaises(CompileError) as ctx:

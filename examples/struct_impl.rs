@@ -1,5 +1,5 @@
-// structs, inherent impls, &self, &mut self, and a Debug print that looks
-// suspiciously like #[derive(Debug)].
+// Structs, inherent impls, &self, &mut self, and derived Debug output.
+#[derive(Debug)]
 struct Point {
     x: i64,
     y: i64,

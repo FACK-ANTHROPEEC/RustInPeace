@@ -6,10 +6,12 @@ no compiler context. `checker.py` re-exports these names so existing imports
 """
 import builtins
 import keyword
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from typing import Optional
 
 from . import types as _ir
+from .formatting import count_placeholders, parse_format
 
 
 def _format_compact(t: _ir.Type) -> str:
@@ -34,12 +36,8 @@ def _format_compact(t: _ir.Type) -> str:
     if isinstance(t, _ir.RefType):
         return ("&mut " if t.mut else "&") + _format_compact(t.inner)
     if isinstance(t, _ir.TupleType):
-        if not t.elems:
-            return "()"
-        if len(t.elems) == 1:
-            return f"({_format_compact(t.elems[0])},)"
-        return "(" + ",".join(_format_compact(e) for e in t.elems) + ")"
-    if isinstance(t, _ir.ArrayType):
+        return _ir.compact_tuple(_format_compact(e) for e in t.elems)
+    if isinstance(t, (_ir.ArrayType, _ir.PendingArrayType)):
         return f"[{_format_compact(t.elem)};{t.length}]"
     if isinstance(t, _ir.SliceType):
         return f"[{_format_compact(t.elem)}]"
@@ -128,10 +126,10 @@ def base(t):
 
 def split_args(s):
     out, depth, cur = [], 0, []
-    for ch in s:
-        if ch in "<(":
+    for i, ch in enumerate(s):
+        if ch in "<([":
             depth += 1
-        elif ch in ">)":
+        elif ch in ">)]" and not (ch == ">" and i and s[i-1] == "-"):
             depth -= 1
         if ch == "," and depth == 0:
             out.append("".join(cur).strip())
@@ -194,7 +192,7 @@ def is_array(t):
 
 def is_copy(t):
     if _ir.is_ref(t):
-        return True
+        return not _ir.is_mut_ref(t)
     if t in COPY_PRIMS:
         return True
     if is_fn_type(t):
@@ -266,7 +264,7 @@ def subst_type(t, mapping):
     if _ir.is_ref(t):
         return "&" + subst_type(_ir.strip_ref_once(t), mapping)
     if is_tuple(t):
-        return "(" + ",".join(subst_type(x, mapping) for x in tuple_elems(t)) + ")"
+        return _ir.compact_tuple(subst_type(x, mapping) for x in tuple_elems(t))
     ap = array_parts(t)
     if ap is not None:
         return "[" + subst_type(ap[0], mapping) + ";" + str(ap[1]) + "]"
@@ -314,12 +312,28 @@ def mentions_typevar(t, names):
 BUILTIN_BOUNDS = ("Copy", "Clone", "PartialOrd", "Ord", "Eq", "PartialEq", "Display")
 
 
+STANDARD_TYPES = {
+    "std::vec::Vec": "Vec", "std::string::String": "String",
+    "std::fmt::Formatter": "Formatter", "std::fmt::Error": "fmt::Error",
+    "std::fmt::Result": "Result<(),fmt::Error>",
+    "std::option::Option": "Option", "std::result::Result": "Result",
+    "std::boxed::Box": "Box", "std::collections::HashMap": "HashMap",
+    "std::collections::BTreeMap": "BTreeMap", "std::collections::HashSet": "HashSet",
+}
+_STD_PATH = re.compile(r"(?<![\w:])std::[\w:]+")
+
+
 def normalize_type_alias(t):
     """Normalize known std type aliases.
 
     - `io::Result<T>` / `std::io::Result<T>` -> `Result<T,io::Error>`.
     - `std::io::Error` -> `io::Error`.
     """
+    if "std::" in t:
+        t = _STD_PATH.sub(lambda m: STANDARD_TYPES.get(m.group(), m.group()), t)
+    if "fmt::" in t:
+        t = re.sub(r"(?<![\w:])fmt::Formatter\b", "Formatter", t)
+        t = re.sub(r"(?<![\w:])fmt::Result\b", "Result<(),fmt::Error>", t)
     if t == "std::io::Error":
         return "io::Error"
     for prefix in ("io::Result<", "std::io::Result<"):
@@ -452,6 +466,18 @@ class InferCtx:
         resolved = self._inner.resolve(parsed)
         return t if resolved is parsed else _format_compact(resolved)
 
+    def join(self, a: str, b: str) -> Optional[str]:
+        """Combine information from both branches, including anonymous holes."""
+        if a == b:
+            return a
+        try:
+            left = _ir.parse_type(a)
+            right = _ir.parse_type(b)
+        except ValueError:
+            return None
+        ok, result = self._inner.unify(left, right)
+        return _format_compact(self._inner.resolve(result)) if ok else None
+
     def unify(self, a: str, b: str) -> bool:
         """Record a constraint `a == b`, binding inference variables when possible."""
         if a == b:
@@ -471,84 +497,6 @@ def norm_unknown(t, hint):
     return t
 
 
-def parse_format(fmt):
-    """Parse a Rust format string into parts.
-
-    Returns a list of ('lit', raw_text) and ('slot', name, spec):
-      - `{}`                -> ('slot', '', '')        positional
-      - `{x}` / `{x:?}`     -> ('slot', 'x', ':?')     inline capture
-      - `{:.2}`             -> ('slot', '', ':.2')     positional with spec
-    Literal chunks keep escaped braces (`{{`, `}}`) verbatim so the runtime
-    formatter can handle them. Raises ValueError on malformed input.
-    """
-    parts = []
-    buf = []
-    i, n = 0, len(fmt)
-
-    def flush():
-        if buf:
-            parts.append(("lit", "".join(buf)))
-            buf.clear()
-
-    while i < n:
-        c = fmt[i]
-        if c == "{":
-            if i + 1 < n and fmt[i + 1] == "{":
-                buf.append("{{")
-                i += 2
-                continue
-            j = fmt.find("}", i)
-            if j == -1:
-                raise ValueError("invalid format string: unmatched `{`")
-            content = fmt[i + 1:j]
-            if ":" in content:
-                name, spec = content.split(":", 1)
-                spec = ":" + spec
-            else:
-                name, spec = content, ""
-            if name.isdigit():
-                raise ValueError("positional index arguments like `{0}` are not supported in this compiler")
-            if name and (not (name[0].isalpha() or name[0] == "_")
-                         or any(not (ch.isalnum() or ch == "_") for ch in name)):
-                raise ValueError(f"invalid format placeholder `{{{content}}}`")
-            flush()
-            parts.append(("slot", name, spec))
-            i = j + 1
-        elif c == "}":
-            if i + 1 < n and fmt[i + 1] == "}":
-                buf.append("}}")
-                i += 2
-                continue
-            buf.append("}")
-            i += 1
-        else:
-            buf.append(c)
-            i += 1
-    flush()
-    return parts
-
-
-def count_placeholders(fmt):
-    """How many positional args a Rust format string consumes."""
-    n, i, ln = 0, 0, len(fmt)
-    while i < ln:
-        c = fmt[i]
-        if c == "{":
-            if i + 1 < ln and fmt[i + 1] == "{":
-                i += 2
-                continue
-            j = fmt.find("}", i)
-            if j == -1:
-                break
-            n += 1
-            i = j + 1
-        elif c == "}":
-            i += 2 if (i + 1 < ln and fmt[i + 1] == "}") else 1
-        else:
-            i += 1
-    return n
-
-
 # ------------------------------------------------------------------ records
 
 @dataclass
@@ -560,6 +508,9 @@ class Var:
     span: object = None
     used: bool = False
     mut_used: bool = False
+    initialized: bool = True
+    assigned: bool = True
+    partial: dict = field(default_factory=dict)  # field path -> move span
 
 
 @dataclass
@@ -578,6 +529,7 @@ class FnInfo:
     is_const: bool = False
     module: tuple = ()
     visibility: str = "pub"
+    impl_param_count: int = 0  # prefix of tparams supplied by the receiver
 
 
 @dataclass
@@ -587,3 +539,11 @@ class Borrow:
     depth: int
     span: object
     holder: Optional[str] = None   # reference variable that carries this borrow, if any
+    owner_id: Optional[int] = None  # a shadowed binding is a different place
+    path: tuple = ()
+    holder_id: Optional[int] = None
+    through_ref: bool = False
+    region: Optional[str] = None  # a reference supplied by the caller
+    region_depth: int = 0
+    temporary: bool = False
+    extended: bool = False

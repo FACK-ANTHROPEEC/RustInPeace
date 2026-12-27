@@ -3,6 +3,7 @@
 // Types are erased at codegen time (Python doesn't care); all checking and
 // inference happens in the checker.
 
+#[derive(Debug)]
 struct Pair<T> {
     first: T,
     second: T,
@@ -12,9 +13,11 @@ impl<T> Pair<T> {
     fn new(a: T, b: T) -> Pair<T> {
         Pair { first: a, second: b }
     }
+}
 
+impl<T: Clone> Pair<T> {
     fn swapped(&self) -> Pair<T> {
-        Pair { first: self.second, second: self.first }
+        Pair { first: self.second.clone(), second: self.first.clone() }
     }
 }
 
@@ -33,13 +36,14 @@ impl<T> Bag<T> {
         self.items.push(x);
     }
 
-    fn len(&self) -> i64 {
+    fn len(&self) -> usize {
         self.items.len()
     }
 }
 
+#[derive(Debug)]
 enum List<T> {
-    Cons(T, List<T>),
+    Cons(T, Box<List<T>>),
     Nil,
 }
 
@@ -60,7 +64,7 @@ fn largest<T: Copy + PartialOrd>(a: T, b: T) -> T {
     if a > b { a } else { b }
 }
 
-fn first_of<T>(v: Vec<T>) -> Option<T> {
+fn first_of<T: Copy>(v: Vec<T>) -> Option<T> {
     if v.is_empty() {
         None
     } else {
@@ -74,7 +78,7 @@ fn nil<T>() -> List<T> {
 
 fn list_len<T>(l: List<T>) -> i64 {
     match l {
-        List::Cons(_, rest) => 1 + list_len(rest),
+        List::Cons(_, rest) => 1 + list_len(*rest),
         List::Nil => 0,
     }
 }
@@ -115,10 +119,10 @@ fn main() {
     bag.add(10);
     bag.add(20);
     bag.add(30);
-    println!("bag len = {}, doubled = {:?}", bag.len(), bag.items.iter().map(|x| x * 2).collect());
+    println!("bag len = {}, doubled = {:?}", bag.len(), bag.items.iter().map(|x| x * 2).collect::<Vec<_>>());
 
     // recursive generic enum
-    let xs: List<i64> = List::Cons(1, List::Cons(2, List::Nil));
+    let xs: List<i64> = List::Cons(1, Box::new(List::Cons(2, Box::new(List::Nil))));
     println!("list_len = {}", list_len(xs));
 
     // unit generic variant: needs a type annotation
@@ -135,6 +139,6 @@ fn main() {
         Pair { first: 1, second: 2 },
         Pair { first: 3, second: 4 },
     ];
-    let total = pairs.iter().map(|p| p.first).sum();
+    let total: i64 = pairs.iter().map(|p| p.first).sum();
     println!("total of firsts = {}", total);
 }

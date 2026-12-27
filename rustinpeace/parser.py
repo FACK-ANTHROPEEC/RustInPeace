@@ -5,8 +5,11 @@ ones (rustc, ruff, rustpython) do it, and because it gives us nice spans for
 the diagnostics.
 """
 from . import ast_nodes as A
+from .builtin_traits import DERIVABLE
+from .configuration import BuildConfig
 from .diagnostics import CompileError, Label
 from .lexer import Token
+from .types import compact_tuple
 
 UNSUPPORTED_ITEMS = {}
 
@@ -24,6 +27,8 @@ _NUM_SUFFIXES = (
 def _num_suffix(text: str) -> str:
     for suf in _NUM_SUFFIXES:
         if text.endswith(suf):
+            if suf.startswith("f") and text.startswith("0x"):
+                return ""
             return suf
     return ""
 
@@ -34,10 +39,15 @@ def _span(a, b=None):
 
 
 class Parser:
-    def __init__(self, tokens):
+    def __init__(self, tokens, *, config=None, source_index=0, read_asset=None):
+        self.config = config
+        self.read_asset = read_asset
+        self.source_index = source_index
+        self._lengths = {}
         self.toks = tokens
         self.i = 0
         self.in_index = 0
+        self._postfix_base = None
 
     # ------------------------------------------------------------- utilities
     def peek(self, k=0):
@@ -54,6 +64,12 @@ class Parser:
         return t
 
     def expect(self, kind):
+        # With no space in `let x: Option<T>=...` the lexer produced >=.
+        # Only split it in contexts that explicitly expect a closing angle.
+        if kind == ">" and self.at(">="):
+            t = self.peek()
+            self.toks[self.i] = Token("=", "=", None, t.line, t.col + 1, t.end_line, t.end_col, t.file)
+            return Token(">", ">", None, t.line, t.col, t.line, t.col + 1, t.file)
         return self.eat(kind)
 
     def error(self, msg, tok=None):
@@ -106,11 +122,43 @@ class Parser:
             vis2 = self.parse_visibility()
             if vis2 != "private":
                 vis = vis2
+            if self.config is not None and not self.config.enabled(attrs["attrs"]):
+                self._skip_inactive_item()
+                continue
             t = self.peek()
+            paths = [a for a in attrs["attrs"] if a.name == "path"]
+            if paths and t.kind != "MOD":
+                self.error("the `path` attribute applies to modules", t)
+            if len(paths) > 1:
+                raise CompileError("multiple `path` attributes", span=paths[1].span)
+            item_start = len(items)
+            token_start = self.i
+            parent_lengths, self._lengths = self._lengths, {}
             if t.kind == "FN":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.append(self.parse_fn(allows=allows, visibility=vis))
+            elif t.kind == "IDENT" and t.text == "type":
+                if derives:
+                    self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
+                self.eat("IDENT")
+                name = self.expect("IDENT").text
+                begin = self.i
+                params = self.parse_tparams()
+                lifetimes, _ = self._lifetime_params(begin)
+                lifetime_order = self._lifetime_arguments(begin)
+                self.expect("=")
+                start = self.i
+                ty = self.parse_type()
+                alias = A.TypeAlias(name, ty, t.span, params, list(allows), vis)
+                alias.lifetime_params = lifetimes
+                alias.lifetime_order = lifetime_order
+                alias.lifetime_args = self._lifetime_arguments(start)
+                alias.field_regions = [(self.toks[i+1].text if self.toks[i+1].kind == "LIFETIME"
+                                        else "", self.toks[i].span)
+                                       for i in range(start, self.i) if self.toks[i].kind == "&"]
+                self.expect(";")
+                items.append(alias)
             elif t.kind == "STRUCT":
                 items.append(self.parse_struct(derives, allows, visibility=vis))
             elif t.kind == "ENUM":
@@ -139,7 +187,10 @@ class Parser:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
                 items.append(self.parse_static(allows=allows, visibility=vis))
             elif t.kind == "MOD":
-                items.append(self.parse_mod(allows=allows, visibility=vis))
+                module = self.parse_mod(allows=allows, visibility=vis)
+                if paths:
+                    module.source_path = paths[0].value
+                items.append(module)
             elif t.kind == "EXTERN":
                 if derives:
                     self.error("`#[derive(...)]` is only supported on structs and enums in this compiler", t)
@@ -152,7 +203,24 @@ class Parser:
                 raise CompileError(UNSUPPORTED_ITEMS[t.kind], span=t.span)
             else:
                 self.error(
-                    f"expected item (fn, struct, enum, impl, trait, const, static, use, mod, extern crate), found `{_show(t)}`", t)
+                    f"expected item (fn, struct, enum, type, impl, trait, const, static, use, mod, extern crate), found `{_show(t)}`", t)
+            lengths, self._lengths = self._lengths, parent_lengths
+            for item in items[item_start:]:
+                if lengths:
+                    item.array_lengths = lengths
+                if isinstance(item, (A.StructDecl, A.EnumDecl)):
+                    item.lifetime_params = set()
+                    item.field_regions = []
+                    for i in range(token_start + 2, self.i):
+                        tok, nxt = self.toks[i], self.toks[i + 1]
+                        if tok.kind == "LIFETIME" and self.toks[i - 1].kind in ("<", ","):
+                            item.lifetime_params.add(tok.text)
+                        if tok.kind == "&" and self.toks[i - 1].kind in (":", "(", ",", "<", "[", "&", "MUT", "LIFETIME", "PUB"):
+                            item.field_regions.append((nxt.text if nxt.kind == "LIFETIME" else "", tok.span))
+                if isinstance(item, A.FnDecl):
+                    item.attrs = attrs["attrs"]
+                elif any(a.name == "test" for a in attrs["attrs"]):
+                    self.error("the `#[test]` attribute may only be used on a free function", t)
         return items
 
     def _read_balanced_delim(self):
@@ -242,8 +310,48 @@ class Parser:
         close = self.expect("}")
         return A.ModDecl(name_tok.text, items, span=_span(start, close), visibility=visibility)
 
-    # Attributes accepted as no-ops (optimizer/lint hints that do not affect semantics here).
-    HINT_ATTRS = frozenset(("inline", "cold", "must_use", "doc", "cfg", "test"))
+    def _skip_inactive_item(self):
+        """Skip a disabled item's balanced token trees before loading its modules."""
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        stack = []
+        head = self.peek()
+        ends_at_brace = head.kind not in ("USE", "STATIC", "CONST") or (
+            head.kind == "CONST" and self.peek(1).kind == "FN")
+        while not self.at("EOF"):
+            tok = self.eat()
+            if tok.kind in pairs:
+                stack.append(pairs[tok.kind])
+            elif tok.kind in (")", "]", "}"):
+                if not stack or stack.pop() != tok.kind:
+                    self.error("mismatched delimiter in disabled item", tok)
+                if not stack and tok.kind == "}" and ends_at_brace:
+                    if self.at(";"):
+                        self.eat(";")
+                    return
+            elif tok.kind == ";" and not stack:
+                return
+        self.error("unterminated item after configuration attribute", head)
+
+    def _cfg_predicate(self):
+        start = self.peek()
+        if start.kind not in ("IDENT", "TRUE", "FALSE"):
+            self.error("expected a configuration predicate", start)
+        name = self.eat().text
+        value, args = None, []
+        if self.at("="):
+            self.eat("=")
+            value = self.expect("STR").value
+        elif self.at("("):
+            self.eat("(")
+            while not self.at(")"):
+                args.append(self._cfg_predicate())
+                if not self.at(","):
+                    break
+                self.eat(",")
+            self.expect(")")
+        return A.Attr(name, args, value, span=_span(start))
+
+    HINT_ATTRS = frozenset(("inline", "cold", "must_use", "doc", "cfg", "test", "ignore", "should_panic", "default"))
 
     def parse_attrs(self):
         """Parse any `#[name]`, `#[name(a, b, ...)]` or `#[name = "val"]` attributes.
@@ -260,24 +368,42 @@ class Parser:
             if self.at("="):
                 self.eat("=")
                 tok = self.peek()
+                if attr == "path" and tok.kind != "STR":
+                    self.error("expected a string literal for the module path", tok)
                 if tok.kind in ("STR", "INT", "FLOAT", "CHAR", "IDENT"):
                     value = self.eat(tok.kind).value if tok.kind != "IDENT" else self.eat("IDENT").text
                 else:
                     self.error("expected literal value after `=` in attribute")
             elif self.at("("):
                 self.eat("(")
-                if not self.at(")"):
-                    while True:
+                while not self.at(")"):
+                    if attr in ("cfg", "cfg_attr"):
+                        args.append(self._cfg_predicate())
+                    elif attr == "should_panic":
+                        key = self.expect("IDENT")
+                        if key.text != "expected" or value is not None:
+                            self.error("expected `expected = \"message\"` in should_panic", key)
+                        self.expect("=")
+                        value = self.expect("STR").value
+                    else:
                         args.append(self.expect("IDENT").text)
-                        if self.at(","):
-                            self.eat(",")
-                            if self.at(")"):
-                                break
-                            continue
+                    if not self.at(","):
                         break
+                    self.eat(",")
                 self.expect(")")
             self.expect("]")
-            raw.append(A.Attr(attr, args, value, span=_span(start)))
+            if attr == "cfg_attr":
+                if len(args) < 2:
+                    self.error("cfg_attr expects a predicate and an attribute", start)
+                if (self.config or BuildConfig()).matches(args[0]):
+                    for enabled in args[1:]:
+                        if enabled.name in ("derive", "allow"):
+                            enabled.args = [arg.name for arg in enabled.args]
+                        elif enabled.name == "should_panic" and enabled.args:
+                            enabled.value = enabled.args[0].value
+                        raw.append(enabled)
+            else:
+                raw.append(A.Attr(attr, args, value, span=_span(start)))
         return self._apply_attrs(raw)
 
     def _apply_attrs(self, raw):
@@ -290,18 +416,14 @@ class Parser:
                         f"attribute `{a.name}` needs arguments, e.g. `#[{a.name}(...)]`",
                         span=a.span)
                 for nm in a.args:
-                    if nm not in ("Debug", "Clone", "Copy", "PartialEq", "Eq"):
+                    if nm not in DERIVABLE:
                         raise CompileError(
-                            f"cannot find derive macro `{nm}` in this scope",
-                            code="E0425", span=a.span,
-                            labels=[Label(a.span, "not a derive known to this compiler", True)],
-                            note="this compiler only knows `Debug`, `Clone`, `Copy`, `PartialEq` and `Eq` (Eq implies PartialEq, Copy implies Clone)")
-                    if nm == "Eq" and "PartialEq" not in derives:
-                        derives.append("PartialEq")
-                    if nm == "Copy" and "Clone" not in derives:
-                        derives.append("Clone")
-                    if nm not in derives:
-                        derives.append(nm)
+                            f"cannot find derive macro `{nm}` in this scope", code="E0425", span=a.span,
+                            note="supported derives include " + ", ".join(sorted(DERIVABLE)))
+                    if nm in derives:
+                        raise CompileError(f"conflicting implementations of trait `{nm}`",
+                                           code="E0119", span=a.span)
+                    derives.append(nm)
             elif a.name == "allow":
                 if not a.args and a.value is None:
                     raise CompileError(
@@ -310,12 +432,15 @@ class Parser:
                 for nm in a.args:
                     if nm not in allows:
                         allows.append(nm)
+            elif a.name == "path":
+                if not isinstance(a.value, str) or "\x00" in a.value or not a.value:
+                    raise CompileError("expected a nonempty string literal for the module path", span=a.span)
             elif a.name in self.HINT_ATTRS:
                 continue
             else:
                 raise CompileError(
                     f"cannot find attribute `{a.name}` in this scope", span=a.span,
-                    note="this compiler only knows `#[derive(...)]` and `#[allow(...)]`")
+                    note="supported attributes include `#[derive(...)]`, `#[allow(...)]`, `#[cfg(...)]` and `#[test]`")
         return {"derives": derives, "allows": allows, "attrs": raw}
 
     # ---------------------------------------------------------------- types
@@ -331,17 +456,20 @@ class Parser:
                 self.eat("]")
                 return f"[{elem}]"
             self.expect(";")
-            if self.at("INT"):
-                n = str(self.expect("INT").value)
+            expr = self.parse_expr()
+            if isinstance(expr, A.IntLit) and not expr.suffix:
+                n = str(expr.value)
             else:
-                # const name as array length, e.g. `[Planet; N_BODIES]`
-                n = self.expect("IDENT").text
+                # Retain a real expression and its span until constants have
+                # been collected. The placeholder cannot be a Rust name.
+                n = f"@{self.source_index}.{self.i}"
+                self._lengths[n] = expr
             self.expect("]")
             return f"[{elem};{n}]"
         if self.at("&"):
             self.eat("&")
             if self.at("LIFETIME"):
-                self.eat("LIFETIME")   # erased: no lifetime checking
+                self.eat("LIFETIME")   # labels are retained separately on function signatures
             if self.at("MUT"):
                 self.eat("MUT")
                 inner = self.parse_type()
@@ -367,10 +495,8 @@ class Parser:
                     trailing = True
                     break
                 items.append(self.parse_type())
-            if len(items) == 1 and not trailing:
-                self.error("expected `,`, found `)` (a single-element tuple type is written `(T,)`)")
             self.expect(")")
-            return "(" + ",".join(items) + ")"
+            return items[0] if len(items) == 1 and not trailing else compact_tuple(items)
         if self.at("FN"):
             self.eat("FN")
             self.expect("(")
@@ -397,7 +523,13 @@ class Parser:
                 segs.append(self.expect("IDENT").text)
             name = PRIM_ALIASES.get(first, first) if len(segs) == 1 else "::".join(segs)
             return "dyn " + name
-        first = self.expect("IDENT").text
+        if self.peek().kind in ("SELF", "CRATE"):
+            if self.peek(1).kind != "::":
+                raise CompileError(f"expected type, found module `{self.peek().text}`",
+                                   code="E0573", span=self.peek().span)
+            first = self.eat().text
+        else:
+            first = self.expect("IDENT").text
         segs = [first]
         while self.at("::"):
             self.eat("::")
@@ -517,6 +649,38 @@ class Parser:
                             allows=list(allows or []), visibility=visibility)
 
     # ------------------------------------------------------------------- fn
+    def _reference_regions(self, start):
+        """Retain the outer-to-inner lifetime labels erased from type strings."""
+        return tuple(self.toks[i + 1].text if self.toks[i + 1].kind == "LIFETIME"
+                     and self.toks[i + 1].text != "'_" else ""
+                     for i in range(start, self.i) if self.toks[i].kind == "&")
+
+    def _lifetime_arguments(self, start):
+        """Lifetime arguments on aliases survive canonical type formatting."""
+        return tuple(self.toks[i].text if self.toks[i].text != "'_" else ""
+                     for i in range(start, self.i) if self.toks[i].kind == "LIFETIME"
+                     and self.toks[i-1].kind in ("<", ","))
+
+    def _lifetime_params(self, start):
+        names, edges = set(), set()
+        if start == self.i:
+            return names, edges
+        for i in range(start + 1, self.i):
+            token = self.toks[i]
+            if token.kind != "LIFETIME" or self.toks[i - 1].kind not in ("<", ","):
+                continue
+            names.add(token.text)
+            j = i + 1
+            if j < self.i and self.toks[j].kind == ":":
+                j += 1
+                while j < self.i and self.toks[j].kind == "LIFETIME":
+                    edges.add((token.text, self.toks[j].text))
+                    j += 1
+                    if j >= self.i or self.toks[j].kind != "+":
+                        break
+                    j += 1
+        return names, edges
+
     def parse_fn(self, allows=None, visibility="private"):
         start = self.peek()
         is_const = False
@@ -525,12 +689,18 @@ class Parser:
             is_const = True
         self.expect("FN")
         name = self.expect("IDENT").text
+        generic_start = self.i
         tparams = self.parse_tparams()
+        lifetime_params, outlives = self._lifetime_params(generic_start)
         self.expect("(")
         params = []
         if not self.at(")"):
             while True:
-                params.append(self.parse_param())
+                begin = self.i
+                param = self.parse_param()
+                param.regions = self._reference_regions(begin)
+                param.lifetime_args = self._lifetime_arguments(begin)
+                params.append(param)
                 if self.at(","):
                     self.eat(",")
                     if self.at(")"):
@@ -538,12 +708,21 @@ class Parser:
                     continue
                 break
         self.expect(")")
-        ret = "()"
+        ret, regions, output_lifetimes = "()", (), ()
         if self.at("->"):
             self.eat("->")
+            begin = self.i
             ret = self.parse_type()
+            regions = self._reference_regions(begin)
+            output_lifetimes = self._lifetime_arguments(begin)
         tparams = self.parse_where(tparams)
         body = self.parse_block()
+        # FnInfo shares its body with the parsed declaration even when
+        # `self` is split out of the ordinary parameters of a method.
+        body.borrow_signature = (tuple(p.regions for p in params), regions)
+        body.output_lifetimes = output_lifetimes
+        body.lifetime_params = lifetime_params
+        body.outlives = outlives
         return A.FnDecl(name, params, ret, body, span=_span(start), tparams=tparams,
                         allows=list(allows or []), is_const=is_const, visibility=visibility)
 
@@ -561,6 +740,8 @@ class Parser:
                 while self.at("::"):
                     self.eat("::")
                     b = b + "::" + self.expect("IDENT").text
+                if b.startswith(("std::fmt::", "fmt::")):
+                    b = b.rsplit("::", 1)[-1]
                 if self.at("("):
                     self.eat("(")
                     bargs = []
@@ -600,6 +781,8 @@ class Parser:
         if self.at("&"):
             self.eat("&")
             is_ref = True
+            if self.at("LIFETIME"):
+                self.eat("LIFETIME")
             if self.at("MUT"):
                 self.eat("MUT")
                 mut = True
@@ -627,6 +810,11 @@ class Parser:
         name = self.expect("IDENT").text
         tparams = self.parse_tparams()
         field_vis = {}
+        if self.at(";"):
+            self.eat(";")
+            return A.StructDecl(name, [], span=_span(start), tparams=tparams, unit=True,
+                                derives=list(derives or []), allows=list(allows or []),
+                                visibility=visibility)
         if self.at("("):
             self.eat("(")
             tfields = []
@@ -672,7 +860,10 @@ class Parser:
         tparams = self.parse_tparams()
         self.expect("{")
         variants = []
+        variant_fields = {}
+        default_variant = None
         while not self.at("}"):
+            attrs = self.parse_attrs()["attrs"]
             vname = self.expect("IDENT").text
             args = None
             if self.at("("):
@@ -684,14 +875,39 @@ class Parser:
                         break
                     args.append(self.parse_type())
                 self.expect(")")
-                args = args
-            variants.append((vname, args))
+            elif self.at("{"):
+                self.eat("{")
+                names, args = [], []
+                while not self.at("}"):
+                    names.append(self.expect("IDENT").text)
+                    self.expect(":")
+                    args.append(self.parse_type())
+                    if not self.at(","):
+                        break
+                    self.eat(",")
+                self.expect("}")
+                variant_fields[vname] = names
+            if self.config is None or self.config.enabled(attrs):
+                for attr in attrs:
+                    if attr.name == "default":
+                        if "Default" not in (derives or ()):
+                            raise CompileError("cannot find attribute `default` in this scope", span=attr.span)
+                        if args is not None:
+                            raise CompileError("the `#[default]` attribute may only be used on unit enum variants",
+                                               span=attr.span)
+                        if default_variant is not None:
+                            raise CompileError("multiple declared defaults", span=attr.span)
+                        default_variant = vname
+                variants.append((vname, args))
+            else:
+                variant_fields.pop(vname, None)
             if self.at(","):
                 self.eat(",")
                 continue
             break
         self.expect("}")
         return A.EnumDecl(name, variants, span=_span(start), tparams=tparams,
+                          variant_fields=variant_fields, default_variant=default_variant,
                           derives=list(derives or []), allows=list(allows or []),
                           visibility=visibility)
 
@@ -813,9 +1029,16 @@ class Parser:
     # ---------------------------------------------------------------- impl
     def parse_impl(self, allows=None):
         start = self.expect("IMPL")
+        generic_start = self.i
         tparams = self.parse_tparams()
+        lifetimes, bounds = self._lifetime_params(generic_start)
         first_tok = self.expect("IDENT")
         first = first_tok.text
+        while self.at("::"):
+            self.eat()
+            first += "::" + self.expect("IDENT").text
+        if first in ("std::fmt::Display", "std::fmt::Debug", "fmt::Display", "fmt::Debug"):
+            first = first.rsplit("::", 1)[-1]
         first_args = []
         if self.at("<"):
             self.eat("<")
@@ -866,6 +1089,9 @@ class Parser:
                 methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"],
                                              visibility=mvis))
             self.expect("}")
+            for method in methods:
+                method.body.lifetime_params.update(lifetimes)
+                method.body.outlives.update(bounds)
             return A.ImplBlock(target, methods, span=_span(start), tparams=tparams,
                                args=target_args, trait_name=first, allows=list(allows or []),
                                assoc=assoc, trait_args=first_args)
@@ -877,6 +1103,9 @@ class Parser:
             methods.append(self.parse_fn(allows=(allows or []) + mattrs["allows"],
                                          visibility=mvis))
         self.expect("}")
+        for method in methods:
+            method.body.lifetime_params.update(lifetimes)
+            method.body.outlives.update(bounds)
         return A.ImplBlock(first, methods, span=_span(start), tparams=tparams,
                            args=first_args, allows=list(allows or []))
 
@@ -893,21 +1122,8 @@ class Parser:
             if t.kind == "LET":
                 stmts.append(self.parse_let())
                 continue
-            if t.kind == "BREAK":
-                self.eat("BREAK")
-                self.expect(";")
-                stmts.append(A.Break(span=_span(t)))
-                continue
-            if t.kind == "CONTINUE":
-                self.eat("CONTINUE")
-                self.expect(";")
-                stmts.append(A.Continue(span=_span(t)))
-                continue
             if t.kind == "WHILE":
                 stmts.append(self.parse_while())
-                continue
-            if t.kind == "LOOP":
-                stmts.append(self.parse_loop())
                 continue
             if t.kind == "FOR":
                 stmts.append(self.parse_for())
@@ -919,16 +1135,24 @@ class Parser:
                 continue
             if t.kind in ("FN", "STRUCT", "ENUM", "IMPL"):
                 self.error("nested items are not supported; define them at the top level", t)
-            # expression statement or tail expression
-            e = self.parse_expr()
+            # A bare block can end a statement without `;`. In particular
+            # `if cond { return x; } -x` ends with a unary minus. A dot or
+            # question mark instead continues the expression after the block.
+            if t.kind in ("{", "IF", "MATCH", "LOOP"):
+                e = self.parse_loop() if t.kind == "LOOP" else self.parse_primary(True)
+                if self.peek().kind in (".", "?"):
+                    self._postfix_base = e
+                    e = self.parse_expr()
+            else:
+                e = self.parse_expr()
             if self.at(";"):
                 self.eat(";")
-                stmts.append(A.ExprStmt(e, span=_span(t)))
+                stmts.append(e if isinstance(e, (A.Loop, A.Break, A.Continue)) else A.ExprStmt(e, span=_span(t)))
             elif self.at("}"):
                 tail = e
                 break
-            elif isinstance(e, (A.IfExpr, A.IfLetExpr, A.MatchExpr, A.BlockExpr)):
-                stmts.append(A.ExprStmt(e, span=_span(t)))
+            elif isinstance(e, (A.IfExpr, A.IfLetExpr, A.MatchExpr, A.BlockExpr, A.Loop)):
+                stmts.append(e if isinstance(e, (A.Loop, A.Break, A.Continue)) else A.ExprStmt(e, span=_span(t)))
             else:
                 self.error("expected `;`", self.peek())
         close = self.expect("}")
@@ -936,52 +1160,29 @@ class Parser:
 
     def parse_let(self):
         start = self.expect("LET")
-        if self.at("("):
-            pat = self.parse_let_tuple(start)
-            ty = None
-            if self.at(":"):
-                self.eat(":")
-                ty = self.parse_type()
-            if not self.at("="):
-                self.error("`let` without an initializer is not supported")
-            self.eat("=")
-            value = self.parse_expr()
-            self.expect(";")
-            return A.Let(None, ty, value, False, span=_span(start), pat=pat)
-        mutable = False
-        if self.at("MUT"):
-            self.eat("MUT")
-            mutable = True
-        name = self.expect("IDENT").text
+        pat = self.parse_pat_single()
+        name, mutable = None, False
+        if isinstance(pat, A.PatIdent) and not pat.is_ref and pat.subpat is None:
+            name, mutable, pat = pat.name, pat.is_mut, None
+        elif isinstance(pat, A.PatWild):
+            name, pat = "_", None
         ty = None
         if self.at(":"):
             self.eat(":")
             ty = self.parse_type()
-        if not self.at("="):
-            self.error("`let` without an initializer is not supported (also: in Rust you'd need a type and a later assignment; we only do the easy one)")
-        self.eat("=")
+        if self.at(";"):
+            if pat is not None:
+                self.error("destructuring without an initializer is not supported", start)
+            self.eat(";")
+            return A.Let(name, ty, None, mutable, span=_span(start))
+        self.expect("=")
         value = self.parse_expr()
+        otherwise = None
+        if self.at("ELSE"):
+            self.eat("ELSE")
+            otherwise = self.parse_block()
         self.expect(";")
-        return A.Let(name, ty, value, mutable, span=_span(start))
-
-    def parse_let_tuple(self, start):
-        self.expect("(")
-        items = []
-        while not self.at(")"):
-            m = False
-            if self.at("MUT"):
-                self.eat("MUT")
-                m = True
-            t = self.expect("IDENT")
-            if self.at("("):
-                self.error("nested tuple patterns in `let` are not supported in this compiler", self.peek())
-            items.append(A.LetPat(name=t.text, mutable=m, span=_span(t)))
-            if self.at(","):
-                self.eat(",")
-                continue
-            break
-        self.expect(")")
-        return A.LetPat(items=items, span=_span(start))
+        return A.Let(name, ty, value, mutable, span=_span(start), pat=pat, else_block=otherwise)
 
     def parse_return(self):
         start = self.expect("RETURN")
@@ -1012,15 +1213,9 @@ class Parser:
 
     def parse_for(self):
         start = self.expect("FOR")
-        if self.at("("):
-            pat = self.parse_pat_single()
-            if not isinstance(pat, (A.PatTuple, A.PatIdent, A.PatWild)):
-                self.error("this `for` pattern is not supported in this compiler (use `x`, `_` or `(a, b)`)", start)
-            var = None
-        else:
-            var_tok = self.expect("IDENT")
-            var = var_tok.text
-            pat = A.PatWild(span=_span(var_tok)) if var == "_" else A.PatIdent(var, span=_span(var_tok))
+        pat = self.parse_pat_single()
+        var = (pat.name if isinstance(pat, A.PatIdent) and not pat.is_ref
+               and not pat.is_mut and pat.subpat is None else None)
         self.expect("IN")
         it = self.parse_expr(allow_struct=False)
         body = self.parse_block()
@@ -1057,14 +1252,14 @@ class Parser:
             return A.Assign(left, right, span=left.span)
         return left
 
-    RANGE_TERMS = (",", ")", "]", "}", ";", "{", "EOF")
+    RANGE_TERMS = (",", ")", "]", "}", ";", "EOF")
 
     def parse_range(self, allow_struct):
         if self.at("..") or self.at("..="):
             start_tok = self.peek()
             incl = self.at("..=")
             self.eat("..=" if incl else "..")
-            if self.peek().kind in self.RANGE_TERMS:
+            if self.peek().kind in self.RANGE_TERMS or (not allow_struct and self.at("{")):
                 if incl:
                     self.error("`..=` needs an end (e.g. `..=n`)", start_tok)
                 return A.Range(None, None, False, span=_span(start_tok))
@@ -1076,7 +1271,7 @@ class Parser:
         if self.at("..") or self.at("..="):
             incl = self.at("..=")
             op = self.eat()
-            if self.peek().kind in self.RANGE_TERMS:
+            if self.peek().kind in self.RANGE_TERMS or (not allow_struct and self.at("{")):
                 if incl:
                     self.error("`..=` needs an end (e.g. `a..=b`)", op)
                 sp = A.Span(left.span.line, left.span.col,
@@ -1203,9 +1398,12 @@ class Parser:
         if t.kind == "IDENT" and t.text == "move" and self.peek(1).kind in ("|", "||"):
             self.eat("IDENT")
             return self.parse_closure(move=True)
+        if t.kind == "LOOP":
+            return self.parse_loop()
         if t.kind == "BREAK":
             self.eat("BREAK")
-            return A.Break(span=_span(t))
+            value = None if self.peek().kind in (",", "}", ")", ";", "]") else self.parse_expr(allow_struct)
+            return A.Break(span=_span(t), value=value)
         if t.kind == "CONTINUE":
             self.eat("CONTINUE")
             return A.Continue(span=_span(t))
@@ -1233,12 +1431,20 @@ class Parser:
                         continue
                     break
             self.expect("|")
-        body = self.parse_expr()
-        return A.Closure(params, body, span=_span(start), move=move)
+        output = None
+        if self.at("->"):
+            self.eat("->")
+            output = self.parse_type()
+            block = self.parse_block()
+            body = A.BlockExpr(block, span=block.span)
+        else:
+            body = self.parse_expr()
+        return A.Closure(params, body, span=_span(start), move=move, return_type=output)
 
     def parse_closure_param(self):
         t = self.peek()
-        if t.kind in ("(", "&"):
+        if t.kind in ("(", "&", "&&") or (
+                t.kind == "IDENT" and self.peek(1).kind in ("{", "(", "::")):
             pat = self.parse_pat_single()
             ty = None
             if self.at(":"):
@@ -1262,8 +1468,29 @@ class Parser:
             return A.ClosureParam(ty=ty, pat=A.PatWild(span=_span(name_tok)), span=_span(name_tok))
         return A.ClosureParam(name=name_tok.text, ty=ty, span=_span(name_tok))
 
+    def parse_turbofish(self):
+        """Parse explicit type arguments in expression paths, including `_`."""
+        if not self.at("::") or self.peek(1).kind != "<":
+            return None
+        self.eat("::")
+        self.eat("<")
+        args = []
+        while self.peek().kind not in (">", ">="):
+            if self.at("LIFETIME"):
+                self.eat("LIFETIME")
+            else:
+                args.append(self.parse_type())
+            if not self.at(","):
+                break
+            self.eat(",")
+        self.expect(">")
+        return args or None
+
     def parse_postfix(self, allow_struct):
-        e = self.parse_primary(allow_struct)
+        if self._postfix_base is None:
+            e = self.parse_primary(allow_struct)
+        else:
+            e, self._postfix_base = self._postfix_base, None
         while True:
             t = self.peek()
             if t.kind == "(":
@@ -1278,17 +1505,9 @@ class Parser:
                                      nt.file)
                 else:
                     name_tok = self.expect("IDENT")
-                targs = None
-                if self.at("::") and self.peek(1).kind == "<":
-                    self.eat("::")
-                    self.eat("<")
-                    targs = [self.parse_type()]
-                    while self.at(","):
-                        self.eat(",")
-                        if self.at(">"):
-                            break
-                        targs.append(self.parse_type())
-                    self.expect(">")
+                targs = self.parse_turbofish()
+                if targs and not self.at("("):
+                    self.error("field expressions cannot have generic arguments", name_tok)
                 if self.at("("):
                     args = self.parse_args()
                     e = A.MethodCall(e, name_tok.text, args, span=e.span, turbofish=targs)
@@ -1334,6 +1553,12 @@ class Parser:
         if t.kind == "STR":
             self.eat()
             return A.StrLit(t.value, span=_span(t))
+        if t.kind == "BYTE_STR":
+            self.eat()
+            return A.ByteStrLit(t.value, span=_span(t))
+        if t.kind == "BYTE":
+            self.eat()
+            return A.IntLit(t.value, suffix="u8", span=_span(t))
         if t.kind == "CHAR":
             self.eat()
             return A.CharLit(t.value, span=_span(t))
@@ -1384,37 +1609,40 @@ class Parser:
             return self.parse_if()
         if t.kind == "MATCH":
             return self.parse_match()
-        if t.kind == "SELF":
+        if t.kind in ("SELF", "SELFTYPE", "CRATE", "IDENT"):
             self.eat()
-            parts = ["self"]
+            if t.kind == "IDENT" and self.at("!"):
+                return self.parse_macro(t.text, t)
+            parts = [t.text]
+            owner_args = None
+            args = self.parse_turbofish()
             while self.at("::"):
+                if owner_args is not None:
+                    self.error("generic arguments are only supported on the type and final item")
+                owner_args = args
                 self.eat("::")
                 parts.append(self.expect("IDENT").text)
+                args = self.parse_turbofish()
+            if self.at("{") and allow_struct and (t.kind != "SELF" or len(parts) > 1):
+                if owner_args is not None and args is not None:
+                    self.error("type arguments specified twice in a struct path", t)
+                lit = self.parse_struct_lit("::".join(parts), t)
+                lit.turbofish = owner_args or args
+                return lit
             if len(parts) == 1:
-                return A.Ident("self", span=_span(t))
-            return A.Path(parts, span=_span(t))
-        if t.kind == "IDENT":
-            self.eat()
-            name = t.text
-            if self.at("!"):
-                return self.parse_macro(name, t)
-            parts = [name]
-            while self.at("::"):
-                self.eat("::")
-                parts.append(self.expect("IDENT").text)
-            if len(parts) == 1 and self.at("{") and allow_struct:
-                return self.parse_struct_lit(name, t)
-            if len(parts) > 1 and self.at("{") and allow_struct:
-                return self.parse_struct_lit("::".join(parts), t)
-            if len(parts) == 1:
-                return A.Ident(name, span=_span(t))
-            return A.Path(parts, span=_span(t))
+                return A.Ident(parts[0], span=_span(t), turbofish=args)
+            return A.Path(parts, span=_span(t), turbofish=args, owner_args=owner_args)
         self.error(f"expected expression, found `{_show(t)}`", t)
 
     def parse_struct_lit(self, name, start):
         self.expect("{")
         fields = []
+        update = None
         while not self.at("}"):
+            if self.at(".."):
+                self.eat("..")
+                update = self.parse_expr()
+                break
             fname_tok = self.expect("IDENT")
             fname = fname_tok.text
             if self.at(":"):
@@ -1429,7 +1657,7 @@ class Parser:
                 continue
             break
         self.expect("}")
-        return A.StructLit(name, fields, span=_span(start))
+        return A.StructLit(name, fields, span=_span(start), update=update)
 
     def parse_else(self):
         if not self.at("ELSE"):
@@ -1490,6 +1718,10 @@ class Parser:
 
     def parse_pat_single(self):
         t = self.peek()
+        if t.kind == "&&":
+            self.eat()
+            nested = A.PatRef(self.parse_pat_single(), span=_span(t))
+            return A.PatRef(nested, span=_span(t))
         if t.kind == "(":
             self.eat("(")
             if self.at(")"):
@@ -1518,7 +1750,7 @@ class Parser:
             self.eat("MUT")
             name_tok = self.expect("IDENT")
             return A.PatIdent(name_tok.text, span=_span(t, name_tok), is_ref=False, is_mut=True)
-        if t.kind == "IDENT":
+        if t.kind in ("IDENT", "SELFTYPE", "CRATE", "SELF"):
             if t.text == "ref" and (
                 self.peek(1).kind == "MUT"
                 or self.peek(1).kind == "IDENT"
@@ -1558,17 +1790,24 @@ class Parser:
                 while self.at("::"):
                     self.eat("::")
                     parts.append(self.expect("IDENT").text)
+                if self.at("{"):
+                    return self.parse_record_pattern(parts, t)
                 sub = self.parse_pat_sub() if self.at("(") else []
                 return A.PatPath(parts, sub, span=_span(t))
+            if self.peek(1).kind == "{":
+                self.eat()
+                return self.parse_record_pattern([name], t)
             if self.peek(1).kind == "(":
                 self.eat()
                 sub = self.parse_pat_sub()
                 return A.PatPath([name], sub, span=_span(t))
             self.eat()
             return A.PatIdent(name, span=_span(t))
-        if t.kind == "INT":
+        if t.kind in ("INT", "BYTE"):
             self.eat()
-            return A.PatLit("int", t.value, span=_span(t))
+            pat = A.PatLit("int", t.value, span=_span(t))
+            pat.byte = t.kind == "BYTE"
+            return pat
         if t.kind == "STR":
             self.eat()
             return A.PatLit("str", t.value, span=_span(t))
@@ -1584,6 +1823,33 @@ class Parser:
             return A.PatLit("int", -v.value, span=_span(t))
         self.error(f"expected pattern, found `{_show(t)}`", t)
 
+    def parse_record_pattern(self, parts, start):
+        self.expect("{")
+        fields, patterns = [], []
+        rest = False
+        while not self.at("}"):
+            if self.at(".."):
+                self.eat("..")
+                rest = True
+                break
+            if self.at("IDENT") and self.peek(1).kind == ":":
+                name = self.eat().text
+                self.eat(":")
+                sub = self.parse_pattern()
+            else:
+                sub = self.parse_pat_single()
+                if not isinstance(sub, A.PatIdent):
+                    self.error("expected a binding or a named field pattern")
+                name = sub.name
+            fields.append(name)
+            patterns.append(sub)
+            if not self.at(","):
+                break
+            self.eat(",")
+        close = self.expect("}")
+        return A.PatPath(parts, patterns, span=_span(start, close),
+                         field_names=fields, rest=rest)
+
     def parse_pat_sub(self):
         self.expect("(")
         subs = []
@@ -1598,8 +1864,59 @@ class Parser:
         return subs
 
     # --------------------------------------------------------------- macros
+    def _format_args(self):
+        args, names = [], {}
+        while self.at(","):
+            self.eat(",")
+            if self.at(")"):
+                break
+            if self.at("IDENT") and self.peek(1).kind == "=":
+                key = self.eat()
+                self.eat("=")
+                if key.text in names:
+                    self.error(f"duplicate argument named `{key.text}`", key)
+                names[key.text] = len(args)
+            elif names:
+                self.error("positional arguments cannot follow named arguments")
+            args.append(self.parse_expr())
+        return args, list(names.items()), self.expect(")")
+
+    def _string_argument(self):
+        if self.at("STR"):
+            return self.eat("STR").value
+        if self.at("IDENT") and self.peek(1).kind == "!":
+            start = self.eat()
+            expr = self.parse_macro(start.text, start)
+            if isinstance(expr, A.StrLit):
+                return expr.value
+        self.error("the format string must be a string literal (no runtime format strings)")
+
     def parse_macro(self, name, start):
         self.expect("!")
+        if name in ("include_str", "include_bytes", "concat", "stringify"):
+            from .literal_macros import parse_literal
+            return parse_literal(self, name, start)
+        if name in ("cfg", "env", "line", "column", "file"):
+            config = self.config or BuildConfig()
+            self.expect("(")
+            if name == "cfg":
+                value = config.matches(self._cfg_predicate())
+                expr = A.BoolLit(value, span=_span(start))
+            elif name == "env":
+                key = self.expect("STR").value
+                value = config.metadata(key)
+                if value is None:
+                    self.error(f"environment variable `{key}` not defined at compile time", start)
+                expr = A.StrLit(value, span=_span(start))
+            elif name == "file":
+                expr = A.StrLit(start.file, span=_span(start))
+            else:
+                expr = A.IntLit(start.line if name == "line" else start.col,
+                                span=_span(start), suffix="u32")
+            if self.at(","):
+                self.eat(",")
+            self.expect(")")
+            return expr
         if name == "vec":
             if self.at("("):
                 open_k, close_k = "(", ")"
@@ -1701,20 +2018,16 @@ class Parser:
                         code="E0061", span=_span(start),
                         labels=[Label(_span(start), "expected at least 2 arguments, found 1", True)])
                 return A.WriteMacro(target, None, [], True, span=_span(start, close))
-            if not self.at("STR"):
-                self.error("the format string must be a string literal (no runtime format strings)")
-            fmt = self.eat("STR").value
-            args = []
-            while self.at(","):
-                self.eat(",")
-                if self.at(")"):
-                    break
-                args.append(self.parse_expr())
-            close = self.expect(")")
-            return A.WriteMacro(target, fmt, args, newline, span=_span(start, close))
+            fmt = self._string_argument()
+            args, names, close = self._format_args()
+            return A.WriteMacro(target, fmt, args, newline, span=_span(start, close),
+                                format_names=names)
 
+        debug_only = name in ("debug_assert", "debug_assert_eq", "debug_assert_ne")
+        if debug_only:
+            name = name[6:]
         if name not in ("println", "print", "eprintln", "eprint", "format", "panic",
-                        "unreachable", "assert", "assert_eq", "assert_ne"):
+                        "unreachable", "todo", "unimplemented", "assert", "assert_eq", "assert_ne"):
             raise CompileError(f"cannot find macro `{name}!` in this scope",
                                span=_span(start))
         if not self.at("("):
@@ -1723,14 +2036,11 @@ class Parser:
         if name in ("assert", "assert_eq", "assert_ne"):
             need = 1 if name == "assert" else 2
             exps = []
-            if not self.at(")"):
+            while len(exps) < need and not self.at(")"):
                 exps.append(self.parse_expr())
-                while self.at(","):
-                    self.eat(",")
-                    if self.at(")"):
-                        break
-                    exps.append(self.parse_expr())
-            self.expect(")")
+                if len(exps) == need or not self.at(","):
+                    break
+                self.eat(",")
             if len(exps) < need:
                 got = len(exps)
                 raise CompileError(
@@ -1738,38 +2048,29 @@ class Parser:
                     f"but {got} {'were' if got != 1 else 'was'} supplied",
                     code="E0061", span=_span(start),
                     labels=[Label(_span(start), f"expected at least {need} argument{'s' if need != 1 else ''}, found {got}", True)])
-            fmt = None
-            rest = exps[need:]
-            if rest:
-                msg_expr = rest[0]
-                if not isinstance(msg_expr, A.StrLit):
-                    raise CompileError(
-                        "format argument must be a string literal",
-                        span=getattr(msg_expr, "span", _span(start)))
-                fmt = msg_expr.value
-                rest = rest[1:]
-            return A.Macro(name, fmt, exps[:need] + rest, False, span=_span(start))
-        if self.at(")"):
-            self.eat(")")
-            return A.Macro(name, None, [], False, span=_span(start))
-        if name == "unreachable":
-            # unreachable!("msg") -- treat the string like panic!
-            fmt = None
-            if self.at("STR"):
-                fmt = self.eat().value
-            self.expect(")")
-            return A.Macro("unreachable", fmt, [], False, span=_span(start))
-        if not self.at("STR"):
-            self.error("the format string must be a string literal (no runtime format strings)")
-        fmt = self.eat().value
-        args = []
-        while self.at(","):
-            self.eat(",")
+            if self.at(","):
+                self.eat(",")
+            elif not self.at(")"):
+                self.error("expected `,` or `)`")
             if self.at(")"):
-                break
-            args.append(self.parse_expr())
-        self.expect(")")
-        return A.Macro(name, fmt, args, False, span=_span(start))
+                self.eat()
+                return A.Macro(name, None, exps, span=_span(start), debug_only=debug_only)
+        else:
+            exps = []
+        prefixes = {"unreachable": "internal error: entered unreachable code",
+                    "todo": "not yet implemented", "unimplemented": "not implemented"}
+        if self.at(")") and (name in ("println", "eprintln", "panic") or name in prefixes):
+            self.eat()
+            if name in prefixes:
+                return A.Macro("panic", prefixes[name], [], span=_span(start))
+            return A.Macro(name, None, [], span=_span(start))
+        fmt = self._string_argument()
+        if name in prefixes:
+            fmt = prefixes[name] + ": " + fmt
+            name = "panic"
+        args, names, close = self._format_args()
+        return A.Macro(name, fmt, exps + args, span=_span(start, close), format_names=names,
+                       debug_only=debug_only)
 
 
 def _show(t: Token):

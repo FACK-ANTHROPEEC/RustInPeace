@@ -16,11 +16,19 @@ from rustinpeace.checker import Checker
 from rustinpeace.checker_borrow import BorrowMixin
 from rustinpeace.checker_call import CallMixin
 from rustinpeace.checker_collect import CollectMixin
+from rustinpeace.checker_collections import CollectionMixin
+from rustinpeace.checker_iter import IteratorMixin
+from rustinpeace.checker_io import IoMixin
+from rustinpeace.checker_values import ValueMixin
 from rustinpeace.checker_expr import ExprMixin
+from rustinpeace.checker_generics import GenericMixin
+from rustinpeace.checker_closures import ClosureMixin
+from rustinpeace.checker_loans import LoanMixin
 from rustinpeace.checker_pattern import PatternMixin
 from rustinpeace.checker_stmt import StmtMixin
 
-MIXINS = (CollectMixin, BorrowMixin, PatternMixin, StmtMixin, ExprMixin, CallMixin)
+MIXINS = (CollectMixin, GenericMixin, BorrowMixin, LoanMixin, PatternMixin, StmtMixin,
+          ExprMixin, ClosureMixin, IteratorMixin, CollectionMixin, ValueMixin, IoMixin, CallMixin)
 
 
 class TypeHelperTests(unittest.TestCase):
@@ -75,8 +83,7 @@ class TypeHelperTests(unittest.TestCase):
         self.assertEqual(checker.parse_format("{{ok}}"), [("lit", "{{ok}}")])
         with self.assertRaises(ValueError):
             checker.parse_format("open {")
-        with self.assertRaises(ValueError):
-            checker.parse_format("{0}")
+        self.assertEqual(checker.parse_format("{0}"), [("slot", "0", "")])
 
     def test_count_placeholders(self):
         self.assertEqual(checker.count_placeholders("hello"), 0)
@@ -113,7 +120,14 @@ class CheckerSplitTests(unittest.TestCase):
 
     def test_methods_live_on_expected_mixin(self):
         expected = {
-            CollectMixin: {"collect", "_collect_one", "_collect_trait_impl", "unify"},
+            CollectMixin: {"collect", "_collect_one", "_collect_trait_impl"},
+            CollectionMixin: {"_check_map_method", "_check_sequence_method"},
+            IteratorMixin: {"_adapter_collect", "_check_adapter"},
+            IoMixin: {"_check_io_call", "_check_io_method"},
+            ValueMixin: {"_check_value_method", "_value_callback"},
+            GenericMixin: {"unify", "_check_generic_call"},
+            LoanMixin: {"_remember_loans", "check_return_borrow"},
+            ClosureMixin: {"_check_closure", "_finish_captures"},
             BorrowMixin: {"move_if_needed", "borrow_shared", "snapshot_moved", "_expire_borrows"},
             StmtMixin: {"check_fn", "check_block", "check_stmt", "check_for"},
             PatternMixin: {"_pat_moves", "_check_pattern"},
@@ -138,24 +152,13 @@ class CheckerSplitTests(unittest.TestCase):
     def test_facade_keeps_driver_and_helpers(self):
         for name in ("check", "lookup", "type_mismatch", "no_method", "_check_one"):
             self.assertIn(name, Checker.__dict__)
-        self.assertEqual(CollectMixin.MINI_STD, {
-            ("std", "cmp", "max"), ("std", "cmp", "min"), ("std", "cmp", "Reverse"),
-            ("std", "vec"), ("std", "vec", "Vec"), ("std", "vec", "IntoIter"),
-            ("std", "mem"), ("std", "mem", "swap"), ("std", "mem", "drop"),
-            ("std", "iter"), ("std", "iter", "once"), ("std", "iter", "Once"),
-            ("std", "iter", "IntoIterator"),
-            ("std", "fs", "File"), ("std", "fmt", "Display"), ("std", "hash", "Hash"),
-            ("std", "io"), ("std", "io", "Read"), ("std", "io", "Write"),
-            ("std", "io", "BufRead"), ("std", "io", "BufReader"),
-            ("std", "io", "stdin"), ("std", "io", "stdout"), ("std", "io", "stderr"),
-            ("std", "io", "Error"),
-            ("std", "process"), ("std", "process", "exit"),
-            ("std", "env"), ("std", "env", "args"),
-            ("std", "collections", "HashMap"), ("std", "collections", "BTreeMap"),
-            ("std", "collections", "HashSet"),
-            ("std", "collections", "hash_map", "HashMap"),
-            ("std", "collections", "btree_map", "BTreeMap"),
-            ("std", "collections", "hash_set", "HashSet")})
+        from rustinpeace.modules import MINI_STD
+        self.assertIs(CollectMixin.MINI_STD, MINI_STD)
+        for name in ("std::cmp::min", "std::cmp::Reverse", "std::collections::HashMap",
+                     "std::io::BufRead", "std::io::Result", "std::mem::replace",
+                     "std::vec::IntoIter", "std::iter::Iterator", "std::fmt::Display"):
+            self.assertIn(tuple(name.split("::")), MINI_STD)
+        self.assertNotIn(("std", "cmp", "nope"), MINI_STD)
         self.assertTrue(hasattr(Checker, "MINI_STD"))
 
     def test_subst_assoc(self):

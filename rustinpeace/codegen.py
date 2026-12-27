@@ -6,14 +6,21 @@ matters, obviously.)
 """
 import builtins
 import keyword
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from . import ast_nodes as A
 from .checker import (
-    array_parts, base, is_tuple, parse_format, split_args, trait_attr, tuple_elems, type_head,
+    array_parts, base, is_tuple, split_args, trait_attr, tuple_elems, type_head,
 )
-from .checker_types import subst_type
+from .checker_types import slice_elem, subst_type
 from .diagnostics import CompileError
-from .runtime_source import RUNTIME
+from .const_eval import ConstRecord
+from .comparison import PREDICATES, VARIANTS
+from .drop_glue import DropGlue
+from .places import place_of
+from .runtime_source import link_runtime
 from .types import is_mut_ref, is_ref, strip_ref_once, unwrap_generic, unwrap_generic_args
 
 
@@ -42,8 +49,12 @@ _PY_TYPES = {
 
 
 def sanitize(name):
-    if name in keyword.kwlist or hasattr(builtins, name) or name.startswith("_rp_"):
-        return name + "_"
+    """Injective escape for Rust identifiers in Python source and slots."""
+    if not name.isidentifier() or unicodedata.normalize("NFKC", name) != name:
+        return "_rp_utf8_" + name.encode("utf-8").hex()
+    if (keyword.iskeyword(name) or hasattr(builtins, name)
+            or name.startswith(("__", "_rp_", "_RP_", "_Rp"))):
+        return "_rp_user_" + name
     return name
 
 
@@ -59,6 +70,35 @@ def py_type(t):
 def is_scalar_mut_ref(t):
     """`&mut i64` and friends: Python ints are immutable, so these are boxed `[value]`."""
     return is_mut_ref(t) and base(t) in _SCALAR_PRIMS
+
+
+def _boxed_ref(ty):
+    if not ty or not is_mut_ref(ty):
+        return False
+    inner = base(ty)
+    return (is_scalar_mut_ref(ty) or _is_mut_mut_ref(ty) or is_tuple(inner)
+            or type_head(inner)[0] in ("String", "Option", "Result"))
+
+
+@dataclass
+class _Binding:
+    node: object
+    value: str
+    source: str = ""
+    storage: str = ""
+
+    @property
+    def ty(self):
+        return getattr(self.node, "bound_ty", "")
+
+
+class _Scope(dict):
+    """Rust binding names to Python names, with storage information."""
+    def __init__(self):
+        super().__init__()
+        self.cells = set()
+        self.refs = set()
+        self.allocated = set()
 
 
 def _int_code(ty):
@@ -92,6 +132,8 @@ class CodeGen:
         self.filename = filename
         self.hir = hir
         self.lines = []
+        self.release = False
+        self.signed_widths = set()
         self.ind = 0
         self.scopes = []
         self.tmp = 0
@@ -104,28 +146,11 @@ class CodeGen:
         self.assoc_py = {}
         self.method_attr = {}       # (target, method) -> python attribute name
         self.from_conv_py = {}      # (src type, dst type) -> generated `From::from` fn name
-        self.drop_scopes = []       # stack of [python var names] needing Drop at scope exit
+        self.drop_scopes = []       # local storage -> owned type per lexical block
         self._closure_bases = []    # scope depth where each active closure starts
         self._closure_caps = []     # captured outer python names for each active closure
-        self.loop_depths = []       # len(drop_scopes) at each enclosing loop body
-        self._drop_cache = {}
-        self.drop_types = set()
-        if hir is not None:
-            self.drop_types = set(hir.trait_impls.get("Drop", {}).keys())
-        else:
-            for it in program.items:
-                if isinstance(it, A.ImplBlock) and it.trait_name == "Drop":
-                    self.drop_types.add(it.target)
-        self._struct_fields = {}
-        self._enum_fields = {}
-        self._tparam_map = {}
-        for it in program.items:
-            if isinstance(it, A.StructDecl):
-                self._struct_fields[it.name] = list(it.fields)
-                self._tparam_map[it.name] = list(getattr(it, "tparams", []) or [])
-            elif isinstance(it, A.EnumDecl):
-                self._enum_fields[it.name] = dict(it.variants)
-                self._tparam_map[it.name] = list(getattr(it, "tparams", []) or [])
+        self.loop_targets = []      # result of break expressions in each enclosing loop
+        self.drops = DropGlue(program)
         self.has_main = False
         if hir is not None:
             self.copy_types = set(hir.copy_types)
@@ -140,6 +165,7 @@ class CodeGen:
             self.consts = {it.name: getattr(it, "evaluated", 0) for it in program.items
                            if isinstance(it, A.ConstDecl)}
         self.static_py = {}
+        self._globals = set()
 
     def _node_ty(self, node):
         if self.hir is not None:
@@ -163,55 +189,12 @@ class CodeGen:
                         if ev_enum == ename:
                             self.glob_variant_cls[ev_name] = vcls
 
+    @staticmethod
+    def field_name(name):
+        return "f" + name if name.isdigit() else sanitize(name)
+
     def needs_drop(self, t):
-        """Does dropping a value of type `t` run any user destructor?"""
-        t = (t or "").strip()
-        if not t or is_ref(t):
-            return False
-        if t in self._drop_cache:
-            return self._drop_cache[t]
-        self._drop_cache[t] = False
-        res = False
-        if t in self.drop_types or type_head(t)[0] in self.drop_types:
-            res = True
-        elif is_tuple(t):
-            res = any(self.needs_drop(x) for x in tuple_elems(t))
-        else:
-            ap = array_parts(t)
-            if ap is not None:
-                res = self.needs_drop(ap[0])
-            else:
-                head, args = type_head(t)
-                if head == "Vec" and args:
-                    res = self.needs_drop(args[0])
-                elif head == "Box" and args:
-                    res = self.needs_drop(args[0])
-                elif head == "Option" and args:
-                    res = self.needs_drop(args[0])
-                elif head == "Result" and args:
-                    res = any(self.needs_drop(a) for a in args)
-                elif head in self._struct_fields:
-                    fields = self._struct_fields[head]
-                    tps = [tp.name for tp in (self._tparam_map.get(head, []))]
-                    for _fn, ft in fields:
-                        if tps and args and len(tps) == len(args):
-                            ft = subst_type(ft, dict(zip(tps, args))) if 'subst_type' in globals() else ft
-                        if self.needs_drop(ft):
-                            res = True
-                            break
-                elif head in self._enum_fields:
-                    tps = [tp.name for tp in (self._tparam_map.get(head, []))]
-                    for _vn, fts in self._enum_fields[head].items():
-                        for ft in (fts or []):
-                            if tps and args and len(tps) == len(args):
-                                ft = subst_type(ft, dict(zip(tps, args))) if 'subst_type' in globals() else ft
-                            if self.needs_drop(ft):
-                                res = True
-                                break
-                        if res:
-                            break
-        self._drop_cache[t] = res
-        return res
+        return self.drops.needs_drop(t)
 
     def needs_cp(self, t):
         """Does this static type contain a user type that derives `Copy`?"""
@@ -237,7 +220,7 @@ class CodeGen:
         return args is not None and any(self.needs_cp(a) for a in args)
 
     def gen_typed_value(self, e, ty=None):
-        code = self.gen_expr(e)
+        code = self.gen_expr(e) if getattr(e, "coerce_shared", False) else self._raw_expr(e)
         if self.needs_cp(ty or getattr(e, "ty", "")):
             return f"_rp_cp({code})"
         return code
@@ -255,50 +238,66 @@ class CodeGen:
         sp = getattr(node, "span", node)
         if sp is None:
             return repr(self.filename)
-        return repr(f"{self.filename}:{sp.line}:{sp.col}")
+        return repr(f"{getattr(sp, 'file', None) or self.filename}:{sp.line}:{sp.col}")
 
     def push_scope(self):
-        self.scopes.append({})
+        self.scopes.append(_Scope())
 
     def pop_scope(self):
         self.scopes.pop()
 
-    def declare(self, name):
+    def _global(self, preferred):
+        candidate = preferred
+        suffix = 0
+        while candidate in self._globals:
+            suffix += 1
+            candidate = f"{preferred}_{suffix}"
+        self._globals.add(candidate)
+        return candidate
+
+    def declare(self, name, *, shadow=False):
         cur = self.scopes[-1]
-        if name in cur:
+        if name in cur and not shadow:
             return cur[name]
         py = sanitize(name)
-        used = set()
+        used = self._globals.copy()
+        for group in self.drop_scopes:
+            used.update(group)
         for s in self.scopes:
-            used.update(s.values())
+            used.update(s.allocated)
         base_name = py
         n = 1
         while py in used:
             py = f"{base_name}_{n}"
             n += 1
         cur[name] = py
+        cur.allocated.add(py)
         return py
 
-    def lookup(self, name):
+    def lookup(self, name, *, storage=False, display=False):
         for idx in range(len(self.scopes) - 1, -1, -1):
             s = self.scopes[idx]
             if name in s:
                 pyn = s[name]
                 if self._closure_bases and idx < self._closure_bases[-1]:
                     self._closure_caps[-1].add(pyn)
+                if not storage and pyn in s.cells:
+                    pyn += "[0]"
+                if display and s[name] in s.refs:
+                    pyn += "[0]"
                 return pyn
         raise CompileError(
             f"internal codegen error: name `{name}` was not declared (please report, slowly)")
 
     # ---------------------------------------------------------- entrypoint
-    def gen(self):
-        self.lines.append(RUNTIME.strip("\n"))
-        self.lines.append("")
+    def gen(self, *, tests=None, release=False):
+        self.release = release
         for item in self.program.items:
             if isinstance(item, A.FnDecl):
-                self.fn_py[item.name] = sanitize(item.name)
+                self.fn_py[item.name] = self._global(sanitize(item.name))
                 if item.name == "main":
                     self.has_main = True
+                    main_result = item.ret
         for item in self.program.items:
             if isinstance(item, A.ExternCrate):
                 pass
@@ -307,36 +306,109 @@ class CodeGen:
             elif isinstance(item, A.EnumDecl):
                 self.gen_enum(item)
         self._populate_glob_variants()
+        # Associated functions can call methods declared in a later impl.
+        for item in self.program.items:
+            if not isinstance(item, A.ImplBlock) or item.trait_name:
+                continue
+            cls = self.struct_py.get(item.target) or self.enum_py.get(item.target)
+            fields = {self.field_name(f) for f, _ in self.program_fields(item.target)}
+            for method in item.methods:
+                key = (item.target, method.name)
+                name = sanitize(method.name)
+                if method.params and method.params[0].name == "self":
+                    self.method_attr[key] = "_rp_method_" + name if name in fields else name
+                else:
+                    self.assoc_py[key] = self._global(f"{cls}_{name}")
         for item in self.program.items:
             if isinstance(item, A.ImplBlock):
                 if item.trait_name is not None:
                     self.gen_trait_impl(item)
                 else:
                     self.gen_impl(item)
-        self.scopes = [{}]
+        self.scopes = [_Scope()]
         for item in self.program.items:
             if isinstance(item, A.StaticDecl):
                 self.static_py[item.name] = self.declare(item.name)
         for item in self.program.items:
             if isinstance(item, A.StaticDecl):
-                self.emit(f"{self.static_py[item.name]} = {self.gen_typed_value(item.expr, item.ty)}")
+                init = (self._const_literal(item.ty, item.evaluated) if hasattr(item, "evaluated")
+                        else self.gen_typed_value(item.expr, item.ty))
+                self.emit(f"{self.static_py[item.name]} = {init}")
         for item in self.program.items:
             if isinstance(item, A.FnDecl):
                 self.gen_fn(item)
-        if self.has_main:
+        self.drops.emit(self)
+        if tests is not None:
+            from .runtime_source import test_driver_source
+            self.lines.append(test_driver_source().strip("\n"))
+            self.emit("")
+            self.emit('if __name__ == "__main__":')
+            self.emit("    _rp_init_stdio()")
+            self.emit("    raise SystemExit(_rp_run_tests([")
+            for test in tests:
+                name = self.fn_py[test.symbol]
+                self.emit(f"        ({test.name!r}, {name}, {test.ignore!r}, {test.should_panic!r}),")
+            self.emit("    ]))")
+        elif self.has_main:
             self.lines.append("")
             self.lines.append('if __name__ == "__main__":')
-            self.lines.append(f"    {self.fn_py['main']}()")
-        return "\n".join(self.lines) + "\n"
+            self.lines.append("    _rp_init_stdio()")
+            call = self.fn_py["main"] + "()"
+            self.lines.append(f"    _rp_terminate({call})" if main_result != "()" else f"    {call}")
+        body = self._integer_helpers() + "\n".join(self.lines) + "\n"
+        return link_runtime(body, release=release)
+
+    def _integer_helpers(self):
+        """Specialize signed wrapping once per width used by this artifact."""
+        lines = []
+        for bits in sorted(self.signed_widths):
+            sign = 1 << (bits - 1)
+            mask = (1 << bits) - 1
+            lines.extend((
+                f"def _rp_narrow_i{bits}(value):",
+                f"    if {-sign} <= value < {sign}:",
+                "        return value",
+                f"    return ((value + {sign:#x}) & {mask:#x}) - {sign:#x}",
+                "",
+                "",
+            ))
+        return "\n".join(lines)
+
+    def _wrap_expression(self, ty, expr):
+        bits, signed = _INT_SPEC[ty]
+        if signed:
+            self.signed_widths.add(bits)
+            return f"_rp_narrow_i{bits}({expr})"
+        return f"(({expr}) & {(1 << bits) - 1:#x})"
+
+    def _integer_binary(self, op, left, right, ty, loc):
+        # Division and remainder can panic even in a release build.
+        if self.release and op in ("+", "-", "*"):
+            return self._wrap_expression(ty, f"({left}) {op} ({right})")
+        return _int_op_expr(op, left, right, ty, loc)
 
     # ------------------------------------------------------------- classes
+    def _derive_keys(self, item, rank):
+        derives = item.derives or ()
+        if "PartialOrd" in derives:
+            self.emit(f"_rp_rank = {rank}")
+        if "Hash" in derives or "Ord" in derives:
+            # BTreeMap uses a dictionary for storage and Rust order for views.
+            self.emit("__hash__ = _rp_record_hash")
+
     def gen_struct(self, item):
-        cls = self.struct_py[item.name] = sanitize(item.name)
-        fields = [(f, ("f" + f if f.isdigit() else sanitize(f))) for f, _ in item.fields]
+        cls = self.struct_py[item.name] = self._global(sanitize(item.name))
+        fields = [(f, self.field_name(f)) for f, _ in item.fields]
         self.emit(f"class {cls}:")
         self.ind += 1
         if "Copy" in (getattr(item, "derives", []) or []):
             self.emit("_rp_copy = True")
+        labels = None if item.tuple else tuple(f for f, _ in fields)
+        display = getattr(item, "_rp_orig_name", item.name)
+        self.emit(f"_rp_shape = ({display!r}, {labels!r})")
+        self._derive_keys(item, 0)
+        if getattr(item, "reverse_order", False):
+            self.emit("_rp_reverse_order = True")
         if fields:
             slots = ", ".join(f'"{pyf}"' for _, pyf in fields)
             if len(fields) == 1:
@@ -362,7 +434,7 @@ class CodeGen:
                 pieces.append(f"_rp_debug(self.{pyf})")
                 if i < len(fields) - 1:
                     pieces.append(repr(", "))
-            self.emit("return " + repr(item.name + "(") + " + "
+            self.emit("return " + repr(display + "(") + " + "
                       + " + ".join(pieces) + " + " + repr(")"))
         elif fields:
             pieces = []
@@ -371,10 +443,10 @@ class CodeGen:
                 pieces.append(f"_rp_debug(self.{pyf})")
                 if i < len(fields) - 1:
                     pieces.append(repr(", "))
-            self.emit("return " + repr(item.name + " { ") + " + "
+            self.emit("return " + repr(display + " { ") + " + "
                       + " + ".join(pieces) + " + " + repr(" }"))
         else:
-            self.emit(f"return {item.name!r}")
+            self.emit(f"return {display!r}")
         self.ind -= 1
         if "PartialEq" in (getattr(item, "derives", []) or []):
             self.emit("def __eq__(self, other):")
@@ -393,7 +465,7 @@ class CodeGen:
         self.emit("")
 
     def gen_enum(self, item):
-        cls = self.enum_py[item.name] = sanitize(item.name)
+        cls = self.enum_py[item.name] = self._global(sanitize(item.name))
         self.emit(f"class {cls}:")
         self.ind += 1
         if "Copy" in (getattr(item, "derives", []) or []):
@@ -404,13 +476,18 @@ class CodeGen:
         self.emit("return self.__class__.__name__")
         self.ind -= 1
         self.ind -= 1
-        for vname, fts in item.variants:
-            vcls = f"{cls}_{sanitize(vname)}"
+        for rank, (vname, fts) in enumerate(item.variants):
+            vcls = self._global(f"{cls}_{sanitize(vname)}")
             self.variant_cls[(item.name, vname)] = vcls
             n = len(fts) if fts else 0
             self.emit("")
             self.emit(f"class {vcls}({cls}):")
             self.ind += 1
+            self.emit(f"_rp_shape = ({vname!r}, {item.variant_fields.get(vname)!r})")
+            self._derive_keys(item, rank)
+            if not fts:
+                number = rank - 1 if item.name == getattr(self.program, "ordering_type", None) else rank
+                self.emit(f"_rp_discriminant = {number}")
             if n:
                 slots = ", ".join(f'"f{i}"' for i in range(n))
                 if n == 1:
@@ -424,8 +501,16 @@ class CodeGen:
                 self.ind -= 1
                 self.emit("def __repr__(self):")
                 self.ind += 1
-                body = " + \", \" + ".join(f"_rp_debug(self.f{i})" for i in range(n))
-                self.emit(f"return {vname!r} + \"(\" + {body} + \")\"")
+                fields = item.variant_fields.get(vname)
+                if fields is None:
+                    pieces = [f"_rp_debug(self.f{i})" for i in range(n)]
+                    left, right = vname + "(", ")"
+                else:
+                    pieces = [repr(label + ": ") + f" + _rp_debug(self.f{i})"
+                              for i, label in enumerate(fields)]
+                    left, right = vname + " { ", " }"
+                body = ' + ", " + '.join(pieces)
+                self.emit(f"return {left!r} + {body} + {right!r}")
                 self.ind -= 1
             else:
                 self.emit("__slots__ = ()")
@@ -451,20 +536,14 @@ class CodeGen:
 
     def gen_impl(self, item):
         cls = self.struct_py.get(item.target) or self.enum_py.get(item.target) or sanitize(item.target)
-        field_names = {sanitize(f) for f, _ in self.program_fields(item.target)}
         for m in item.methods:
-            has_self = bool(m.params) and m.params[0].name == "self"
-            pyfn = f"{cls}_{sanitize(m.name)}"
-            if has_self:
+            key = (item.target, m.name)
+            if m.params and m.params[0].name == "self":
+                pyfn = self._global(f"{cls}_{sanitize(m.name)}")
                 self.gen_fn(m, name_override=pyfn)
-                attr = sanitize(m.name)
-                if attr in field_names or attr in ("__init__", "__slots__", "__repr__"):
-                    attr = attr + "__method"
-                self.method_attr[(item.target, m.name)] = attr
-                self.emit(f"{cls}.{attr} = {pyfn}")
+                self.emit(f"{cls}.{self.method_attr[key]} = {pyfn}")
             else:
-                self.assoc_py[(item.target, m.name)] = pyfn
-                self.gen_fn(m, name_override=pyfn)
+                self.gen_fn(m, name_override=self.assoc_py[key])
             self.emit("")
 
     def gen_trait_impl(self, item):
@@ -480,13 +559,24 @@ class CodeGen:
             self.emit("")
             return
         for m in item.methods:
-            pyfn = f"{cls}_{sanitize(trait)}_{sanitize(m.name)}"
+            pyfn = self._global(f"{cls}_{sanitize(trait)}_{sanitize(m.name)}")
             self.gen_fn(m, name_override=pyfn)
             attr = trait_attr(trait, m.name)
             self.emit(f"{cls}.{attr} = {pyfn}")
+            if trait in ("Display", "Debug") and m.name == "fmt":
+                hook = f"_rp_format_{trait.lower()}"
+                self.emit(f"{cls}.{hook} = _rp_custom_format({pyfn})")
+                dunder = "__str__" if trait == "Display" else "__repr__"
+                self.emit(f"{cls}.{dunder} = {cls}.{hook}")
+            if trait == "Clone" and m.name == "clone":
+                # Also dispatch handwritten implementations in nested derives.
+                self.emit(f"{cls}.__deepcopy__ = lambda self, memo: self.{attr}()")
             if trait == "Drop" and m.name == "drop":
                 self.emit(f"{cls}._rp_drop_impl = {pyfn}")
             self.emit("")
+            if trait == "IntoIterator" and m.name == "into_iter":
+                self.emit(f"{cls}.__iter__ = lambda self: iter(self.{attr}())")
+                self.emit("")
             if trait == "Iterator" and m.name == "next":
                 bridge = f"_rp_iter_next_{cls}"
                 self.emit(f"def {bridge}(self):")
@@ -509,11 +599,9 @@ class CodeGen:
             for m in decl.methods:
                 if m.name in overridden or m.body is None:
                     continue
-                pyfn = f"{cls}_{sanitize(trait)}_{sanitize(m.name)}"
+                pyfn = self._global(f"{cls}_{sanitize(trait)}_{sanitize(m.name)}")
                 self.gen_fn(m, name_override=pyfn)
                 self.emit(f"{cls}.{trait_attr(trait, m.name)} = {pyfn}")
-                if trait == "Drop" and m.name == "drop":
-                    self.emit(f"{cls}._rp_drop_impl = {pyfn}")
                 self.emit("")
 
     def program_fields(self, target):
@@ -527,8 +615,10 @@ class CodeGen:
         py_name = name_override or self.fn_py.get(fn.name, sanitize(fn.name))
         self.push_scope()
         params_py = []
+        parameters = []
         for p in fn.params:
-            pyn = self.declare(p.name)
+            pyn = self.declare(p.name, shadow=p.name == "_")
+            parameters.append((p, pyn))
             t = None if pyn == "self" else py_type(p.ty)
             if t and t != "None":
                 params_py.append(f"{pyn}: {t}")
@@ -539,103 +629,80 @@ class CodeGen:
         self.emit(f"def {py_name}({', '.join(params_py)}){ret_ann}:")
         self.ind += 1
         self.ret_stack.append(fn.ret)
-        self.gen_block(fn.body, "return")
+        for p, name in parameters:
+            if _boxed_ref(p.ty):
+                self.scopes[-1].refs.add(name)
+            if self._uses_cell(p, p.ty):
+                self.scopes[-1].cells.add(name)
+                self.emit(f"{name} = [{name}]")
+        self_ty = getattr(fn.body, "self_type", None)
+        subst = {"Self": self_ty} if self_ty else {}
+        params = [(name + "[0]" if name in self.scopes[-1].cells else name, subst_type(p.ty, subst))
+                  for p, name in parameters]
+        self.gen_block(fn.body, "return", owners=params)
         self.ret_stack.pop()
         self.ind -= 1
         self.pop_scope()
         self.emit("")
 
-    def _emit_drops_from(self, depth0, exclude=()):
-        for sc in reversed(self.drop_scopes[depth0:]):
-            for p in reversed(sc):
-                if p not in exclude:
-                    self.emit(f"_rp_drop({p})")
+    def _register_local(self, storage, ty):
+        if self.needs_drop(ty):
+            self.drop_scopes[-1][storage] = ty
 
-    def _emit_all_drops(self, exclude=()):
-        self._emit_drops_from(0, exclude)
+    def _finish_scope(self, start, owners):
+        """Protect just the blocks which own destructible values.
 
-    def _exclude_moved_return(self, expr):
-        """If a returned expression moves a local out, don't drop it."""
-        if isinstance(expr, A.Ident):
-            try:
-                return {self.lookup(expr.name)}
-            except CompileError:
-                return set()
-        return set()
-
-    def gen_block(self, block, tail_mode="void"):
-        self.push_scope()
-        self.drop_scopes.append([])
-        start = len(self.lines)
-        terminated = False
-        try:
-            for s in block.stmts:
-                self.gen_stmt(s)
-            if block.tail is not None:
-                if tail_mode == "return":
-                    terminated = self.gen_tail_return(block.tail)
-                else:
-                    self.gen_expr_stmt(block.tail)
-                    terminated = isinstance(block.tail, (A.Break, A.Continue, A.Return))
-            if not terminated:
-                self._emit_drops_from(len(self.drop_scopes) - 1)
+        A moved or not-yet-initialized slot is None. Python finally takes care
+        of every exit, including ?, unwinding a panic and leaving a loop.
+        Parameters and pattern bindings already exist when the body starts.
+        """
+        locals_ = self.drop_scopes[-1]
+        owned = [(name, ty) for name, ty in owners if self.needs_drop(ty)]
+        if not locals_ and not owned:
             if len(self.lines) == start:
                 self.emit("pass")
+            return
+        body = self.lines[start:]
+        del self.lines[start:]
+        for place in locals_:
+            if place.endswith("[0]"):
+                self.emit(f"{place[:-3]} = [None]")
+            else:
+                self.emit(f"{place} = None")
+        self.emit("try:")
+        self.lines.extend("    " + line if line else "" for line in body)
+        if not body:
+            self.emit("    pass")
+        self.emit("finally:")
+        self.ind += 1
+        for place, ty in reversed(owned + list(locals_.items())):
+            self.emit(self.drops.call(ty, place))
+        self.ind -= 1
+
+    def gen_block(self, block, tail_mode="void", *, target=None, owners=()):
+        self.push_scope()
+        self.drop_scopes.append({})
+        start = len(self.lines)
+        try:
+            for stmt in block.stmts:
+                self.gen_stmt(stmt)
+            expr = block.tail
+            if isinstance(expr, (A.Break, A.Continue, A.Return)):
+                self.gen_stmt(expr)
+            elif expr is not None:
+                if target is not None:
+                    self.emit(f"{target} = {self.gen_typed_value(expr)}")
+                elif tail_mode == "return" and self.ret_stack[-1] != "()":
+                    self.emit(f"return {self.gen_typed_value(expr)}")
+                else:
+                    self.gen_expr_stmt(expr)
+            self._finish_scope(start, owners)
         finally:
             self.drop_scopes.pop()
             self.pop_scope()
 
     def gen_block_into(self, block, target):
-        """Emit a block whose tail expression is assigned to `target`."""
-        self.push_scope()
-        self.drop_scopes.append([])
-        start = len(self.lines)
-        terminated = False
-        try:
-            for s in block.stmts:
-                self.gen_stmt(s)
-            if block.tail is not None:
-                if target is None:
-                    self.gen_expr_stmt(block.tail)
-                    terminated = isinstance(block.tail, (A.Break, A.Continue, A.Return))
-                elif isinstance(block.tail, (A.Break, A.Continue, A.Return)):
-                    self.gen_stmt(block.tail)
-                    terminated = True
-                else:
-                    val = self.gen_expr(block.tail)
-                    if self.needs_cp(getattr(block.tail, "ty", "")):
-                        val = f"_rp_cp({val})"
-                    tmp = self.fresh("blk")
-                    self.emit(f"{tmp} = {val}")
-                    self._emit_drops_from(len(self.drop_scopes) - 1)
-                    self.emit(f"{target} = {tmp}")
-                    terminated = True
-            if not terminated:
-                self._emit_drops_from(len(self.drop_scopes) - 1)
-            if len(self.lines) == start:
-                self.emit("pass")
-        finally:
-            self.drop_scopes.pop()
-            self.pop_scope()
-
-    def gen_tail_return(self, expr):
-        ret = self.ret_stack[-1]
-        if isinstance(expr, (A.Break, A.Continue, A.Return)):
-            self.gen_stmt(expr)
-            return True
-        if ret == "()":
-            self.gen_expr_stmt(expr)
-            return False
-        val = self.gen_typed_value(expr)
-        exclude = self._exclude_moved_return(expr)
-        if self.drop_scopes:
-            tmp = self.fresh("ret")
-            self.emit(f"{tmp} = {val}")
-            self._emit_all_drops(exclude)
-            self.emit(f"return {tmp}")
-        else:
-            self.emit(f"return {val}")
-        return True
+        self.gen_block(block, target=target)
 
     # ---------------------------------------------------------- statements
     def gen_stmt(self, s):
@@ -644,84 +711,76 @@ class CodeGen:
         elif isinstance(s, A.ExprStmt):
             self.gen_expr_stmt(s.expr)
         elif isinstance(s, A.Return):
-            if s.expr is None:
-                self._emit_all_drops()
-                self.emit("return")
-            else:
-                val = self.gen_typed_value(s.expr)
-                exclude = self._exclude_moved_return(s.expr)
-                if self.drop_scopes:
-                    tmp = self.fresh("ret")
-                    self.emit(f"{tmp} = {val}")
-                    self._emit_all_drops(exclude)
-                    self.emit(f"return {tmp}")
-                else:
-                    self.emit(f"return {val}")
+            self.emit("return" if s.expr is None else f"return {self.gen_typed_value(s.expr)}")
         elif isinstance(s, A.While):
             self.gen_while(s)
         elif isinstance(s, A.WhileLet):
             self.gen_while_let(s)
         elif isinstance(s, A.Loop):
-            self.emit("while True:")
-            self.ind += 1
-            self.loop_depths.append(len(self.drop_scopes))
-            self.gen_block(s.body, "void")
-            self.loop_depths.pop()
-            self.ind -= 1
+            self.gen_loop(s)
         elif isinstance(s, A.For):
             self.gen_for(s)
-        elif isinstance(s, A.Break):
-            if self.loop_depths:
-                self._emit_drops_from(self.loop_depths[-1])
-            self.emit("break")
-        elif isinstance(s, A.Continue):
-            if self.loop_depths:
-                self._emit_drops_from(self.loop_depths[-1])
-            self.emit("continue")
+        elif isinstance(s, (A.Break, A.Continue)):
+            target = self.loop_targets[-1]
+            if isinstance(s, A.Break) and s.value is not None:
+                value = self.gen_typed_value(s.value)
+                self.emit(f"{target} = {value}" if target else value)
+            self.emit("break" if isinstance(s, A.Break) else "continue")
         elif isinstance(s, A.UnsafeStmt):
             self.gen_block(s.body, "void")
         else:
             raise CompileError(f"internal codegen error: unhandled statement {type(s).__name__}")
 
     def gen_let(self, s):
-        val = self.gen_typed_value(s.value, s.ty)
+        if getattr(s, "place_only", False):
+            return
+        if s.value is None:
+            if s.name != "_":
+                pyn = self.declare(s.name, shadow=True)
+                ty = getattr(s, "inferred_ty", s.ty) or ""
+                cell = self._uses_cell(s, ty)
+                if cell:
+                    self.scopes[-1].cells.add(pyn)
+                    self.emit(f"{pyn} = [None]")
+                if _boxed_ref(ty):
+                    self.scopes[-1].refs.add(pyn)
+                self._register_local(self.lookup(s.name), ty)
+            return
         if s.pat is not None:
-            if s.pat.items is None:
-                if s.pat.name == "_":
-                    self.emit(val)
-                    return
-                pyn = self.declare(s.pat.name)
-                self.emit(f"{pyn} = {val}")
-                return
-            if not s.pat.items:
-                self.emit(val)
-                return
-            names = []
-            for item in s.pat.items:
-                if item.items is not None:
-                    raise CompileError("internal codegen error: nested let pattern", span=item.span)
-                if item.name == "_":
-                    names.append(self.fresh("discard"))
-                else:
-                    names.append(self.declare(item.name))
-            self.emit(f"{', '.join(names)} = {val}")
+            with self._pattern_source(s.value, binding=True) as (tmp, ref):
+                test, binds = self.gen_pattern(s.pat, tmp, ref)
+                if s.else_block is not None:
+                    self.emit(f"if not ({test}):")
+                    self.ind += 1
+                    self.gen_block(s.else_block)
+                    self.ind -= 1
+                self._bind_pattern(binds)
+                for storage, ty in self._commit_pattern(binds):
+                    self._register_local(storage, ty)
             return
+        val = self.gen_typed_value(s.value, s.ty)
         if s.name == "_":
-            self.emit(val)
+            self._discard_value(s.value, val)
             return
-        pyn = self.declare(s.name)
-        self.emit(f"{pyn} = {val}")
-        vty = getattr(s, "ty", None) or getattr(s.value, "ty", "")
-        if self.needs_drop(vty):
-            if self.drop_scopes:
-                self.drop_scopes[-1].append(pyn)
-            if isinstance(s.value, A.Ident) and self.needs_drop(getattr(s.value, "ty", "")):
-                try:
-                    src = self.lookup(s.value.name)
-                except CompileError:
-                    src = None
-                if src and src != pyn:
-                    self.emit(f"{src} = None")
+        pyn = self.declare(s.name, shadow=True)
+        vty = getattr(s, "inferred_ty", None) or s.ty or getattr(s.value, "ty", "")
+        if _boxed_ref(vty):
+            self.scopes[-1].refs.add(pyn)
+        if self._uses_cell(s, vty):
+            self.scopes[-1].cells.add(pyn)
+            self.emit(f"{pyn} = [{val}]")
+            pyn = self.lookup(s.name)
+        else:
+            self.emit(f"{pyn} = {val}")
+        self._register_local(pyn, vty)
+
+    def gen_loop(self, s, target=None):
+        self.emit("while True:")
+        self.ind += 1
+        self.loop_targets.append(target)
+        self.gen_block(s.body, "void")
+        self.loop_targets.pop()
+        self.ind -= 1
 
     def gen_while(self, s):
         self.emit("while True:")
@@ -731,104 +790,125 @@ class CodeGen:
         self.ind += 1
         self.emit("break")
         self.ind -= 1
-        self.loop_depths.append(len(self.drop_scopes))
+        self.loop_targets.append(None)
         self.gen_block(s.body, "void")
-        self.loop_depths.pop()
+        self.loop_targets.pop()
         self.ind -= 1
 
     def gen_while_let(self, s):
         self.push_scope()
         self.emit("while True:")
         self.ind += 1
-        tmp = self.fresh("wl")
-        val = self.gen_expr(s.value)
-        self.emit(f"{tmp} = {val}")
-        cond, binds = self.gen_pattern(s.pattern, tmp)
-        self.emit(f"if not ({cond}):")
-        self.ind += 1
-        self.emit("break")
-        self.ind -= 1
-        for name, acc, bty in binds:
-            pyn = self.declare(name)
-            self.emit(f"{pyn} = {self._bind_rhs(acc, bty)}")
-        self.gen_block(s.body, "void")
+        with self._pattern_source(s.value) as (tmp, ref):
+            cond, binds = self.gen_pattern(s.pattern, tmp, ref)
+            self.emit(f"if not ({cond}):")
+            self.emit("    break")
+            self._bind_pattern(binds)
+            self.loop_targets.append(None)
+            self.gen_block(s.body, owners=self._commit_pattern(binds))
+            self.loop_targets.pop()
         self.ind -= 1
         self.pop_scope()
 
-    def gen_expr_stmt(self, e):
-        if isinstance(e, A.Assign) and getattr(e, "op", None):
-            if isinstance(e.place, A.Unary) and e.place.op == "*":
-                if isinstance(e.place.expr, A.Ident):
-                    ref = self.lookup(e.place.expr.name)
-                else:
-                    ref = self.fresh("ref")
-                    self.emit(f"{ref} = {self.gen_expr(e.place.expr)}")
-                old = f"{ref}[0]"
-                rhs = self.gen_expr(e.value)
-                lt = base(getattr(e.place, "ty", ""))
-                if lt in _INT_SPEC:
-                    val = _int_op_expr(e.op, old, rhs, lt, self.loc(e))
-                elif lt in _FLOAT_PRIMS and e.op in ("/", "%"):
-                    helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
-                    val = f"{helper}({old}, {rhs})"
-                else:
-                    val = f"({old} {e.op} {rhs})"
-                self.emit(f"{ref}[0] = {val}")
+    def save_value(self, code, stem="value"):
+        tmp = self.fresh(stem)
+        self.emit(f"{tmp} = {code}")
+        return tmp
+
+    def _ordered(self, nodes, *, transfer=False, first=None):
+        """Evaluate operands left to right, including statement-valued ones.
+
+        Python evaluates inline arguments in order, but a later Rust block or
+        `?` can require statements before the call. Materialize earlier values
+        just before such a prelude. Simple expressions stay inline.
+        """
+        lower = self.gen_typed_value if transfer else self.gen_expr
+        values = []
+        saved = 0
+        for i, node in enumerate(nodes):
+            start = len(self.lines)
+            emit = first if i == 0 and first is not None else lower
+            value = emit(node) if node is not None else "None"
+            if len(self.lines) > start and saved < i:
+                prelude = self.lines[start:]
+                del self.lines[start:]
+                for j in range(saved, i):
+                    prior = nodes[j]
+                    if prior is None or isinstance(prior, (A.IntLit, A.FloatLit, A.BoolLit, A.StrLit)):
+                        continue
+                    ty = getattr(prior, "ty", "")
+                    moves = transfer and (j != 0 or first is None)
+                    if moves and self.needs_drop(ty) and self.drop_scopes:
+                        # A later operand may return early before the call
+                        # takes ownership. Until then this slot owns the value.
+                        slot = self.save_value(f"[{values[j]}]", "arg")
+                        self._register_local(f"{slot}[0]", ty)
+                        values[j] = f"_rp_mem_replace({slot}, None)"
+                    else:
+                        values[j] = self.save_value(values[j], "arg")
+                self.lines.extend(prelude)
+                saved = i
+            values.append(value)
+        return values
+
+    def gen_assignment(self, e):
+        # Rust evaluates the RHS first for plain assignment and primitive
+        # compound operators. The place (including its index) is evaluated once.
+        place = e.place
+        ty = base(getattr(place, "ty", ""))
+        rhs = self.gen_typed_value(e.value)
+        if not isinstance(place, A.Ident) or self.needs_drop(ty):
+            rhs = self.save_value(rhs, "rhs")
+        if isinstance(place, A.Ident):
+            target = self.lookup(place.name)
+        elif isinstance(place, A.Unary) and place.op == "*":
+            if not _boxed_ref(getattr(place.expr, "ty", "")):
+                dest = self.gen_expr(place.expr)
+                self.emit(f"_rp_assign_referent({dest}, {rhs})")
                 return
-            old = self.gen_expr(e.place)
-            rhs = self.gen_expr(e.value)
-            lt = base(getattr(e.place, "ty", ""))
-            if lt in _INT_SPEC:
-                val = _int_op_expr(e.op, old, rhs, lt, self.loc(e))
-            elif lt in _FLOAT_PRIMS and e.op in ("/", "%"):
+            ref = self._raw_expr(place.expr)
+            if not isinstance(place.expr, A.Ident):
+                ref = self.save_value(ref, "ref")
+            target = f"{ref}[0]"
+        else:
+            ref = self.save_value(self._place_ref(place), "ref")
+            target = f"{ref}[0]"
+        if e.op is not None:
+            if ty in _INT_SPEC:
+                rhs = self._integer_binary(e.op, target, rhs, ty, self.loc(e))
+            elif ty in _FLOAT_PRIMS and e.op in ("/", "%"):
                 helper = "_rp_fdiv" if e.op == "/" else "_rp_fmod"
-                val = f"{helper}({old}, {rhs})"
+                rhs = f"{helper}({target}, {rhs})"
             else:
-                val = f"({old} {e.op} {rhs})"
-            if isinstance(e.place, A.Index):
-                recv = self.gen_expr(e.place.recv)
-                idx = self.gen_expr(e.place.index)
-                self.emit(f"_rp_set_index({recv}, {idx}, {val}, {self.loc(e.place)})")
-            else:
-                self.emit(f"{self.gen_place(e.place)} = {val}")
-            return
+                rhs = f"({target} {e.op} {rhs})"
+            if ty == "f32":
+                rhs = f"_rp_f32({rhs})"
+        elif self.needs_drop(getattr(place, "ty", "")):
+            self.emit(self.drops.call(place.ty, target))
+        self.emit(f"{target} = {rhs}")
+
+    def gen_expr_stmt(self, e):
         if isinstance(e, A.Assign):
-            val = self.gen_typed_value(e.value)
-            if isinstance(e.place, A.Unary) and e.place.op == "*":
-                if isinstance(e.place.expr, A.Ident):
-                    inner = e.place.expr
-                    ity = getattr(inner, "ty", "")
-                    if _is_mut_mut_ref(ity) or is_scalar_mut_ref(ity):
-                        self.emit(f"{self.lookup(inner.name)}[0] = {val}")
-                        return
-                    raise CompileError(
-                        "assignment through `&mut` is only supported through a `&mut &mut T` in this compiler",
-                        span=e.span)
-                ref = self.gen_expr(e.place.expr)
-                self.emit(f"{ref}[0] = {val}")
-                return
-            if isinstance(e.place, A.Index):
-                recv = self.gen_expr(e.place.recv)
-                idx = self.gen_expr(e.place.index)
-                self.emit(f"_rp_set_index({recv}, {idx}, {val}, {self.loc(e.place)})")
-            else:
-                place = self.gen_place(e.place)
-                self.emit(f"{place} = {val}")
+            self.gen_assignment(e)
         elif isinstance(e, (A.IfExpr, A.IfLetExpr)):
             self.gen_if_into(e, None)
         elif isinstance(e, A.MatchExpr):
             self.gen_match(e, None)
         elif isinstance(e, A.BlockExpr):
             self.gen_block(e.block, "void")
-        elif isinstance(e, (A.Return, A.Break, A.Continue)):
+        elif isinstance(e, (A.Loop, A.Return, A.Break, A.Continue)):
             self.gen_stmt(e)
-        elif (isinstance(e, A.MethodCall) and getattr(e, "call_kind", None) != "method"
-              and (e.name == "push_str" or getattr(e, "call_kind", None) == "str_push")):
-            self.gen_push_str_stmt(e)
         else:
             text = self.gen_expr(e)
             if text:
-                self.emit(text)
+                self._discard_value(e, text)
+
+    def _discard_value(self, expr, text):
+        ty = getattr(expr, "ty", "")
+        is_place = isinstance(expr, (A.Ident, A.Field, A.Index))
+        if self.needs_drop(ty) and (not is_place or getattr(expr, "moved_out", False)):
+            text = self.drops.call(ty, text)
+        self.emit(text)
 
     def _is_struct_ty(self, ty):
         ty = base(ty)
@@ -850,20 +930,11 @@ class CodeGen:
             return f"{self.gen_expr(place.recv)}[{self.gen_expr(place.index)}]"
         raise CompileError("invalid assignment target", span=getattr(place, "span", None))
 
-    def gen_push_str_stmt(self, e):
-        target = self.gen_place(e.recv)
-        arg = self.gen_expr(e.args[0])
-        if isinstance(e.recv, A.Ident):
-            self.emit(f"{target} += {arg}")
-        else:
-            self.emit(f"{target} = {target} + {arg}")
-
     def gen_for(self, s):
         self.push_scope()
         it = s.iter
         if isinstance(it, A.Range):
-            a = self.gen_expr(it.start)
-            b = self.gen_expr(it.end)
+            a, b = self._ordered([it.start, it.end])
             if it.inclusive:
                 rng = f"range({a}, ({b}) + 1)"
             else:
@@ -873,45 +944,52 @@ class CodeGen:
             raw_it = it.expr if isinstance(it, A.Unary) and it.op in ("&", "&mut") else it
             it_ty = getattr(it, "ty", None) or getattr(raw_it, "ty", "")
             it_head = type_head(base(it_ty))[0]
-            if it_head == "BTreeMap":
-                rng = f"_rp_map_iter({rng}, sorted_keys=True)"
-            elif it_head == "HashMap":
-                rng = f"_rp_map_iter({rng}, sorted_keys=False)"
+            if it_head in ("BTreeMap", "HashMap"):
+                value = type_head(base(it_ty))[1][1]
+                boxed = is_mut_ref(it_ty) and _boxed_ref("&mut " + value)
+                rng = f"_rp_map_iter({rng}, sorted_keys={it_head == 'BTreeMap'}, boxed={boxed})"
             elif it_head == "HashSet":
                 rng = f"_rp_iter({rng})"
-        if s.pat is None and is_scalar_mut_ref(getattr(s, "elem_ty", "")) and not isinstance(it, A.Range):
-            seq = self.fresh("seq")
-            idx = self.fresh("idx")
-            target = self.declare(s.var)
-            self.emit(f"{seq} = {rng}")
-            self.emit(f"for {idx} in range(len({seq})):")
-            self.ind += 1
-            self.emit(f"{target} = [{seq}[{idx}]]")
+            elif it_head in ("Option", "Result"):
+                if _boxed_ref(s.elem_ty):
+                    rng = f"_rp_value_view({rng}, True, False)"
+                rng = f"_rp_into_iter({rng})"
+            elif _boxed_ref(s.elem_ty) and it_head != "Iter":
+                rng = f"_rp_iter_mut({rng})"
+        elem_ty = getattr(s, "elem_ty", "")
+        source = it.recv if isinstance(it, A.MethodCall) and it.name == "into_iter" else it
+        source_ty = getattr(source, "ty", "")
+        # A by-value array or Vec iterator owns its unvisited tail. Never
+        # drain a lazy adapter: doing so could run user code after a break.
+        cleanup = self.needs_drop(elem_ty) and (
+            array_parts(source_ty) is not None or type_head(source_ty)[0] == "Vec")
+        if cleanup:
+            rng = self.save_value(f"iter({rng})", "iter")
             self.emit("try:")
             self.ind += 1
-            self.loop_depths.append(len(self.drop_scopes))
-            self.gen_block(s.body, "void")
-            self.loop_depths.pop()
-            self.ind -= 1
-            self.emit("finally:")
-            self.ind += 1
-            self.emit(f"{seq}[{idx}] = {target}[0]")
-            self.ind -= 1
-            self.ind -= 1
-            self.pop_scope()
-            return
-        if s.pat is not None:
-            target = self.py_target(s.pat, declare=True)
-        else:
-            target = self.declare(s.var)
+        target = self.fresh("item") if s.pat is not None else self.declare(s.var)
         self.emit(f"for {target} in {rng}:")
         self.ind += 1
-        if s.pat is None and self.needs_cp(getattr(s, "elem_ty", "")):
-            self.emit(f"{target} = _rp_cp({target})")
-        self.loop_depths.append(len(self.drop_scopes))
-        self.gen_block(s.body, "void")
-        self.loop_depths.pop()
+        if s.pat is None:
+            if self.needs_cp(elem_ty):
+                self.emit(f"{target} = _rp_cp({target})")
+            if _boxed_ref(elem_ty):
+                self.scopes[-1].refs.add(target)
+            owners = [(target, elem_ty)]
+        else:
+            _, binds = self.gen_pattern(s.pat, target)
+            self._bind_pattern(binds)
+            owners = self._commit_pattern(binds)
+        self.loop_targets.append(None)
+        self.gen_block(s.body, owners=owners)
+        self.loop_targets.pop()
         self.ind -= 1
+        if cleanup:
+            self.ind -= 1
+            self.emit("finally:")
+            remaining = self.fresh("remaining")
+            self.emit(f"    for {remaining} in {rng}:")
+            self.emit("        " + self.drops.call(elem_ty, remaining))
         self.pop_scope()
 
     def py_target(self, pat, declare=False):
@@ -936,32 +1014,23 @@ class CodeGen:
         """Lower `if` / `if let`. With target=None the branches are statements;
         with a target, each branch's tail expression is assigned to it."""
         if isinstance(e, A.IfLetExpr):
-            tmp = self.fresh("iflet")
-            val = self.gen_expr(e.value)
-            self.emit(f"{tmp} = {val}")
-            cond, binds = self.gen_pattern(e.pattern, tmp)
-            self.emit(f"if {cond}:")
-            self.ind += 1
-            self.push_scope()
-            for name, acc, bty in binds:
-                pyn = self.declare(name)
-                self.emit(f"{pyn} = {self._bind_rhs(acc, bty)}")
-            self._gen_branch(e.then, target)
-            self.pop_scope()
-            self.ind -= 1
+            with self._pattern_source(e.value) as (tmp, ref):
+                cond, binds = self.gen_pattern(e.pattern, tmp, ref)
+                self.emit(f"if {cond}:")
+                self.ind += 1
+                self.push_scope()
+                self._bind_pattern(binds)
+                self.gen_block(e.then, target=target, owners=self._commit_pattern(binds))
+                self.pop_scope()
+                self.ind -= 1
+                self._gen_else_into(e.els, target)
         else:
             cond = self.gen_expr(e.cond)
             self.emit(f"if {cond}:")
             self.ind += 1
-            self._gen_branch(e.then, target)
+            self.gen_block(e.then, target=target)
             self.ind -= 1
-        self._gen_else_into(e.els, target)
-
-    def _gen_branch(self, block, target):
-        if target is None:
-            self.gen_block(block, "void")
-        else:
-            self.gen_block_into(block, target)
+            self._gen_else_into(e.els, target)
 
     def _gen_else_into(self, els, target):
         if els is None:
@@ -972,89 +1041,138 @@ class CodeGen:
                 and isinstance(els.tail, (A.IfExpr, A.IfLetExpr))):
             self.gen_if_into(els.tail, target)
         else:
-            self._gen_branch(els, target)
+            self.gen_block(els, target=target)
         self.ind -= 1
 
     # --------------------------------------------------------------- match
     def gen_match(self, e, target=None):
-        tmp = self.fresh("m")
-        val = self.gen_expr(e.scrut)
-        self.emit(f"{tmp} = {val}")
-        first = True
-        for arm in e.arms:
-            cond, binds = self.gen_pattern(arm.pattern, tmp)
-            if arm.guard is not None:
-                # guard sees the bindings as inline accessor expressions, so it
-                # can live in the same `if cond and guard:` as the pattern
-                self.push_scope()
-                try:
-                    for name, acc, _bty in binds:
-                        self.scopes[-1][name] = acc
-                    g = self.gen_expr(arm.guard)
-                finally:
-                    self.pop_scope()
-                cond = f"({cond}) and ({g})"
-            kw = "if" if first else "elif"
-            first = False
-            self.emit(f"{kw} {cond}:")
+        with self._pattern_source(e.scrut) as (tmp, ref):
+            matched = self.fresh("matched")
+            self.emit(f"{matched} = False")
+            for arm in e.arms:
+                patterns = arm.pattern.alts if isinstance(arm.pattern, A.PatOr) else [arm.pattern]
+                for pattern in patterns:
+                    cond, binds = self.gen_pattern(pattern, tmp, ref)
+                    self.emit(f"if not {matched} and ({cond}):")
+                    self.ind += 1
+                    self.push_scope()
+                    try:
+                        self._bind_pattern(binds)
+                        if arm.guard is not None:
+                            guard = self.gen_expr(arm.guard)
+                            self.emit(f"if {guard}:")
+                            self.ind += 1
+                        self.emit(f"{matched} = True")
+                        owners = self._commit_pattern(binds)
+                        self.gen_block(arm.body, target=target, owners=owners)
+                        if arm.guard is not None:
+                            self.ind -= 1
+                    finally:
+                        self.pop_scope()
+                        self.ind -= 1
+
+    def _uses_cell(self, node, ty):
+        return (getattr(node, "address_taken", False)
+                or (getattr(node, "pattern_source", False) and self.needs_drop(ty)))
+
+    @contextmanager
+    def _pattern_source(self, expr, *, binding=False):
+        """Evaluate once. Temporary scrutinees own all unmatched fields."""
+        ty = getattr(expr, "ty", "")
+        owned = self.needs_drop(ty)
+        ref = ""
+        temporary = owned and place_of(expr) is None
+        if _boxed_ref(ty):
+            ref = self.save_value(self._raw_expr(expr), "ref")
+        elif temporary:
+            ref = self.save_value(f"[{self.gen_expr(expr)}]", "scrutinee")
+            if binding and getattr(expr, "pattern_borrow", False):
+                self._register_local(f"{ref}[0]", ty)
+                temporary = False
+        elif owned or getattr(expr, "pattern_address", False):
+            ref = self.save_value(self._place_ref(expr), "ref")
+        tmp = self.save_value(f"{ref}[0]" if ref else self.gen_expr(expr), "match")
+        if temporary:
+            self.emit("try:")
             self.ind += 1
-            self.push_scope()
-            start = len(self.lines)
-            try:
-                for name, acc, bty in binds:
-                    pyn = self.declare(name)
-                    self.emit(f"{pyn} = {self._bind_rhs(acc, bty)}")
-                for st in arm.body.stmts:
-                    self.gen_stmt(st)
-                if arm.body.tail is not None:
-                    if isinstance(arm.body.tail, (A.Break, A.Continue, A.Return)):
-                        self.gen_stmt(arm.body.tail)
-                    elif target is not None:
-                        v = self.gen_expr(arm.body.tail)
-                        self.emit(f"{target} = {v}")
-                    else:
-                        self.gen_expr_stmt(arm.body.tail)
-                if len(self.lines) == start:
-                    self.emit("pass")
-            finally:
-                self.pop_scope()
+        yield tmp, ref
+        if temporary:
             self.ind -= 1
+            self.emit("finally:")
+            self.emit("    " + self.drops.call(ty, f"{ref}[0]"))
+
+    def _bind_pattern(self, binds):
+        for b in binds:
+            name = self.declare(b.node.name, shadow=True)
+            value = self._bind_rhs(b.value, b.ty)
+            if _boxed_ref(b.ty):
+                self.scopes[-1].refs.add(name)
+                value = b.source or value
+            if self._uses_cell(b.node, b.ty):
+                self.scopes[-1].cells.add(name)
+                value = f"[{value}]"
+            self.emit(f"{name} = {value}")
+            b.storage = self.lookup(b.node.name)
+
+    def _commit_pattern(self, binds):
+        """Transfer ownership only after the guard succeeds."""
+        owners = []
+        for b in binds:
+            if self.needs_drop(b.ty):
+                if b.source:
+                    self.emit(f"{b.source}[0] = None")
+                owners.append((b.storage, b.ty))
+        return owners
 
     def _bind_rhs(self, acc, bty):
         if is_ref(bty or ""):
             return acc
         return f"_rp_cp({acc})" if self.needs_cp(bty) else acc
 
-    def gen_pattern(self, pat, tmp):
-        """Return (python_condition, [(name, accessor_expression, type), ...])."""
+    def _child_pattern(self, pat, value, source):
+        # Matching Some(&mut T) binds the pointer stored in the payload.
+        # Matching &mut Some(T) binds the address of the payload slot.
+        if _boxed_ref(getattr(pat, "matched_ty", "")):
+            return self.gen_pattern(pat, f"{value}[0]", value)
+        return self.gen_pattern(pat, value, source)
+
+    def gen_pattern(self, pat, tmp, ref=""):
+        """Return a condition and bindings with their original storage."""
         if isinstance(pat, A.PatRef):
-            return self.gen_pattern(pat.sub, tmp)
+            return self.gen_pattern(pat.sub, tmp, ref)
         if isinstance(pat, A.PatWild):
             return "True", []
         if isinstance(pat, A.PatIdent):
+            if getattr(pat, "unit_constructor", False):
+                return f"isinstance({tmp}, {self.struct_py[pat.name]})", []
             subpat = getattr(pat, "subpat", None)
             if subpat is not None:
-                cond, binds = self.gen_pattern(subpat, tmp)
-                return cond, [(pat.name, tmp, getattr(pat, "bound_ty", ""))] + binds
-            return "True", [(pat.name, tmp, getattr(pat, "bound_ty", ""))]
+                cond, binds = self.gen_pattern(subpat, tmp, ref)
+                return cond, [_Binding(pat, tmp, ref)] + binds
+            return "True", [_Binding(pat, tmp, ref)]
         if isinstance(pat, A.PatAt):
-            cond, binds = self.gen_pattern(pat.sub, tmp)
-            return cond, [(pat.name, tmp, getattr(pat, "bound_ty", ""))] + binds
+            cond, binds = self.gen_pattern(pat.sub, tmp, ref)
+            return cond, [_Binding(pat, tmp, ref)] + binds
         if isinstance(pat, A.PatTuple):
             conds, binds = [], []
             for i, sub in enumerate(pat.items):
-                c, b = self.gen_pattern(sub, f"{tmp}[{i}]")
+                child_ref = f"_RpTupleRef({ref}, {i})" if ref else ""
+                c, b = self._child_pattern(sub, f"{tmp}[{i}]", child_ref)
                 conds.append(c)
                 binds.extend(b)
             return (" and ".join(conds) if conds else "True"), binds
         if isinstance(pat, A.PatOr):
-            conds, binds = [], None
-            for alt in pat.alts:
-                c, b = self.gen_pattern(alt, tmp)
-                conds.append(f"({c})")
-                if binds is None:
-                    binds = b
-            return " or ".join(conds), binds
+            choices = [self.gen_pattern(alt, tmp, ref) for alt in pat.alts]
+            cond = "(" + " or ".join(f"({c})" for c, _ in choices) + ")"
+            binds = choices[-1][1]
+            for binding in binds:
+                for test, alternatives in reversed(choices[:-1]):
+                    alt = next(b for b in alternatives if b.node.name == binding.node.name)
+                    if alt.value != binding.value:
+                        binding.value = f"({alt.value} if {test} else {binding.value})"
+                    if alt.source and binding.source and alt.source != binding.source:
+                        binding.source = f"({alt.source} if {test} else {binding.source})"
+            return cond, binds
         if isinstance(pat, A.PatLit):
             return f"({tmp} == {self._lit(pat)})", []
         if isinstance(pat, A.PatPath):
@@ -1069,12 +1187,15 @@ class CodeGen:
             elif parts == ["Err"]:
                 cls, slots = "_RpErr", ["value"]
             else:
-                cls = self.variant_cls[(parts[0], parts[1])]
-                slots = [f"f{i}" for i in range(len(subs))]
+                cls = (self.struct_py[parts[0]] if len(parts) == 1
+                       else self.variant_cls[(parts[0], parts[1])])
+                slots = ([self.field_name(x) for x in pat.field_slots]
+                         if pat.field_names is not None else [f"f{i}" for i in range(len(subs))])
             conds = [f"isinstance({tmp}, {cls})"]
             binds = []
             for sub, slot in zip(subs, slots):
-                c, b = self.gen_pattern(sub, f"{tmp}.{slot}")
+                child_ref = f"_RpAttrRef({tmp}, {slot!r})"
+                c, b = self._child_pattern(sub, f"{tmp}.{slot}", child_ref)
                 if c != "True":
                     conds.append(c)
                 binds.extend(b)
@@ -1091,10 +1212,61 @@ class CodeGen:
 
     # --------------------------------------------------------- expressions
     def gen_expr(self, e):
+        """Read an expression, implicitly dereferencing scalar and String loans."""
+        value = self._raw_expr(e)
+        return f"{value}[0]" if _boxed_ref(getattr(e, "ty", "")) else value
+
+    def _raw_expr(self, e):
+        """Move an owned place once and invalidate its old drop slot."""
+        if getattr(e, "moved_out", False) and self.needs_drop(getattr(e, "ty", "")):
+            if isinstance(e, A.Ident):
+                source = self.lookup(e.name)
+                temp = self.save_value(source, "move")
+                self.emit(f"{source} = None")
+                return temp
+            if isinstance(e, A.Field):
+                return f"_rp_mem_replace({self._place_ref(e)}, None)"
+        return self._stored_expr(e)
+
+    def _const_literal(self, ty, value):
+        if ty == "char":
+            return f"_RpChar({value!r})"
+        if isinstance(value, float) and not (-float("inf") < value < float("inf")):
+            return f"float({str(value)!r})"
+        if isinstance(value, ConstRecord):
+            fields = [self._const_literal(v.ty, v.data) for _, v in value.fields]
+            return self.struct_py[value.name] + "(" + ", ".join(fields) + ")"
+        if isinstance(value, bytes):
+            return f"list({value!r})"
+        if isinstance(value, list):
+            elem = array_parts(ty)[0]
+            if len(value) > 1 and all(v is value[0] for v in value):
+                # Re-evaluate nested arrays/records for every element. List
+                # multiplication would alias the same mutable Python object.
+                return f"[{self._const_literal(elem, value[0])} for _ in range({len(value)})]"
+            return "[" + ", ".join(self._const_literal(elem, v) for v in value) + "]"
+        if isinstance(value, tuple):
+            parts = [self._const_literal(t, v) for t, v in zip(tuple_elems(ty), value)]
+            return "(" + ", ".join(parts) + ("," if len(parts) == 1 else "") + ")"
+        return repr(value)
+
+    def _stored_expr(self, e):
+        """Produce the stored value, retaining reference identity at transfers."""
+        if isinstance(e, A.Loop):
+            result = self.fresh("loop")
+            self.gen_loop(e, result)
+            return result
+        if isinstance(e, (A.Return, A.Break, A.Continue)):
+            self.gen_stmt(e)
+            return "None"
         if isinstance(e, A.IntLit):
             return str(e.value)
         if isinstance(e, A.FloatLit):
-            return repr(e.value)
+            if not (-float("inf") < e.value < float("inf")):
+                return f"float({str(e.value)!r})"
+            return f"_rp_f32({e.value!r})" if e.ty == "f32" else repr(e.value)
+        if isinstance(e, A.ByteStrLit):
+            return f"list({e.value!r})"
         if isinstance(e, A.StrLit):
             return repr(e.value)
         if isinstance(e, A.CharLit):
@@ -1102,6 +1274,8 @@ class CodeGen:
         if isinstance(e, A.BoolLit):
             return "True" if e.value else "False"
         if isinstance(e, A.Ident):
+            if getattr(e, "unit_constructor", False):
+                return f"{self.struct_py[e.name]}()"
             if e.name == "None":
                 return "None"
             builtin_ctors = {"Some": "_RpSome", "Ok": "_RpOk", "Err": "_RpErr"}
@@ -1116,15 +1290,19 @@ class CodeGen:
                 return f"{vcls}()"
             if e.name in self.fn_py and not any(e.name in s for s in self.scopes):
                 return self.fn_py[e.name]
-            if e.name in self.consts:
-                return repr(self.consts[e.name])
-            if _is_mut_mut_ref(getattr(e, "ty", "")):
-                return f"{self.lookup(e.name)}[0]"
-            if is_scalar_mut_ref(getattr(e, "ty", "")):
-                return f"{self.lookup(e.name)}[0]"
+            if e.name in self.consts and not any(e.name in s for s in self.scopes):
+                return self._const_literal(e.ty, self.consts[e.name])
             return self.lookup(e.name)
         if isinstance(e, A.Path):
+            if getattr(e, "order_callback", False):
+                return f"(lambda a, b: _rp_compare(a, b, {self._order_variants()}, False))"
+            if hasattr(e, "constructor"):
+                return f"(lambda: {self.gen_call(e.constructor)})"
+            if hasattr(e, "constant"):
+                return self._const_literal(e.ty, e.constant)
             parts = e.parts
+            if parts == ["Option", "None"]:
+                return "None"
             if len(parts) == 2 and (parts[0], parts[1]) in self.variant_cls:
                 cls_name = self.variant_cls[(parts[0], parts[1])]
                 if getattr(e, "fn_item_kind", None) == "variant":
@@ -1134,10 +1312,16 @@ class CodeGen:
         if isinstance(e, A.Cast):
             return self.gen_cast(e)
         if isinstance(e, A.Unary):
+            if e.op == "&mut" and _boxed_ref(getattr(e, "ty", "")):
+                if _boxed_ref(getattr(e.expr, "ty", "")) and not _is_mut_mut_ref(e.ty):
+                    return self._raw_expr(e.expr)
+                return self._place_ref(e.expr)
             inner = self.gen_expr(e.expr)
             if e.op == "-":
                 ety = base(getattr(e.expr, "ty", ""))
                 if ety in _INT_SPEC and not isinstance(e.expr, A.IntLit):
+                    if self.release:
+                        return self._wrap_expression(ety, f"-({inner})")
                     bits, sg = _int_code(ety)
                     return f"_rp_ineg_w({inner}, {bits}, {sg}, {self.loc(e)})"
                 return f"(-{inner})"
@@ -1147,13 +1331,6 @@ class CodeGen:
                     bits, sg = _int_code(ety)
                     return f"_rp_inot_w({inner}, {bits}, {sg})"
                 return f"(not {inner})"
-            if e.op == "&mut":
-                if isinstance(e.expr, A.Ident):
-                    ity = getattr(e.expr, "ty", "")
-                    if is_scalar_mut_ref(ity):
-                        return self.lookup(e.expr.name)  # reborrow shares the box
-                if _is_mut_mut_ref(getattr(e, "ty", "")):
-                    return f"[{inner}]"
             if e.op in ("&", "&mut", "*"):
                 return inner
             raise CompileError(f"internal codegen error: unary `{e.op}`")
@@ -1172,21 +1349,19 @@ class CodeGen:
         if isinstance(e, A.Index):
             if isinstance(e.index, A.Range):
                 return self.gen_slice(e)
-            return f"_rp_index({self.gen_expr(e.recv)}, {self.gen_expr(e.index)}, {self.loc(e)})"
+            recv, index = self._ordered([e.recv, e.index])
+            if getattr(e, "map_index", False):
+                return f"_rp_map_index({recv}, {index}, {self.loc(e)})"
+            return f"_rp_index({recv}, {index}, {self.loc(e)})"
         if isinstance(e, A.Range):
-            start = self.gen_expr(e.start) if e.start is not None else "None"
-            end = self.gen_expr(e.end) if e.end is not None else "None"
+            start, end = self._ordered([e.start, e.end])
             return f"_rp_range({start}, {end}, {'True' if e.inclusive else 'False'})"
         if isinstance(e, A.Macro):
             return self.gen_macro(e)
         if isinstance(e, A.WriteMacro):
             return self.gen_write_macro(e)
         if isinstance(e, A.StructLit):
-            cls = self.struct_py[e.name]
-            if not e.fields:
-                return f"{cls}()"
-            parts = [f"{sanitize(f)}={self.gen_typed_value(v)}" for f, v in e.fields]
-            return f"{cls}({', '.join(parts)})"
+            return self._record_literal(e)
         if isinstance(e, (A.IfExpr, A.IfLetExpr)):
             tmp = self.fresh("v")
             self.emit(f"{tmp} = None")
@@ -1207,92 +1382,136 @@ class CodeGen:
         if isinstance(e, A.TupleLit):
             if not e.items:
                 return "None"
-            parts = [self.gen_expr(x) for x in e.items]
+            parts = self._ordered(e.items, transfer=True)
             if len(parts) == 1:
                 return f"({parts[0]},)"
             return "(" + ", ".join(parts) + ")"
         if isinstance(e, A.ArrayLit):
             if e.repeat:
-                tmp = self.fresh("arr")
-                self.emit(f"{tmp} = {self.gen_expr(e.items[0])}")
-                cnt = self.gen_expr(e.items[1])
-                return f"[_rp_cp({tmp}) for _ in range({cnt})]"
-            return "[" + ", ".join(self.gen_typed_value(x) for x in e.items) + "]"
+                first = e.items[0]
+                tmp = self.save_value(self.gen_typed_value(first), "arr")
+                count = e.repeat_count
+                if count == 0:
+                    if self.needs_drop(first.ty):
+                        self.emit(self.drops.call(first.ty, tmp))
+                    return "[]"
+                if count == 1:
+                    return f"[{tmp}]"
+                return f"[_rp_cp({tmp}) for _ in range({count})]"
+            return "[" + ", ".join(self._ordered(e.items, transfer=True)) + "]"
         if isinstance(e, A.Assign):
-            raise CompileError("assignment is not an expression here (it's a statement, like Rust)", span=e.span)
+            self.gen_expr_stmt(e)
+            return "None"
         if isinstance(e, A.Closure):
             return self.gen_closure(e)
         raise CompileError(f"internal codegen error: unhandled expression {type(e).__name__}",
                            span=getattr(e, "span", None))
 
+    def _record_literal(self, e):
+        variant = getattr(e, "variant", None)
+        cls = self.variant_cls[variant] if variant else self.struct_py[e.name]
+        nodes = [value for _, value in e.fields]
+        if e.update is not None:
+            nodes.append(e.update)
+        values = self._ordered(nodes, transfer=True)
+        base_var = None
+        if e.update is not None:
+            # Field expressions precede the base even if the base needs
+            # statements. It runs once regardless of the number of fields.
+            source = values.pop()
+            values = [self.save_value(v, "field") for v in values]
+            base_var = self.save_value(source, "base")
+        parts = []
+        for (field, _), value in zip(e.fields, values):
+            key = e.variant_slots[field] if variant else self.field_name(field)
+            parts.append(f"{key}={value}")
+        if base_var:
+            for field, ty in e.update_fields:
+                key = self.field_name(field)
+                value = f"{base_var}.{key}"
+                if self.needs_drop(ty):
+                    value = f"_rp_mem_replace(_RpAttrRef({base_var}, {key!r}), None)"
+                elif self.needs_cp(ty):
+                    value = f"_rp_cp({value})"
+                parts.append(f"{key}={value}")
+        result = f"{cls}({', '.join(parts)})"
+        if base_var and self.needs_drop(e.update.ty) and place_of(e.update) is None:
+            result = self.save_value(result, "updated")
+            self.emit(self.drops.call(e.update.ty, base_var))
+        return result
+
     def gen_closure(self, e):
-        """Lower a closure to a nested Python `def` emitted before the current
-        statement and return its name. Captured outer variables are tracked so
-        `move` closures snapshot them (default args) and mutating closures get
-        a `nonlocal` declaration."""
+        """Lower each owned capture to a persistent, per-instance cell.
+
+        A default parameter bound to an immutable scalar would reset on every
+        invocation. An environment slot survives successive FnMut calls.
+        Borrowed captures continue to use the enclosing Python bindings.
+        """
         name = self.fresh("closure")
+        captured = []
+        for rust_name, ty in getattr(e, "owned_captures", {}).items():
+            source = self.lookup(rust_name)
+            value = f"_rp_cp({source})" if self.needs_cp(ty) else source
+            cell = self.save_value(f"[{value}]", "capture")
+            if self.needs_drop(ty):
+                self.emit(f"{source} = None")
+                self._register_local(cell + "[0]", ty)
+            captured.append((rust_name, ty, cell))
+
         self.push_scope()
-        base_depth = len(self.scopes) - 1
-        self._closure_bases.append(base_depth)
+        self._closure_bases.append(len(self.scopes) - 1)
         self._closure_caps.append(set())
-        header_idx = len(self.lines)
         def_indent = self.ind
-        self.lines.append("" + "    " * def_indent + f"def {name}():")
+        header_idx = len(self.lines)
+        self.emit(f"def {name}():")
         self.ind += 1
-        params = []
-        binds = []
         try:
+            defaults = []
+            for rust_name, ty, cell in captured:
+                py = self.declare(rust_name)
+                self.scopes[-1].cells.add(py)
+                if _boxed_ref(ty):
+                    self.scopes[-1].refs.add(py)
+                defaults.append(f"{py}={cell}")
+            params = []
+            owners = []
             for i, p in enumerate(e.params):
+                ty = e.param_types[i]
                 if p.pat is not None:
-                    pyn = self.fresh(f"arg{i}")
-                    params.append(pyn)
-                    binds.append((p.pat, pyn))
+                    py = self.fresh(f"arg{i}")
+                    _, binds = self.gen_pattern(p.pat, py)
+                    self._bind_pattern(binds)
+                    owners.extend(self._commit_pattern(binds))
                 else:
-                    params.append(self.declare(p.name))
-            for pat, pyn in binds:
-                target = self.py_target(pat, declare=True)
-                self.emit(f"{target} = {pyn}")
-            ret_ty = getattr(e, "ret_ty", "()")
-            self.ret_stack.append(ret_ty)
+                    py = self.declare(p.name, shadow=True)
+                    if self._uses_cell(p, ty):
+                        self.scopes[-1].cells.add(py)
+                        self.emit(f"{py} = [{py}]")
+                    if _boxed_ref(ty):
+                        self.scopes[-1].refs.add(py)
+                    owners.append((self.lookup(p.name), ty))
+                params.append(py)
+            self.ret_stack.append(e.ret_ty)
             try:
-                if isinstance(e.body, A.BlockExpr):
-                    self.gen_block(e.body.block, "return")
-                elif ret_ty == "()":
-                    self.gen_expr_stmt(e.body)
-                elif isinstance(e.body, A.Closure):
-                    inner = self.gen_closure(e.body)
-                    self.emit(f"return {inner}")
-                else:
-                    self.emit(f"return {self.gen_typed_value(e.body)}")
+                block = e.body.block if isinstance(e.body, A.BlockExpr) else A.Block([], e.body)
+                self.gen_block(block, "return", owners=owners)
             finally:
                 self.ret_stack.pop()
-            caps = self._closure_caps.pop()
-            self._closure_bases.pop()
-            final_params = list(params)
-            if getattr(e, "move", False):
-                for pyn in sorted(caps):
-                    if pyn not in final_params:
-                        final_params.append(f"{pyn}={pyn}")
-            self.lines[header_idx] = (
-                "    " * def_indent + f"def {name}({', '.join(final_params)}):"
-            )
-            if caps and not getattr(e, "move", False):
-                self.lines.insert(
-                    header_idx + 1,
-                    "    " * (def_indent + 1) + "nonlocal " + ", ".join(sorted(caps)),
-                )
-            self.ind -= 1
+            self.lines[header_idx] = "    " * def_indent + f"def {name}({', '.join(params + defaults)}):"
+            outer = self._closure_caps[-1]
+            if outer:
+                self.lines.insert(header_idx + 1, "    " * (def_indent + 1)
+                                  + "nonlocal " + ", ".join(sorted(outer)))
         finally:
-            while self._closure_bases and len(self._closure_bases) > len(self._closure_caps):
-                self._closure_bases.pop()
+            self.ind -= 1
+            self._closure_caps.pop()
+            self._closure_bases.pop()
             self.pop_scope()
         return name
 
     def gen_slice(self, e):
         rng = e.index
-        recv = self.gen_expr(e.recv)
-        start = self.gen_expr(rng.start) if rng.start is not None else "None"
-        end = self.gen_expr(rng.end) if rng.end is not None else "None"
+        recv, start, end = self._ordered([e.recv, rng.start, rng.end])
         incl = "True" if rng.inclusive else "False"
         helper = "_rp_slice_str" if getattr(e, "slice_kind", "vec") == "str" else "_rp_slice"
         return f"{helper}({recv}, {start}, {end}, {incl}, {self.loc(e)})"
@@ -1348,6 +1567,8 @@ class CodeGen:
                 val = f"(1 if {inner} else 0)"
             elif src == "char":
                 val = f"ord({inner})"
+            elif getattr(e, "enum_discriminant", False):
+                val = f"({inner})._rp_discriminant"
             else:
                 val = inner
             return f"_rp_wrap_int({val}, {bits}, {sg})"
@@ -1365,123 +1586,89 @@ class CodeGen:
 
     def gen_binary(self, e):
         op = e.op
-        left = self.gen_expr(e.left)
-        right = self.gen_expr(e.right)
-        if op == "&&":
-            return f"({left} and {right})"
-        if op == "||":
-            return f"({left} or {right})"
+        if op in ("&&", "||"):
+            left = self.gen_expr(e.left)
+            # RHS lowering can emit statements (blocks, ?, calls with writeback).
+            # They must be inside the branch, including when the RHS returns.
+            tmp = self.fresh("bool")
+            self.emit(f"{tmp} = {left}")
+            self.emit(f"if {tmp}:" if op == "&&" else f"if not {tmp}:")
+            self.ind += 1
+            self.emit(f"{tmp} = {self.gen_expr(e.right)}")
+            self.ind -= 1
+            return tmp
+        left, right = self._ordered([e.left, e.right])
         lt = base(getattr(e.left, "ty", ""))
         if lt in _INT_SPEC:
             if op in ("+", "-", "*", "/", "%", "<<", ">>"):
-                return _int_op_expr(op, left, right, lt, self.loc(e))
+                return self._integer_binary(op, left, right, lt, self.loc(e))
+        if (op in ("<", ">", "<=", ">=") and lt not in _INT_SPEC
+                and lt not in _FLOAT_PRIMS and lt not in ("char", "str", "String", "bool")):
+            return f"(_rp_order_key({left}) {op} _rp_order_key({right}))"
+        expr = f"({left} {op} {right})"
         if lt in _FLOAT_PRIMS:
             if op == "/":
-                return f"_rp_fdiv({left}, {right})"
+                expr = f"_rp_fdiv({left}, {right})"
             if op == "%":
-                return f"_rp_fmod({left}, {right})"
-        return f"({left} {op} {right})"
+                expr = f"_rp_fmod({left}, {right})"
+            if lt == "f32" and op in ("+", "-", "*", "/", "%"):
+                expr = f"_rp_f32({expr})"
+        return expr
 
-    def _gen_args(self, arg_nodes):
-        """Generate call arguments. A `&mut x` argument where `x` is itself a
-        reference (`&mut &mut [T]`) is passed in a one-element box, and the
-        caller's variable is written back from the box after the call."""
-        exprs = []
-        writebacks = []
-        for a in arg_nodes:
-            if (isinstance(a, A.Unary) and a.op == "&mut" and isinstance(a.expr, A.Ident)):
-                var = a.expr.name
-                vty = getattr(a.expr, "ty", "")
-                if is_scalar_mut_ref(vty):
-                    # reborrow of an existing scalar box: share it directly
-                    exprs.append(self.lookup(var))
-                    continue
-                if base(vty) in _SCALAR_PRIMS:
-                    # `&mut x` on a plain scalar local: box it and write back
-                    box = self.fresh("box")
-                    self.emit(f"{box} = [{self.lookup(var)}]")
-                    exprs.append(box)
-                    writebacks.append((var, box))
-                    continue
-                if _is_mut_mut_ref(getattr(a, "ty", "")):
-                    box = self.fresh("box")
-                    self.emit(f"{box} = [{self.lookup(var)}]")
-                    exprs.append(box)
-                    writebacks.append((var, box))
-                    continue
-            exprs.append(self.gen_typed_value(a))
-        return ", ".join(exprs), writebacks
+    def _place_ref(self, node):
+        """Borrow a place once. Writes via the reference update that exact place."""
+        if isinstance(node, A.Ident) and any(node.name in scope for scope in self.scopes):
+            name = self.lookup(node.name, storage=True)
+            if self.lookup(node.name) != name:
+                return name
+        if isinstance(node, A.Field):
+            if node.name.isdigit() and is_tuple(base(getattr(node.recv, "ty", ""))):
+                parent = (self._raw_expr(node.recv) if _boxed_ref(getattr(node.recv, "ty", ""))
+                          else self._place_ref(node.recv))
+                return f"_RpTupleRef({parent}, {int(node.name)})"
+            recv = self.gen_expr(node.recv)
+            field = "f" + node.name if node.name.isdigit() else sanitize(node.name)
+            return f"_RpAttrRef({recv}, {field!r})"
+        if isinstance(node, A.Index) and not isinstance(node.index, A.Range):
+            recv, index = self._ordered([node.recv, node.index])
+            return f"_rp_index_ref({recv}, {index}, {self.loc(node)})"
+        if isinstance(node, A.Unary) and node.op == "*":
+            return self._raw_expr(node.expr)
+        return f"[{self.gen_expr(node)}]"
 
-    def _swap_target(self, node):
-        if isinstance(node, A.Unary) and node.op == "&mut":
-            node = node.expr
-        if isinstance(node, A.Ident) and (
-            is_scalar_mut_ref(getattr(node, "ty", ""))
-            or _is_mut_mut_ref(getattr(node, "ty", ""))
-        ):
-            return f"{self.lookup(node.name)}[0]"
-        return self.gen_place(node)
-
-    def _gen_mem_swap(self, e):
-        p0 = self._swap_target(e.args[0])
-        p1 = self._swap_target(e.args[1])
-        tmp = self.fresh("swp")
-        self.emit(f"{tmp} = {p0}")
-        self.emit(f"{p0} = {p1}")
-        self.emit(f"{p1} = {tmp}")
-        return "None"
-
-    def _box_mut_string_arg(self, node):
-        """Box a `&mut String` local as `[val]` and return `(expr, writebacks)`."""
-        if (isinstance(node, A.Unary) and node.op == "&mut"
-                and isinstance(node.expr, A.Ident)):
-            ity = getattr(node.expr, "ty", "")
-            if not is_mut_ref(ity) and base(ity) == "String":
-                var = node.expr.name
-                box = self.fresh("box")
-                self.emit(f"{box} = [{self.lookup(var)}]")
-                return box, [(var, box)]
-        return self.gen_expr(node), []
-
-    def _apply_writebacks(self, call, writebacks):
-        if not writebacks:
-            return call
-        res = self.fresh("res")
-        parts = [f"({res} := {call})"]
-        for var, box in writebacks:
-            parts.append(f"({self.lookup(var)} := {box}[0])")
-        parts.append(res)
-        return "(" + ", ".join(parts) + ")[-1]"
+    def _mem_ref(self, expr):
+        if isinstance(expr, A.Unary) and expr.op == "&mut":
+            return self._place_ref(expr.expr)
+        value = self._raw_expr(expr)
+        if _boxed_ref(getattr(expr, "ty", "")):
+            return value
+        return f"_RpAggregateRef({value})"
 
     def gen_call(self, e):
         kind = getattr(e, "call_kind", None)
         if kind == "fn":
-            args_s, wb = self._gen_args(e.args)
-            return self._apply_writebacks(f"{self.fn_py[e.callee.name]}({args_s})", wb)
+            args_s = ", ".join(self._ordered(e.args, transfer=True))
+            return f"{self.fn_py[e.callee.name]}({args_s})"
         if kind == "args_os":
             return "_rp_args_os()"
         if kind == "mem_drop":
             arg = e.args[0]
             code = self.gen_typed_value(arg)
-            if isinstance(arg, A.Ident) and self.needs_drop(getattr(arg, "ty", "")):
-                tmp = self.fresh("dropv")
-                self.emit(f"{tmp} = {code}")
-                try:
-                    self.emit(f"{self.lookup(arg.name)} = None")
-                except CompileError:
-                    pass
-                return f"_rp_drop({tmp})"
-            return f"_rp_drop({code})"
+            ty = getattr(arg, "ty", "")
+            return self.drops.call(ty, code) if self.needs_drop(ty) else f"_rp_discard({code})"
+        if kind == "default":
+            return self._default_value(e.default)
+        if kind == "mem_take":
+            return f"_rp_mem_replace({self._mem_ref(e.args[0])}, {self._default_value(e.default)})"
         if kind == "mem_replace":
-            a0 = e.args[0]
-            if isinstance(a0, A.Ident) and _is_mut_mut_ref(getattr(a0, "ty", "")):
-                box = self.lookup(a0.name)
-            else:
-                box = self.gen_expr(a0)
-            return f"_rp_mem_replace({box}, {self.gen_typed_value(e.args[1])})"
+            box, value = self._ordered(e.args, transfer=True, first=self._mem_ref)
+            return f"_rp_mem_replace({box}, {value})"
         if kind == "mem_swap":
-            return self._gen_mem_swap(e)
-        args = ", ".join(self.gen_typed_value(a) for a in e.args)
+            left = self.save_value(self._mem_ref(e.args[0]), "left")
+            right = self.save_value(self._mem_ref(e.args[1]), "right")
+            self.emit(f"{left}[0], {right}[0] = {right}[0], {left}[0]")
+            return "None"
+        args = ", ".join(self._ordered(e.args, transfer=True))
         if kind == "tuple_struct":
             return f"{self.struct_py[e.callee.name]}({args})"
         if kind == "some":
@@ -1502,10 +1689,15 @@ class CodeGen:
             return f"_rp_iter_once({args})"
         if kind == "file_open":
             return f"_rp_file_open({args}, {self.loc(e)})"
+        if kind in ("file_create", "fs_read", "fs_write", "fs_read_to_string",
+                    "io_read_to_string", "io_cursor"):
+            return f"_rp_{kind}({args})"
+        if kind == "io_buf_reader":
+            return args
         if kind == "from_utf8":
             return f"_rp_from_utf8({args}, {self.loc(e)})"
         if kind == "io_flush":
-            return "_rp_io_flush()"
+            return f"_rp_flush({args})"
         if kind == "stderr":
             return "_rp_stderr()"
         if kind == "stdout":
@@ -1516,7 +1708,9 @@ class CodeGen:
             return f"_rp_process_exit({args})"
         if kind == "env_args":
             return "_rp_iter(_rp_env_args())"
-        if kind in ("btreemap_new", "hashmap_new"):
+        if kind == "btreemap_new":
+            return "_RpBTreeMap()"
+        if kind == "hashmap_new":
             return "{}"
         if kind == "hashset_new":
             return "set()"
@@ -1537,245 +1731,502 @@ class CodeGen:
         if kind == "closure_call":
             return f"{self.lookup(e.callee.name)}({args})"
         if kind == "builtin_fn":
+            if e.builtin_fn in ("min", "max"):
+                return f"_rp_min_max({args}, {e.builtin_fn == 'max'})"
             return f"{e.builtin_fn}({args})"
         if kind == "vec_from":
             return f"_rp_vec_from({args})"
         raise CompileError(f"internal codegen error: unknown call kind {kind!r}",
                            span=getattr(e, "span", None))
 
-    def gen_method(self, e):
-        args = ", ".join(self.gen_typed_value(a) for a in e.args)
-        if getattr(e, "call_kind", None) == "trait_method":
-            recv = self.gen_expr(e.recv)
-            if getattr(e, "recv_copy", False):
-                recv = f"_rp_cp({recv})"
-            return f"{recv}.{trait_attr(e.trait_name, e.name)}({args})"
-        if getattr(e, "call_kind", None) == "method":
-            recv = self.gen_expr(e.recv)
-            if getattr(e, "recv_copy", False):
-                recv = f"_rp_cp({recv})"
-            attr = self.method_attr.get(
-                (getattr(e, "method_target", None), e.name), sanitize(e.name))
-            return f"{recv}.{attr}({args})"
+    def _default_value(self, plan):
+        kind, name = plan.kind, plan.name
+        if kind == "builtin":
+            return {"String": "''", "bool": "False", "char": "_RpChar('\\0')",
+                    "Vec": "[]", "Option": "None", "HashSet": "set()", "HashMap": "{}",
+                    "BTreeMap": "_RpBTreeMap()", "()": "()", "f32": "0.0", "f64": "0.0"}.get(name, "0")
+        if kind == "manual":
+            cls = self.struct_py.get(name) or self.enum_py[name]
+            return f"{cls}.{trait_attr('Default', 'default')}()"
+        if kind == "enum":
+            variant = next(it.default_variant for it in self.program.items
+                           if isinstance(it, A.EnumDecl) and it.name == name)
+            return self.variant_cls[name, variant] + "()"
+        args = [self._default_value(elem) for elem in plan.elements]
+        if kind == "array":
+            return f"[{args[0]} for _ in range({plan.length})]" if args else "[]"
+        if kind == "tuple":
+            return "(" + ", ".join(args) + ("," if len(args) == 1 else "") + ")"
+        if kind == "struct":
+            return self.struct_py[name] + "(" + ", ".join(args) + ")"
+        raise CompileError(f"cannot construct a default for `{name}`")
+
+    def _value_method(self, e):
+        """Lower Option/Result combinators, keeping eager and lazy arguments distinct."""
         name = e.name
-        rcv = lambda: self.gen_expr(e.recv)
-        if name == "push":
-            return f"{rcv()}.append({args})"
-        if name == "pop":
-            return f"_rp_vec_pop({rcv()})"
-        if name == "len":
-            if base(getattr(e.recv, "ty", "")) in ("str", "String"):
-                return f"len({rcv()}.encode('utf-8'))"
-            return f"len({rcv()})"
-        if name == "get" and type_head(base(getattr(e.recv, "ty", "")))[0] in ("BTreeMap", "HashMap"):
-            return f"_rp_map_get({rcv()}, {args})"
-        if name == "is_empty":
-            return f"(len({rcv()}) == 0)"
-        if name == "clear":
-            return f"{rcv()}.clear()"
+        inner, *rest = e.value_args
+        error = rest[0] if rest else None
+
+        def drop(ty):
+            return self.drops.function(ty) if ty and self.needs_drop(ty) else "None"
+
+        slot = name in ("take", "replace", "get_or_insert", "get_or_insert_with")
+        if slot:
+            first = self._mem_ref if _boxed_ref(e.recv.ty) else self._place_ref
+        else:
+            first = self.gen_expr
+        recv, *args = self._ordered([e.recv, *e.args], transfer=True, first=first)
+        arg = args[0] if args else "None"
+        if name in ("take", "replace"):
+            if name == "replace" and e.temporary_slot and self.needs_drop(inner):
+                return f"_rp_replace_temporary({recv}, {arg}, {drop(inner)})"
+            value = "None" if name == "take" else f"_RpSome({arg})"
+            return f"_rp_mem_replace({recv}, {value})"
+        if name in ("get_or_insert", "get_or_insert_with"):
+            return (f"_rp_option_insert({recv}, {arg}, {name.endswith('_with')}, "
+                    f"{_boxed_ref(e.ty)}, {drop(inner)})")
+        if name in ("as_ref", "as_mut"):
+            ok = name == "as_mut" and _boxed_ref("&mut " + inner)
+            err = bool(error) and name == "as_mut" and _boxed_ref("&mut " + error)
+            return f"_rp_value_view({recv}, {ok}, {err})"
+        if name in ("map", "map_err", "and_then"):
+            return f"_rp_value_map({recv}, {arg}, {name == 'map_err'}, {name == 'and_then'})"
+        if name == "filter":
+            return f"_rp_value_filter({recv}, {arg}, {drop(inner)})"
+        if name == "or_else":
+            return f"_rp_value_or_else({recv}, {arg})"
+        if name in ("map_or", "map_or_else", "unwrap_or", "unwrap_or_else", "unwrap_or_default"):
+            lazy = name.endswith("_else")
+            mapper = args[1] if len(args) == 2 else "None"
+            if name == "unwrap_or_default":
+                return (f"_rp_unwrap_default({recv}, lambda: {self._default_value(e.default)}, "
+                        f"{drop(error)})")
+            fallback = arg
+            unused = drop(e.ty) if not lazy else "None"
+            return (f"_rp_value_default({recv}, {fallback}, {lazy}, {mapper}, "
+                    f"{unused}, {drop(error)})")
+        if name in ("ok_or", "ok_or_else"):
+            return f"_rp_option_ok_or({recv}, {arg}, {name == 'ok_or_else'}, {drop(e.args[0].ty)})"
+        if name in ("ok", "err"):
+            return f"_rp_result_part({recv}, {name == 'err'}, {drop(inner if name == 'err' else error)})"
+        if name in ("is_some_and", "is_none_or", "is_ok_and", "is_err_and"):
+            other = inner if name == "is_err_and" else error
+            return f"_rp_value_predicate({recv}, {arg}, {name!r}, {drop(other)})"
+        if name in ("unwrap_err", "expect_err"):
+            return f"_rp_unwrap_err({recv}, {arg}, {self.loc(e)}, {drop(inner)})"
+        if name == "zip":
+            other = unwrap_generic(e.args[0].ty, "Option")
+            return f"_rp_option_zip({recv}, {arg}, {drop(inner)}, {drop(other)})"
+        if name == "flatten":
+            return f"_rp_and_then({recv}, lambda x: x)"
+        if name == "transpose":
+            return f"_rp_transpose({recv})"
+        if name in ("iter", "iter_mut", "into_iter"):
+            if name == "iter_mut" and _boxed_ref("&mut " + inner):
+                recv = f"_rp_value_view({recv}, True, False)"
+            return f"_rp_into_iter({recv})"
+        if name in ("copied", "cloned"):
+            return f"_rp_option_copy({recv}, {name == 'cloned'}, {_boxed_ref(inner)})"
+        if name == "unwrap":
+            return f"_rp_unwrap({recv}, {self.loc(e)})"
+        if name == "expect":
+            return f"_rp_expect({recv}, {arg}, {self.loc(e)})"
         if name == "clone":
-            return f"_rp_clone({rcv()})"
-        if name == "to_string":
-            return f"_rp_to_string({rcv()})"
-        if name == "repeat":
-            return f"_rp_repeat({rcv()}, {args})"
-        if name == "is_ascii_digit":
-            return f"_rp_is_ascii_digit({rcv()})"
-        if name in ("is_alphabetic", "is_alphanumeric", "is_numeric", "is_uppercase", "is_lowercase"):
-            return f"_rp_char_{name}({rcv()})"
-        if name == "to_digit":
-            return f"_rp_to_digit({rcv()}, {args})"
-        if name == "chars":
-            return f"_rp_chars({rcv()})"
-        if name == "as_bytes":
-            return f"_rp_as_bytes({rcv()})"
-        if name == "bytes":
-            return f"_rp_bytes_iter({rcv()})"
-        if name == "char_indices":
-            return f"_rp_char_indices({rcv()})"
-        if name in ("find", "rfind"):
-            return f"_rp_{name}({rcv()}, {args})"
-        if name == "is_ascii":
-            return f"_rp_char_is_ascii({rcv()})"
-        if name == "is_ascii_alphabetic":
-            return f"_rp_char_is_ascii_alpha({rcv()})"
-        if name == "is_ascii_alphanumeric":
-            return f"_rp_char_is_ascii_alnum({rcv()})"
-        if name == "is_ascii_uppercase":
-            return f"_rp_char_is_ascii_upper({rcv()})"
-        if name == "is_ascii_lowercase":
-            return f"_rp_char_is_ascii_lower({rcv()})"
-        if name == "is_ascii_hexdigit":
-            return f"_rp_char_is_ascii_hex({rcv()})"
-        if name == "is_ascii_whitespace":
-            return f"_rp_char_is_ascii_ws({rcv()})"
-        if name == "is_ascii_punctuation":
-            return f"_rp_char_is_ascii_punct({rcv()})"
-        if name in ("len_utf8", "len_utf16"):
-            return f"_rp_char_{name}({rcv()})"
-        if name == "is_whitespace":
-            return f"_rp_char_is_whitespace({rcv()})"
-        if name == "is_control":
-            return f"_rp_char_is_control({rcv()})"
-        if name in ("iter", "into_iter", "iter_mut"):
-            recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
-            if recv_head == "BTreeMap":
-                return f"_rp_map_iter({rcv()}, sorted_keys=True)"
-            if recv_head == "HashMap":
-                return f"_rp_map_iter({rcv()}, sorted_keys=False)"
-            return f"_rp_iter({rcv()})"
-        if name == "raw_os_error":
-            return f"{rcv()}.raw_os_error()"
-        if name == "flush":
-            return f"_rp_flush({rcv()})"
-        if name == "split_at_mut":
-            return f"_rp_split_at_mut({rcv()}, {args}, {self.loc(e)})"
-        if name == "to_vec":
-            return f"_rp_to_vec({rcv()})"
-        if name == "read_to_end":
-            return f"_rp_file_read_to_end({rcv()}, {args}, {self.loc(e)})"
-        if name == "read_to_string":
-            arg_s, wb = self._box_mut_string_arg(e.args[0])
-            return self._apply_writebacks(f"_rp_file_read_to_string({rcv()}, {arg_s})", wb)
-        if name == "read_line":
-            arg_s, wb = self._box_mut_string_arg(e.args[0])
-            return self._apply_writebacks(f"_rp_read_line({rcv()}, {arg_s})", wb)
-        if name == "sort_unstable":
-            return f"{rcv()}.sort()"
-        if name == "sort_unstable_by_key":
-            return f"{rcv()}.sort(key={args})"
-        if name == "entry":
-            return f"_rp_entry({rcv()}, {args})"
-        if name in ("or_insert", "or_insert_with", "and_modify"):
-            return f"{rcv()}.{name}({args})"
-        if name == "dedup":
-            return f"_rp_vec_dedup({rcv()})"
-        if name == "drain":
+            return f"_rp_clone({recv})"
+        if name == "is_none":
+            return f"({recv} is None)"
+        cls = {"is_some": "_RpSome", "is_ok": "_RpOk", "is_err": "_RpErr"}[name]
+        return f"isinstance({recv}, {cls})"
+
+    def _order_variants(self):
+        order = self.program.ordering_type
+        return "(" + ", ".join(self.variant_cls[order, v] for v in VARIANTS) + ")"
+
+    def _sequence_method(self, e, recv, args, elem):
+        name = e.name
+        if name in ("binary_search", "binary_search_by_key"):
+            return f"_rp_binary_search({recv}, {args})"
+        if name == "binary_search_by":
+            return f"_rp_binary_search_by({recv}, {args})"
+        if name == "partition_point":
+            return f"_rp_partition_point({recv}, {args})"
+        if name == "is_sorted":
+            return f"_rp_is_sorted({recv})"
+        if name in ("is_sorted_by", "is_sorted_by_key"):
+            key = "compare" if name == "is_sorted_by" else "key"
+            return f"_rp_is_sorted({recv}, {key}={args})"
+        boxed = name.endswith("_mut") and _boxed_ref("&mut " + elem)
+        if name in ("get", "get_mut", "first", "last", "first_mut", "last_mut"):
+            if name.startswith("first"):
+                args = "0"
+            if name.startswith("last"):
+                return f"_rp_get_last({recv}, {boxed})"
+            return f"_rp_get_item({recv}, {args}, {boxed})"
+        if name in ("split_first", "split_last", "split_first_mut", "split_last_mut"):
+            return f"_rp_split_end({recv}, {'last' in name}, {boxed})"
+        if name in ("windows", "chunks", "chunks_exact", "chunks_mut", "chunks_exact_mut"):
+            return f"_rp_chunks({recv}, {args}, {name!r}, {self.loc(e)})"
+        if name in ("as_slice", "as_mut_slice"):
+            return f"_rp_slice({recv}, None, None, False)"
+        if name == "contains":
+            return f"_rp_contains({recv}, {args})"
+        if name == "insert":
+            return f"_rp_vec_insert({recv}, {args}, {self.loc(e)})"
+        if name in ("remove", "swap_remove"):
+            return f"_rp_vec_remove({recv}, {args}, {name == 'swap_remove'}, {self.loc(e)})"
+        if name == "append":
+            return f"_rp_vec_append({recv}, {args})"
+        if name in ("truncate", "resize", "retain", "retain_mut", "dedup"):
+            drop = self.drops.function(elem) if self.needs_drop(elem) else "None"
+            if name == "dedup":
+                return f"_rp_vec_dedup({recv}, {drop})"
+            if name.startswith("retain"):
+                return f"_rp_vec_retain({recv}, {args}, {boxed}, {drop})"
+            return f"_rp_vec_{name}({recv}, {args}, {drop})"
+        return None
+
+    def gen_method(self, e):
+        if getattr(e, "value_kind", None):
+            return self._value_method(e)
+        kind = getattr(e, "call_kind", None)
+        name = e.name
+        if kind == "str_mutation":
+            first = self._raw_expr if _boxed_ref(e.recv.ty) else self._place_ref
+            slot, *values = self._ordered([e.recv, *e.args], first=first)
+            if name == "pop":
+                return f"_rp_string_pop({slot})"
+            if name == "clear":
+                return f"_rp_string_clear({slot})"
+            return f"_rp_string_push({slot}, {values[0]})"
+        if getattr(e, "reader_slice", False):
+            slot, dest = self._ordered([e.recv, *e.args], transfer=True, first=self._place_ref)
+            return f"_rp_slice_read({slot}, {dest}, {name!r})"
+        if (name in ("get", "get_mut") and kind == "builtin" and len(e.args) == 1
+                and isinstance(e.args[0], A.Range)):
+            r = e.args[0]
+            recv, start, end = self._ordered([e.recv, r.start, r.end])
+            return f"_rp_get_range({recv}, {start}, {end}, {r.inclusive})"
+        if name == "drain" and kind not in ("method", "trait_method"):
             if len(e.args) == 1 and isinstance(e.args[0], A.Range):
                 r = e.args[0]
-                s = self.gen_expr(r.start) if r.start is not None else "None"
-                en = self.gen_expr(r.end) if r.end is not None else "None"
+                recv, start, end = self._ordered([e.recv, r.start, r.end])
                 if r.inclusive and r.end is not None:
-                    en = f"({en}) + 1"
-                return f"_rp_vec_drain({rcv()}, {s}, {en}, {self.loc(e)})"
-            return f"_rp_vec_drain({rcv()}, None, None, {self.loc(e)})"
+                    end = f"({end}) + 1"
+                return f"_rp_iter(_rp_vec_drain({recv}, {start}, {end}, {self.loc(e)}))"
+        recv, *args_list = self._ordered([e.recv, *e.args], transfer=True, first=self.gen_expr)
+        args = ", ".join(args_list)
+        if kind in ("method", "trait_method"):
+            if getattr(e, "recv_copy", False):
+                recv = f"_rp_cp({recv})"
+            if kind == "trait_method":
+                attr = trait_attr(e.trait_name, name)
+            else:
+                attr = self.method_attr.get((getattr(e, "method_target", None), name), sanitize(name))
+            return f"{recv}.{attr}({args})"
+        if kind == "ordering":
+            if name in PREDICATES:
+                return f"(({recv})._rp_discriminant {PREDICATES[name]} 0)"
+            if name in ("then", "then_with"):
+                return f"_rp_order_then({recv}, {args}, {name == 'then_with'})"
+            if name == "reverse":
+                return f"_rp_order_reverse({recv}, {self._order_variants()})"
+            return f"_rp_compare({recv}, {args}, {self._order_variants()}, {name == 'partial_cmp'})"
+        if getattr(e, "io_iterator", False):
+            return f"_rp_io_{name}({recv})"
+        if name == "lock":
+            return recv
+        if getattr(e, "identity_iterator", False):
+            return recv
+        if getattr(e, "call_kind", None) == "formatter":
+            return f"{recv}.{name}({args})"
+        if name == "write_all":
+            return f"_rp_write_all({recv}, {args})"
+        if getattr(e, "iterator_method", False):
+            if name in ("min", "max", "min_by", "max_by", "min_by_key", "max_by_key"):
+                cmp_arg = "compare=" if name in ("min_by", "max_by") else ""
+                elem = unwrap_generic(e.ty, "Option")
+                drop = self.drops.function(elem) if self.needs_drop(elem) else "None"
+                return (f"_rp_iter_extreme({recv}, {name.startswith('max')}, "
+                        f"{cmp_arg}{args or 'None'}, drop={drop})")
+            if name in ("sum", "product"):
+                bits, sign = _INT_SPEC.get(base(e.ty), (0, False))
+                return f"_rp_reduce_number({recv}, {name == 'product'}, {bits}, {sign}, {self.loc(e)})"
+            if name in ("copied", "cloned"):
+                fn = "_rp_cp" if name == "copied" else "_rp_clone"
+                return f"_rp_map({recv}, {fn})"
+            if name in ("take_while", "skip_while"):
+                fn = "takewhile" if name == "take_while" else "dropwhile"
+                return f"_rp_itertools.{fn}({args}, {recv})"
+            if name == "step_by":
+                return f"_rp_step_by({recv}, {args}, {self.loc(e)})"
+            if name in ("flat_map", "flatten"):
+                return f"_rp_flatten({recv}, {args or 'None'})"
+            if name == "inspect":
+                return f"_rp_inspect({recv}, {args})"
+            if name == "cycle":
+                return f"_rp_cycle({recv})"
+            if name in ("find", "find_map", "position", "reduce"):
+                return f"_rp_iter_{name}({recv}, {args})"
+        if name == "push":
+            return f"{recv}.append({args})"
+        if name == "pop":
+            return f"_rp_vec_pop({recv})"
+        if name == "len":
+            if base(getattr(e.recv, "ty", "")) in ("str", "String"):
+                return f"len({recv}.encode('utf-8'))"
+            return f"len({recv})"
+        receiver_ty = base(getattr(e.recv, "ty", ""))
+        collection, params = type_head(receiver_ty)
+        if name in ("copied", "cloned") and collection == "Option":
+            return f"_rp_option_copy({recv}, {name == 'cloned'}, {_boxed_ref(params[0])})"
+        if collection in ("BTreeMap", "HashMap"):
+            if name == "get_mut":
+                return f"_rp_map_get_mut({recv}, {args}, {_boxed_ref('&mut ' + params[1])})"
+            if name in ("get", "insert", "remove"):
+                return f"_rp_map_{name}({recv}, {args})"
+            if name in ("keys", "values", "values_mut"):
+                boxed = _boxed_ref("&mut " + params[1])
+                return f"_rp_map_view({recv}, {name!r}, {collection == 'BTreeMap'}, {boxed})"
+            if name == "contains_key":
+                return f"(_rp_key({args}) in {recv})"
+        if collection == "HashSet" and name == "remove":
+            return f"_rp_set_remove({recv}, {args})"
+        if collection == "Vec" or receiver_ty.startswith("["):
+            element = (params[0] if collection == "Vec" else
+                       slice_elem(receiver_ty) or array_parts(receiver_ty)[0])
+            seq = self._sequence_method(e, recv, args, element)
+            if seq is not None:
+                return seq
+        if name == "is_empty":
+            return f"(len({recv}) == 0)"
+        if name == "clear":
+            ty = base(getattr(e.recv, "ty", ""))
+            if self.needs_drop(ty):
+                return self.drops.call(ty, f"_rp_take_contents({recv})")
+            return f"{recv}.clear()"
+        if name == "clone":
+            return f"_rp_clone({recv})"
+        if name == "as_str":
+            return recv
+        if name == "to_string":
+            if base(e.recv.ty) == "f32":
+                return f"_rp_float_text({recv}, 'f32')"
+            return f"_rp_to_string({recv})"
+        if name == "repeat":
+            return f"_rp_repeat({recv}, {args})"
+        if name == "is_ascii_digit":
+            return f"_rp_is_ascii_digit({recv})"
+        if name in ("is_alphabetic", "is_alphanumeric", "is_numeric", "is_uppercase", "is_lowercase"):
+            return f"_rp_char_{name}({recv})"
+        if name == "to_digit":
+            return f"_rp_to_digit({recv}, {args})"
+        if name == "chars":
+            return f"_rp_chars({recv})"
+        if name == "as_bytes":
+            return f"_rp_as_bytes({recv})"
+        if name == "bytes":
+            return f"_rp_bytes_iter({recv})"
+        if name == "char_indices":
+            return f"_rp_char_indices({recv})"
+        if name in ("find", "rfind"):
+            return f"_rp_{name}({recv}, {args})"
+        if name == "is_ascii":
+            return f"_rp_char_is_ascii({recv})"
+        if name == "is_ascii_alphabetic":
+            return f"_rp_char_is_ascii_alpha({recv})"
+        if name == "is_ascii_alphanumeric":
+            return f"_rp_char_is_ascii_alnum({recv})"
+        if name == "is_ascii_uppercase":
+            return f"_rp_char_is_ascii_upper({recv})"
+        if name == "is_ascii_lowercase":
+            return f"_rp_char_is_ascii_lower({recv})"
+        if name == "is_ascii_hexdigit":
+            return f"_rp_char_is_ascii_hex({recv})"
+        if name == "is_ascii_whitespace":
+            return f"_rp_char_is_ascii_ws({recv})"
+        if name == "is_ascii_punctuation":
+            return f"_rp_char_is_ascii_punct({recv})"
+        if name in ("len_utf8", "len_utf16"):
+            return f"_rp_char_{name}({recv})"
+        if name == "is_whitespace":
+            return f"_rp_char_is_whitespace({recv})"
+        if name == "is_control":
+            return f"_rp_char_is_control({recv})"
+        if name in ("iter", "into_iter", "iter_mut"):
+            if name == "iter_mut" and _boxed_ref(unwrap_generic(e.ty, "Iter")):
+                return f"_rp_iter_mut({recv})"
+            recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
+            if recv_head == "BTreeMap":
+                return f"_rp_map_iter({recv}, sorted_keys=True)"
+            if recv_head == "HashMap":
+                return f"_rp_map_iter({recv}, sorted_keys=False)"
+            return f"_rp_iter({recv})"
+        if name == "raw_os_error":
+            return f"{recv}.raw_os_error()"
+        if name == "flush":
+            return f"_rp_flush({recv})"
+        if name in ("split_at", "split_at_mut"):
+            return f"_rp_split_at_mut({recv}, {args}, {self.loc(e)})"
+        if name == "to_vec":
+            return f"_rp_to_vec({recv})"
+        if name == "read_to_end":
+            return f"_rp_file_read_to_end({recv}, {args}, {self.loc(e)})"
+        if name == "read_to_string":
+            return f"_rp_file_read_to_string({recv}, {args})"
+        if name == "read_line":
+            return f"_rp_read_line({recv}, {args})"
+        if name in ("sort", "sort_unstable"):
+            return f"_rp_sort({recv})"
+        if name in ("sort_by", "sort_unstable_by"):
+            return f"_rp_sort_by({recv}, {args})"
+        if name in ("sort_by_key", "sort_unstable_by_key", "sort_by_cached_key"):
+            return f"_rp_sort({recv}, {args})"
+        if name == "reverse":
+            return f"{recv}.reverse()"
+        if name == "swap":
+            return f"_rp_slice_swap({recv}, {args}, {self.loc(e)})"
+        if name in ("rotate_left", "rotate_right"):
+            return f"_rp_rotate({recv}, {args}, {name == 'rotate_right'}, {self.loc(e)})"
+        if name == "entry":
+            return f"_rp_entry({recv}, {args})"
+        if name in ("or_insert", "or_insert_with", "or_default"):
+            if name == "or_default":
+                name = "or_insert_with"
+                args = "lambda: " + self._default_value(e.default)
+            elif name == "or_insert" and self.needs_drop(e.args[0].ty):
+                args += ", " + self.drops.function(e.args[0].ty)
+            result = f"{recv}.{name}({args})"
+            return result if _boxed_ref(e.ty) else result + "[0]"
+        if name == "and_modify":
+            value = type_head(e.ty)[1][-1]
+            return f"{recv}.and_modify({args}, {_boxed_ref('&mut ' + value)})"
+        if name == "drain":
+            return f"_rp_iter(_rp_vec_drain({recv}, None, None, {self.loc(e)}))"
         if name == "extend":
-            return f"_rp_vec_extend({rcv()}, {args})"
+            return f"_rp_vec_extend({recv}, {args}, {getattr(e, 'extend_copied', False)})"
         if name == "insert" and type_head(base(getattr(e.recv, "ty", "")))[0] == "HashSet":
-            return f"_rp_set_insert({rcv()}, {args})"
+            return f"_rp_set_insert({recv}, {args})"
         if name == "join":
-            return f"_rp_join({rcv()}, {args})"
+            return f"_rp_join({recv}, {args})"
         if name == "and_then":
-            return f"_rp_and_then({rcv()}, {args})"
+            return f"_rp_and_then({recv}, {args})"
         if name == "ok":
-            return f"_rp_result_ok({rcv()})"
+            return f"_rp_result_ok({recv})"
         if name == "ok_or":
-            return f"_rp_option_ok_or({rcv()}, {args})"
+            return f"_rp_option_ok_or({recv}, {args})"
         if name == "unwrap_or_else":
             recv_head = type_head(base(getattr(e.recv, "ty", "")))[0]
             if recv_head == "Result":
-                return f"_rp_result_unwrap_or_else({rcv()}, {args})"
-            return f"_rp_option_unwrap_or_else({rcv()}, {args})"
+                return f"_rp_result_unwrap_or_else({recv}, {args})"
+            return f"_rp_option_unwrap_or_else({recv}, {args})"
         if name == "into_string":
-            return f"_rp_into_string({rcv()})"
+            return f"_rp_into_string({recv})"
         if name == "into_inner":
-            return rcv()
+            return recv
         if name in ("wrapping_add", "wrapping_sub", "wrapping_mul"):
             op = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}[name]
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
-            return f"_rp_wrap_int(({rcv()}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
+            return f"_rp_wrap_int(({recv}) {op} ({args}), {bits}, {'True' if signed else 'False'})"
         if name in ("saturating_add", "saturating_sub", "saturating_mul", "saturating_neg"):
             fam = name.split("_", 1)[1]
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
             sg = "True" if signed else "False"
             if fam == "neg":
-                return f"_rp_saturating_int({rcv()}, 0, {bits}, {sg}, 'neg')"
-            return f"_rp_saturating_int({rcv()}, {args}, {bits}, {sg}, '{fam}')"
+                return f"_rp_saturating_int({recv}, 0, {bits}, {sg}, 'neg')"
+            return f"_rp_saturating_int({recv}, {args}, {bits}, {sg}, '{fam}')"
         if name.startswith("checked_") and name.split("_", 1)[1] in ("add", "sub", "mul", "div", "rem", "neg"):
             fam = name.split("_", 1)[1]
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
             sg = "True" if signed else "False"
             if fam == "neg":
-                return f"_rp_checked_int({rcv()}, 0, {bits}, {sg}, 'neg')"
-            return f"_rp_checked_int({rcv()}, {args}, {bits}, {sg}, '{fam}')"
+                return f"_rp_checked_int({recv}, 0, {bits}, {sg}, 'neg')"
+            return f"_rp_checked_int({recv}, {args}, {bits}, {sg}, '{fam}')"
         if name.startswith("overflowing_") and name.split("_", 1)[1] in ("add", "sub", "mul", "div", "rem", "neg"):
             fam = name.split("_", 1)[1]
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
             sg = "True" if signed else "False"
             if fam == "neg":
-                return f"_rp_overflowing_int({rcv()}, 0, {bits}, {sg}, 'neg')"
-            return f"_rp_overflowing_int({rcv()}, {args}, {bits}, {sg}, '{fam}')"
+                return f"_rp_overflowing_int({recv}, 0, {bits}, {sg}, 'neg')"
+            return f"_rp_overflowing_int({recv}, {args}, {bits}, {sg}, '{fam}')"
         if name == "wrapping_neg":
             bits, signed = _INT_PARSE_SPEC.get(base(getattr(e.recv, "ty", "")), (64, True))
-            return f"_rp_wrap_int(-({rcv()}), {bits}, {'True' if signed else 'False'})"
+            return f"_rp_wrap_int(-({recv}), {bits}, {'True' if signed else 'False'})"
         if name == "nth":
-            return f"_rp_nth({rcv()}, {args}, {self.loc(e)})"
+            return f"_rp_nth({recv}, {args}, {self.loc(e)})"
         if name == "next":
-            return f"_rp_next({rcv()}, {self.loc(e)})"
+            return f"_rp_next({recv}, {self.loc(e)})"
         if name == "unwrap":
-            return f"_rp_unwrap({rcv()}, {self.loc(e)})"
+            return f"_rp_unwrap({recv}, {self.loc(e)})"
         if name == "expect":
-            return f"_rp_expect({rcv()}, {args}, {self.loc(e)})"
+            return f"_rp_expect({recv}, {args}, {self.loc(e)})"
         if name == "unwrap_or":
-            return f"_rp_unwrap_or({rcv()}, {args})"
+            return f"_rp_unwrap_or({recv}, {args})"
         if name == "is_some":
-            return f"isinstance({rcv()}, _RpSome)"
+            return f"isinstance({recv}, _RpSome)"
         if name == "is_none":
-            return f"({rcv()} is None)"
+            return f"({recv} is None)"
         if name == "is_ok":
-            return f"isinstance({rcv()}, _RpOk)"
+            return f"isinstance({recv}, _RpOk)"
         if name == "is_err":
-            return f"isinstance({rcv()}, _RpErr)"
-        if name == "push_str" or getattr(e, "call_kind", None) == "str_push":
-            target = self.gen_place(e.recv)
-            return f"({target} + {args})"
+            return f"isinstance({recv}, _RpErr)"
         if name == "sqrt":
-            return f"_rp_fsqrt({rcv()})"
+            return f"_rp_fsqrt({recv})"
         if name == "abs":
             if base(getattr(e.recv, "ty", "")) in _INT_SPEC:
-                return f"_rp_iabs({rcv()}, {self.loc(e)})"
-            return f"_rp_fabs({rcv()})"
+                return f"_rp_iabs({recv}, {self.loc(e)})"
+            return f"_rp_fabs({recv})"
         if name == "pow":
-            return f"_rp_ipow({rcv()}, {args}, {self.loc(e)})"
+            return f"_rp_ipow({recv}, {args}, {self.loc(e)})"
         if name in ("min", "max") and base(getattr(e.recv, "ty", "")) in _INT_SPEC:
-            return f"{name}({rcv()}, {args})"
+            return f"{name}({recv}, {args})"
         if name == "floor":
-            return f"_rp_math.floor({rcv()})"
+            return f"_rp_math.floor({recv})"
         if name == "ceil":
-            return f"_rp_math.ceil({rcv()})"
+            return f"_rp_math.ceil({recv})"
         if name == "round":
-            return f"round({rcv()})"
+            return f"round({recv})"
         if name == "powi":
-            return f"_rp_fpowi({rcv()}, {args})"
-        if name == "trim":
-            return f"{rcv()}.strip()"
+            return f"_rp_fpowi({recv}, {args})"
+        if name == "lines":
+            return f"_rp_lines({recv})"
+        if name in ("split_whitespace", "split_ascii_whitespace"):
+            return f"_rp_words({recv}, {name == 'split_ascii_whitespace'})"
+        if name in ("split_once", "rsplit_once"):
+            return f"_rp_split_once({recv}, {args}, {name == 'rsplit_once'})"
+        if name in ("strip_prefix", "strip_suffix"):
+            return f"_rp_strip({recv}, {args}, {name == 'strip_suffix'})"
+        if name in ("trim", "trim_start", "trim_end"):
+            method = {"trim": "strip", "trim_start": "lstrip", "trim_end": "rstrip"}[name]
+            return f"{recv}.{method}()"
         if name == "to_uppercase":
-            return f"{rcv()}.upper()"
+            return f"{recv}.upper()"
         if name == "to_lowercase":
-            return f"{rcv()}.lower()"
+            return f"{recv}.lower()"
         if name == "contains":
             if type_head(base(getattr(e.recv, "ty", "")))[0] == "HashSet":
-                return f"_rp_set_contains({rcv()}, {args})"
-            return f"_rp_contains({rcv()}, {args})"
+                return f"_rp_set_contains({recv}, {args})"
+            return f"_rp_contains({recv}, {args})"
         if name == "starts_with":
-            return f"{rcv()}.startswith({args})"
+            return f"{recv}.startswith({args})"
         if name == "ends_with":
-            return f"{rcv()}.endswith({args})"
+            return f"{recv}.endswith({args})"
         if name == "split":
-            return f"_rp_split({rcv()}, {args}, {self.loc(e)})"
+            return f"_rp_split({recv}, {args}, {self.loc(e)})"
         if name == "matches":
-            return f"_rp_matches({rcv()}, {args})"
+            return f"_rp_matches({recv}, {args})"
         if name == "replace":
-            return f"{rcv()}.replace({args})"
+            return f"{recv}.replace({args})"
         if name == "parse":
             ty = base(getattr(e, "ty", ""))
             head, targs = type_head(ty)
             target = targs[0] if head == "Result" and targs else ""
+            if target in ("bool", "char", "String", "f32", "f64"):
+                return f"_rp_parse_scalar({recv}, {target!r})"
             bits, signed = _INT_PARSE_SPEC.get(target, (64, True))
-            return f"_rp_parse_int({rcv()}, {bits}, {'True' if signed else 'False'})"
+            return f"_rp_parse_int({recv}, {bits}, {'True' if signed else 'False'})"
         if name in ("all", "any", "last", "eq", "for_each"):
             suffix = f", {args}" if args else ""
-            return f"_rp_iter_{name}({rcv()}{suffix})"
+            return f"_rp_iter_{name}({recv}{suffix})"
         adapters = {
             "map": "_rp_map", "filter": "_rp_filter", "filter_map": "_rp_filter_map",
             "fold": "_rp_fold", "enumerate": "_rp_enumerate",
@@ -1784,47 +2235,104 @@ class CodeGen:
             "chain": "_rp_chain", "scan": "_rp_scan", "zip": "_rp_zip",
         }
         if name == "collect" and getattr(e, "from_iter_fn", None):
-            return f"{e.from_iter_fn}({rcv()})"
+            if getattr(e, "collect_wrapper", None):
+                drop = self.drops.function(e.success_type) if self.needs_drop(e.success_type) else "None"
+                return f"_rp_collect_try({recv}, {e.collect_wrapper == 'Result'}, {e.from_iter_fn}, {drop})"
+            return f"{e.from_iter_fn}({recv})"
         if name in adapters:
             if name == "sum":
                 suffix = f", {self.loc(e)}" if not args else f", {args}"
             else:
                 suffix = f", {args}" if args else ""
-            return f"{adapters[name]}({rcv()}{suffix})"
+            return f"{adapters[name]}({recv}{suffix})"
         raise CompileError(f"internal codegen error: unhandled method `{name}`",
                            span=getattr(e, "span", None))
 
-    def _format_parts(self, fmt, explicit_nodes):
-        """Build (python_format_string, [generated_arg_expr, ...]) for a Rust
-        format string, expanding inline captures `{x}` to lookups."""
-        parts = parse_format(fmt or "")
-        explicit = [self.gen_expr(a) for a in explicit_nodes]
-        out_fmt = []
-        arg_list = []
-        ei = 0
-        for p in parts:
-            if p[0] == "lit":
-                out_fmt.append(p[1])
+    @staticmethod
+    def _debug_type(ty):
+        """Encode the type information Python values alone cannot preserve."""
+        ty = base(ty)
+        if ty == "()":
+            return ty
+        if is_tuple(ty):
+            children = tuple_elems(ty)
+        elif ty.startswith("["):
+            children = [(array_parts(ty) or (ty[1:-1],))[0]]
+        else:
+            children = type_head(ty)[1]
+        if not children:
+            return ty
+        return tuple(CodeGen._debug_type(t) for t in children)
+
+    def _format_parts(self, e, explicit_nodes):
+        nodes = explicit_nodes + e.format_captures
+        parts = []
+        for field in e.format_plan.parts:
+            if isinstance(field, str):
+                parts.append(field)
+                continue
+            i, options = field
+            ty = base(nodes[i].ty)
+            if options[-1].endswith("?"):
+                ty = self._debug_type(ty)
+            # Keep the common cases short in the standalone source.
+            if options[:-1] == (" ", "", "", False, False, None, None):
+                parts.append((i, options[-1], ty))
             else:
-                _, name, spec = p
-                out_fmt.append("{" + spec + "}")
-                if name:
-                    arg_list.append(self.lookup(name))
-                else:
-                    arg_list.append(explicit[ei])
-                    ei += 1
-        return "".join(out_fmt), arg_list
+                parts.append((i, options[-1], ty, *options[:-1]))
+        return tuple(parts), self._ordered(nodes)
+
+    @staticmethod
+    def _plain_format(parts, arguments):
+        """A verified plan of primitive displays can use Python's own formatter.
+
+        Rebuild only numeric fields. Escape the literal text, including Rust
+        braces, and keep arguments in source order even for repeated fields.
+        """
+        if not arguments:
+            return repr("".join(parts))
+        template = []
+        values = list(arguments)
+        boolean = set()
+        for part in parts:
+            if isinstance(part, str):
+                template.append(part.replace("{", "{{").replace("}", "}}"))
+                continue
+            if len(part) != 3:
+                return None
+            i, spec, ty = part
+            if spec not in ("", "?"):
+                return None
+            if ty == "bool":
+                boolean.add(i)
+            elif ty not in _INT_SPEC and (spec or ty not in ("str", "String", "char")):
+                return None
+            template.append("{" + str(i) + "}")
+        for i in boolean:
+            values[i] = f"('true' if {values[i]} else 'false')"
+        if template == ["{0}"] and len(values) == 1:
+            return f"str({values[0]})"
+        return f"{''.join(template)!r}.format({', '.join(values)})"
 
     def gen_write_macro(self, e):
-        target, wb = self._box_mut_string_arg(e.target)
+        target = (self._place_ref(e.target) if getattr(e, "borrow_target", False)
+                  else self._raw_expr(e.target))
         fn = "_rp_writeln" if e.newline else "_rp_write"
-        if e.fmt is None:
-            return self._apply_writebacks(f"{fn}({target}, '')", wb)
-        new_fmt, arg_list = self._format_parts(e.fmt, e.args)
-        text = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
-        return self._apply_writebacks(f"{fn}({target}, {text})", wb)
+        text = "''"
+        if e.fmt is not None:
+            new_fmt, arg_list = self._format_parts(e, e.args)
+            text = self._plain_format(new_fmt, arg_list)
+            if text is None:
+                text = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
+        if unwrap_generic(base(e.target.ty), "Vec") is not None:
+            fn = "_rp_write_all"
+            if e.newline:
+                text += " + '\\n'"
+        return f"{fn}({target}, {text})"
 
     def gen_macro(self, e):
+        if e.debug_only and self.release:
+            return "None"
         n = e.name
         loc = self.loc(e)
         if n == "matches":
@@ -1834,36 +2342,45 @@ class CodeGen:
             cond, _binds = self.gen_pattern(e.args[1], tmp)
             return f"({cond})"
         if n in ("assert", "assert_eq", "assert_ne"):
-            if n == "assert":
-                cond = self.gen_expr(e.args[0])
-                msg_nodes = e.args[1:]
-                base_call = "_rp_assert(" + cond
-            else:
-                left = self.gen_expr(e.args[0])
-                right = self.gen_expr(e.args[1])
-                msg_nodes = e.args[2:]
-                helper = "_rp_assert_eq" if n == "assert_eq" else "_rp_assert_ne"
-                base_call = f"{helper}({left}, {right}"
+            count = 1 if n == "assert" else 2
+            operands = self._ordered(e.args[:count])
+            helper = "_rp_" + n
             if e.fmt is None:
-                return f"{base_call}, None, {loc})"
-            new_fmt, arg_list = self._format_parts(e.fmt, msg_nodes)
-            msg = f"_rp_format({new_fmt!r}" + "".join(", " + a for a in arg_list) + ")"
-            return f"{base_call}, {msg}, {loc})"
+                return f"{helper}({', '.join(operands)}, None, {loc})"
+            # Formatting arguments (including blocks and calls) are lazy.
+            values = [self.save_value(v, "assert") for v in operands]
+            if n == "assert":
+                failure = "not " + values[0]
+            else:
+                op = "!=" if n == "assert_eq" else "=="
+                failure = f"{values[0]} {op} {values[1]}"
+            self.emit(f"if {failure}:")
+            self.ind += 1
+            fmt, args = self._format_parts(e, e.args[count:])
+            msg = f"_rp_format({fmt!r}" + "".join(", " + a for a in args) + ")"
+            self.emit(f"{helper}({', '.join(values)}, {msg}, {loc})")
+            self.ind -= 1
+            return "None"
         if n in ("println", "print", "eprintln", "eprint", "format", "panic", "unreachable"):
             if n in ("panic", "unreachable") and e.fmt is None:
                 msg = "explicit panic" if n == "panic" else "internal error: entered unreachable code"
                 return f"_rp_panic({msg!r}, {loc})"
-            new_fmt, arg_list = self._format_parts(e.fmt, e.args)
+            new_fmt, arg_list = self._format_parts(e, e.args)
+            text = self._plain_format(new_fmt, arg_list)
+            if text is not None:
+                if n in ("panic", "unreachable"):
+                    return f"_rp_panic({text}, {loc})"
+                if n == "format":
+                    return text
+                stream = "stderr" if n.startswith("e") else "stdout"
+                end = "\\n" if n.endswith("ln") else ""
+                return f"print({text}, end='{end}', file=_rp_sys.{stream})"
             arg_suffix = "".join(", " + a for a in arg_list)
             if n == "println":
-                if e.fmt is None:
-                    return "_rp_println_raw()"
                 return f"_rp_println({new_fmt!r}{arg_suffix})"
             if n == "print":
                 return f"_rp_print({new_fmt!r}{arg_suffix})"
             if n == "eprintln":
-                if e.fmt is None:
-                    return "_rp_eprintln_raw()"
                 return f"_rp_eprintln({new_fmt!r}{arg_suffix})"
             if n == "eprint":
                 return f"_rp_eprint({new_fmt!r}{arg_suffix})"
@@ -1872,10 +2389,10 @@ class CodeGen:
             return f"_rp_panic(_rp_format({new_fmt!r}{arg_suffix}), {loc})"
         if n == "vec":
             if e.repeat:
-                tmp = self.fresh("arr")
-                self.emit(f"{tmp} = {self.gen_expr(e.args[0])}")
-                cnt = self.gen_expr(e.args[1])
-                return f"[_rp_cp({tmp}) for _ in range({cnt})]"
-            return "[" + ", ".join(self.gen_typed_value(a) for a in e.args) + "]"
+                value, count = self._ordered(e.args, transfer=True)
+                elem = e.args[0].ty
+                drop = self.drops.function(elem) if self.needs_drop(elem) else "None"
+                return f"_rp_vec_repeat({value}, {count}, {drop})"
+            return "[" + ", ".join(self._ordered(e.args, transfer=True)) + "]"
         raise CompileError(f"internal codegen error: unhandled macro `{n}!`",
                            span=getattr(e, "span", None))

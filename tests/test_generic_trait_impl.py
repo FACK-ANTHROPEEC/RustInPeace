@@ -1,8 +1,6 @@
 """Unit tests for generic trait impl collection (`impl<T> Trait for Type<T>`).
 
-Note: `parser.py:parse_impl` currently still rejects generic trait impl syntax
-at parse time, so these tests build `A.ImplBlock` directly on top of parsed
-trait/struct definitions to test `checker_collect._collect_trait_impl` directly.
+Build selected impls by hand to exercise collection independently of parsing.
 """
 import unittest
 
@@ -64,7 +62,7 @@ fn main() {}
         items.append(A.ImplBlock(
             target="Boxed",
             methods=[method],
-            tparams=[A.TypeParam("T", [])],
+            tparams=[A.TypeParam("T", ["Copy"])],
             args=["T"],
             trait_name="Producer",
             assoc={"Output": "T"},

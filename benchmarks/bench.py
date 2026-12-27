@@ -1,84 +1,99 @@
 #!/usr/bin/env python3
-"""Blazingly slow: a real benchmark, measured on this machine, no numbers made up.
+"""Time verified, standalone programs. Startup is included, compilation is not."""
+from __future__ import annotations
 
-    python benchmarks/bench.py
-
-Compares `rustc -O` against `rustinpeace` (CPython backend) on a few small
-programs: recursive fib, hello world, a 2M-iteration loop and 20k string pushes.
-If rustc is not installed, only our side is measured (and we still win,
-at losing).
-"""
+import argparse
+import json
 import os
 import platform
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNS = 5
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from rustinpeace import compile_file  # noqa: E402
 
 CASES = [
-    ("fib(32)", "examples/bench_fib.rs", "bench_fib"),
-    ("hello world", "examples/bench_hello.rs", "bench_hello"),
-    ("loop 2M", "examples/bench_loop.rs", "bench_loop"),
-    ("string 20k", "examples/bench_string.rs", "bench_string"),
+    ("fib(32)", "bench_fib", b"2178309\n"),
+    ("hello world", "bench_hello", b"Hello, world!\n"),
+    ("loop 2M", "bench_loop", b"1999999000000\n"),
+    ("string 20k", "bench_string", b"80000\n"),
 ]
 
 
-def time_cmd(cmd, runs=RUNS):
-    times = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        subprocess.run(cmd, cwd=str(ROOT), stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, check=True)
-        times.append(time.perf_counter() - t0)
-    return statistics.median(times), min(times), max(times)
+def measure(commands, expected, runs, cwd):
+    """Alternate the order of process launches and check every observation."""
+    observations = {key: [] for key in commands}
+    keys = list(commands)
+    for trial in range(runs):
+        for key in keys:
+            start = time.perf_counter_ns()
+            result = subprocess.run(commands[key], cwd=cwd, capture_output=True, timeout=120)
+            seconds = (time.perf_counter_ns() - start) / 1e9
+            if result.returncode or result.stdout != expected or result.stderr:
+                raise RuntimeError(f"{key} produced unexpected output on run {trial + 1}: "
+                                   f"exit {result.returncode}, {result.stdout!r}, {result.stderr!r}")
+            observations[key].append(seconds)
+        keys.reverse()
+    return {name: {"median_s": statistics.median(times), "min_s": min(times), "max_s": max(times)}
+            for name, times in observations.items()}
 
 
-def main():
-    os.chdir(ROOT)
+def benchmark(runs=5):
     rustc = shutil.which("rustc")
-    rows = []
-    for label, src, stem in CASES:
-        result = subprocess.run(
-            [sys.executable, "-m", "rustinpeace", "build", src],
-            capture_output=True, text=True)
-        if result.returncode != 0:
-            print(result.stderr)
-            return 1
-        ours = time_cmd([sys.executable, f"target/debug/{stem}.py"])
-        if rustc:
-            exe = Path("target") / (f"{stem}.exe" if os.name == "nt" else stem)
-            subprocess.run([rustc, "-O", src, "-o", str(exe)], cwd=str(ROOT),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            rust = time_cmd([str(exe.resolve())])
-            ratio = ours[0] / rust[0] if rust[0] > 0 else float("inf")
-            rows.append((label, rust[0], ours[0], ratio))
-        else:
-            rows.append((label, None, ours[0], None))
+    report = {
+        "machine": f"{platform.system()} {platform.release()} {platform.machine()}",
+        "python": f"{platform.python_implementation()} {platform.python_version()} -I -S -OO",
+        "rustc": (subprocess.check_output([rustc, "-V"], encoding="utf-8").strip() + " -O"
+                  if rustc else None),
+        "runs": runs,
+        "cases": [],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        for label, stem, expected in CASES:
+            src = ROOT / "examples" / (stem + ".rs")
+            script = Path(tmp) / (stem + ".py")
+            script.write_bytes(compile_file(src, release=True).encode("utf-8"))
+            commands = {"rustinpeace": [sys.executable, "-I", "-S", "-OO", str(script)]}
+            if rustc:
+                binary = Path(tmp) / (stem + (".exe" if os.name == "nt" else ""))
+                subprocess.run([rustc, "--edition=2021", "-O", str(src), "-o", str(binary)],
+                               cwd=tmp, check=True, timeout=120)
+                commands["native"] = [str(binary)]
+            times = measure(commands, expected, runs, tmp)
+            row = {"name": label, "script_bytes": script.stat().st_size, **times}
+            if rustc:
+                row["slowdown"] = times["rustinpeace"]["median_s"] / times["native"]["median_s"]
+            report["cases"].append(row)
+    return report
 
-    print("benchmark: median of %d runs" % RUNS)
-    print("machine:   %s %s, %s, CPython %s" % (
-        platform.system(), platform.release(), platform.machine(),
-        platform.python_version()))
-    print()
-    w = max(len(label) for label, _, _, _ in rows)
-    if rustc:
-        print("  %-*s  %10s  %12s  %9s" % (w, "case", "rustc -O", "rustinpeace", "slowdown"))
-        print("  " + "-" * (w + 38))
-        for label, rt, ot, ratio in rows:
-            rs = "%.4f s" % rt if rt is not None else "n/a"
-            ratio_s = "%.0fx" % ratio if ratio is not None else "n/a"
-            print("  %-*s  %10s  %12s  %9s" % (w, label, rs, "%.4f s" % ot, ratio_s))
-    else:
-        print("  %-*s  %12s" % (w, "case", "rustinpeace"))
-        print("  " + "-" * (w + 16))
-        for label, _, ot, _ in rows:
-            print("  %-*s  %12s" % (w, label, "%.4f s" % ot))
-    print()
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=5, help="runs per implementation and case")
+    parser.add_argument("--json", action="store_true", help="include min/max time and script sizes")
+    args = parser.parse_args(argv)
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    report = benchmark(args.runs)
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"Median of {args.runs} runs, including process startup. All outputs verified.")
+    print(report["machine"], report["python"], report["rustc"] or "(rustc unavailable)")
+    print(f"{'case':<16} {'rustc -O':>11} {'rustinpeace':>13} {'slowdown':>10} {'script':>10}")
+    for row in report["cases"]:
+        native = f"{row['native']['median_s']:.5f} s" if "native" in row else "-"
+        ratio = f"{row['slowdown']:.1f}x" if "slowdown" in row else "-"
+        print(f"{row['name']:<16} {native:>11} {row['rustinpeace']['median_s']:>11.5f} s "
+              f"{ratio:>10} {row['script_bytes']:>8} B")
     print("Blazingly slow, as advertised.")
     return 0
 

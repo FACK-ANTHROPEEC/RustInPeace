@@ -14,6 +14,8 @@ from rustinpeace.cfg import (
     definite_return_check,
     find_unreachable_blocks,
     liveness_analysis,
+    local_liveness,
+    validate_cfg,
     may_move_errors,
 )
 from rustinpeace.lexer import lex
@@ -189,6 +191,99 @@ class CfgTests(unittest.TestCase):
         self.assertEqual(len(ret_blocks), 1)
         self.assertEqual(live_out[ret_blocks[0]], set())
         self.assertEqual(live_in[ret_blocks[0]], {"x"})
+
+    def test_conditional_initializer_defines_variable_only_at_join(self):
+        fn = _parse_fn("fn f(x:bool, a:i32, b:i32)->i32 { let v = if x {a} else {b}; v }", "f")
+        graph = build_cfg(fn)
+        self.assertEqual(validate_cfg(graph), [])
+        self.assertTrue(definite_return_check(graph))
+        entry = graph.blocks[graph.entry]
+        self.assertEqual(entry.terminator, "branch")
+        left, right = entry.succs
+        live, _ = local_liveness(graph)
+        self.assertEqual(live[entry.id], {"x", "a", "b"})
+        self.assertEqual(live[left], {"a"})
+        self.assertEqual(live[right], {"b"})
+        join = graph.blocks[left].succs[0]
+        self.assertFalse(live[join])
+        self.assertIsNone(graph.blocks[join].stmts[0].value)
+        self.assertIsInstance(fn.body.stmts[0].value, A.IfExpr)
+
+    def test_boolean_branch_does_not_force_the_second_operand(self):
+        for op, rhs, skip in [("&&", 0, 1), ("||", 1, 0)]:
+            fn = _parse_fn("fn f(a:bool,b:bool) -> bool { let v = a " + op + " b; v }", "f")
+            graph = build_cfg(fn)
+            entry = graph.blocks[graph.entry]
+            self.assertEqual(entry.terminator, "branch")
+            live, _ = local_liveness(graph)
+            self.assertEqual(live[entry.succs[rhs]], {"b"})
+            self.assertEqual(live[entry.succs[skip]], set())
+            self.assertEqual(validate_cfg(graph), [])
+
+    def test_nested_try_and_early_return_in_arguments(self):
+        graph = build_cfg(_parse_fn("""
+            fn f(x:Option<i32>, y:Option<i32>) -> Option<i32> {
+                let sum = combine(x?, y?);
+                Some(sum)
+            }
+        """, "f"))
+        self.assertEqual(validate_cfg(graph), [])
+        self.assertEqual(len([b for b in graph.blocks.values() if b.terminator == "branch"]), 2)
+        self.assertEqual(len([b for b in graph.blocks.values() if b.terminator == "return"]), 3)
+        entry = graph.blocks[graph.entry]
+        self.assertEqual(graph.blocks[entry.succs[1]].terminator, "return")
+        live, _ = local_liveness(graph)
+        self.assertEqual(live[entry.succs[0]], {"y"})
+        self.assertEqual(live[entry.succs[1]], set())
+
+    def test_guard_falls_through_to_remaining_patterns(self):
+        graph = build_cfg(_parse_fn("""
+            fn f(x:Option<i32>, limit:i32) -> i32 {
+                match x { Some(v) if v > limit => v, Some(n) => n + 1, None => 0 }
+            }
+        """, "f"))
+        entry = graph.blocks[graph.entry]
+        guard, retry = entry.succs
+        self.assertEqual(graph.blocks[guard].terminator, "branch")
+        self.assertEqual(graph.blocks[guard].succs[1], retry)
+        self.assertEqual(graph.blocks[retry].terminator, "switch")
+        self.assertEqual(len(graph.blocks[retry].succs), 2)
+        live, _ = local_liveness(graph)
+        self.assertEqual(live[entry.id], {"x", "limit"})
+        self.assertEqual(live[guard], {"limit"})
+        self.assertEqual(validate_cfg(graph), [])
+
+    def test_patterns_and_captured_format_names(self):
+        graph = build_cfg(_parse_fn("""
+            fn f(data:Vec<i32>, prefix:String) {
+                for item in data {
+                    let Some(v) = lookup(item) else { continue; };
+                    println!("{prefix} {v}");
+                }
+            }
+        """, "f"))
+        live, _ = local_liveness(graph)
+        self.assertEqual(live[graph.entry], {"data", "prefix"})
+        self.assertFalse(find_unreachable_blocks(graph))
+        self.assertEqual(validate_cfg(graph), [])
+
+    def test_loop_value_and_closure_boundaries(self):
+        graph = build_cfg(_parse_fn("""
+            fn f(flag:bool) -> i32 {
+                let result = loop { if flag { break 7; } else { break 2; } };
+                let closure = |local| { if local == 0 { return 1; } local };
+                closure(result)
+            }
+        """, "f"))
+        self.assertEqual(validate_cfg(graph), [])
+        self.assertEqual(len([b for b in graph.blocks.values() if b.terminator == "branch"]), 1)
+        self.assertEqual(local_liveness(graph)[0][graph.entry], {"flag"})
+
+    def test_broken_graph_is_rejected(self):
+        graph = Cfg("oops", 0, {0: BasicBlock(0, terminator="branch", succs=[1])})
+        issues = validate_cfg(graph)
+        self.assertTrue(any("invalid successors" in problem for problem in issues))
+        self.assertTrue(any("inconsistent successor" in problem for problem in issues))
 
     def test_may_move_errors_branch_move(self):
         bad = _parse_fn(

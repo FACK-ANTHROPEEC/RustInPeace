@@ -5,21 +5,58 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: windows-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Run test suite
+          python-version: ${{ matrix.python }}
+      - name: Unit, corpus and recorded parity tests
         run: python -m unittest discover -s tests -v
-      - name: Differential parity against system rustc
-        run: python tools/parity.py
-      - name: Smoke-run an example
-        run: python -m rustinpeace run examples/fib.rs
+      - name: Exercise the installed CLI and a standalone artifact
+        run: |
+          python -m pip install --no-deps .
+          rustinpeace build --release examples/leaderboard.rs
+          python -I -S target/release/leaderboard.py
+          rustinpeace test examples/word-index --all-features
+          python tools/bundle.py
+          python -I -S target/rustinpeace.pyz run examples/railboard -- 08:15
+      - name: Check malformed input handling
+        run: python tools/stress.py --seed 387162 --count 2000
+
+  reference:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.98.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Select the compiler used to record golden.json
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+      - name: Compare every parity case to a live compiler
+        run: python tools/parity.py --require-rustc
+      - name: Compare generated programs, examples and third-party corpus
+        run: python tools/differential.py --count 32 --examples --corpus
+      - name: Compare local packages with offline Cargo
+        run: |
+          python -m unittest discover -s tests -p test_word_index.py -v
+          python -m unittest discover -s tests -p test_path_dependencies.py -v

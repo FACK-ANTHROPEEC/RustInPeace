@@ -117,6 +117,14 @@ class ArrayType(Type):
 
 
 @dataclass(frozen=True)
+class PendingArrayType(Type):
+    """Array prior to constant evaluation. The length key selects an AST node."""
+
+    elem: Type
+    length: str
+
+
+@dataclass(frozen=True)
 class SliceType(Type):
     """Unsized slice type (`[T]`)."""
 
@@ -172,6 +180,12 @@ WILDCARD = WildcardType()
 # ------------------------------------------------------------------ Formatting
 
 
+def compact_tuple(elements) -> str:
+    """A comma distinguishes a singleton tuple from a parenthesized type."""
+    parts = tuple(elements)
+    return "(" + ",".join(parts) + ("," if len(parts) == 1 else "") + ")"
+
+
 def format_type(t: Type) -> str:
     """Format a structured `Type` into canonical Rust type syntax."""
     if isinstance(t, PrimType):
@@ -197,7 +211,7 @@ def format_type(t: Type) -> str:
         if len(t.elems) == 1:
             return f"({format_type(t.elems[0])},)"
         return "(" + ", ".join(format_type(e) for e in t.elems) + ")"
-    if isinstance(t, ArrayType):
+    if isinstance(t, (ArrayType, PendingArrayType)):
         return f"[{format_type(t.elem)}; {t.length}]"
     if isinstance(t, SliceType):
         return f"[{format_type(t.elem)}]"
@@ -385,6 +399,15 @@ class _TypeParser:
         elem = self._parse_type()
         if self._peek() == ";":
             self.pos += 1
+            if self._peek() == "@":
+                start = self.pos
+                self.pos += 1
+                self._read_int()
+                self._expect(".")
+                self._read_int()
+                key = self.src[start:self.pos]
+                self._expect("]")
+                return PendingArrayType(elem, key)
             length = self._read_int()
             self._expect("]")
             return ArrayType(elem=elem, length=length)
@@ -654,9 +677,9 @@ def subst_type_params(t: Type, mapping: Mapping[str, Type]) -> Type:
     if isinstance(t, TupleType):
         new_elems = tuple(subst_type_params(e, mapping) for e in t.elems)
         return t if new_elems == t.elems else TupleType(new_elems)
-    if isinstance(t, ArrayType):
+    if isinstance(t, (ArrayType, PendingArrayType)):
         new_elem = subst_type_params(t.elem, mapping)
-        return t if new_elem is t.elem else ArrayType(new_elem, t.length)
+        return t if new_elem is t.elem else type(t)(new_elem, t.length)
     if isinstance(t, SliceType):
         new_elem = subst_type_params(t.elem, mapping)
         return t if new_elem is t.elem else SliceType(new_elem)
@@ -795,8 +818,17 @@ class InferCtx:
         """Structurally unify `a` and `b`.
 
         Returns `(True, unified_type)` on success, or `(False, resolved_a)` on mismatch.
-        Performs an occurs check before binding an `InferVar`.
+        Performs an occurs check before binding an `InferVar`. Constraints
+        from an unsuccessful attempt never escape into the next candidate.
         """
+        previous = self._bindings.copy()
+        ok, result = self._unify(a, b, coerce_never=coerce_never)
+        if not ok:
+            self._bindings = previous
+            return False, self.resolve(a)
+        return True, result
+
+    def _unify(self, a: Type, b: Type, *, coerce_never: Optional[bool]):
         use_never = self.coerce_never if coerce_never is None else coerce_never
         ra = self.resolve(a)
         rb = self.resolve(b)
@@ -834,7 +866,7 @@ class InferCtx:
         if isinstance(ra, RefType) and isinstance(rb, RefType):
             if ra.mut != rb.mut:
                 return False, ra
-            ok, inner = self.unify(ra.inner, rb.inner, coerce_never=use_never)
+            ok, inner = self._unify(ra.inner, rb.inner, coerce_never=use_never)
             return (True, RefType(inner, mut=ra.mut)) if ok else (False, ra)
 
         if isinstance(ra, TupleType) and isinstance(rb, TupleType):
@@ -842,7 +874,7 @@ class InferCtx:
                 return False, ra
             unified_elems: list[Type] = []
             for ea, eb in zip(ra.elems, rb.elems):
-                ok, u = self.unify(ea, eb, coerce_never=use_never)
+                ok, u = self._unify(ea, eb, coerce_never=use_never)
                 if not ok:
                     return False, ra
                 unified_elems.append(u)
@@ -851,11 +883,11 @@ class InferCtx:
         if isinstance(ra, ArrayType) and isinstance(rb, ArrayType):
             if ra.length != rb.length:
                 return False, ra
-            ok, elem = self.unify(ra.elem, rb.elem, coerce_never=use_never)
+            ok, elem = self._unify(ra.elem, rb.elem, coerce_never=use_never)
             return (True, ArrayType(elem, ra.length)) if ok else (False, ra)
 
         if isinstance(ra, SliceType) and isinstance(rb, SliceType):
-            ok, elem = self.unify(ra.elem, rb.elem, coerce_never=use_never)
+            ok, elem = self._unify(ra.elem, rb.elem, coerce_never=use_never)
             return (True, SliceType(elem)) if ok else (False, ra)
 
         if isinstance(ra, NamedType) and isinstance(rb, NamedType):
@@ -863,7 +895,7 @@ class InferCtx:
                 return False, ra
             unified_args: list[Type] = []
             for aa, ab in zip(ra.args, rb.args):
-                ok, u = self.unify(aa, ab, coerce_never=use_never)
+                ok, u = self._unify(aa, ab, coerce_never=use_never)
                 if not ok:
                     return False, ra
                 unified_args.append(u)
@@ -872,7 +904,7 @@ class InferCtx:
         if isinstance(ra, AssocType) and isinstance(rb, AssocType):
             if ra.name != rb.name or ra.trait != rb.trait:
                 return False, ra
-            ok, base = self.unify(ra.base, rb.base, coerce_never=use_never)
+            ok, base = self._unify(ra.base, rb.base, coerce_never=use_never)
             return (True, AssocType(base, ra.name, ra.trait)) if ok else (False, ra)
 
         if isinstance(ra, FnType) and isinstance(rb, FnType):
@@ -880,11 +912,11 @@ class InferCtx:
                 return False, ra
             unified_params: list[Type] = []
             for pa, pb in zip(ra.params, rb.params):
-                ok, u = self.unify(pa, pb, coerce_never=use_never)
+                ok, u = self._unify(pa, pb, coerce_never=use_never)
                 if not ok:
                     return False, ra
                 unified_params.append(u)
-            ok, ret = self.unify(ra.ret, rb.ret, coerce_never=use_never)
+            ok, ret = self._unify(ra.ret, rb.ret, coerce_never=use_never)
             if not ok:
                 return False, ra
             return True, FnType(tuple(unified_params), ret)

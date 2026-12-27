@@ -1,0 +1,14 @@
+[package]
+name = "word-index"
+version = "0.1.0"
+edition = "2021"
+default-run = "word-index"
+publish = false
+
+[features]
+default = ["lowercase"]
+lowercase = []
+
+[[bin]]
+name = "summary"
+path = "src/summary.rs"

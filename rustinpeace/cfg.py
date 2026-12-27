@@ -16,6 +16,7 @@ import dataclasses
 from typing import Callable
 
 from . import ast_nodes as A
+from .places import bound_names, names_in
 
 
 _DIVERGING_MACROS = frozenset({"panic", "unreachable", "todo", "unimplemented"})
@@ -35,6 +36,54 @@ class Cfg:
     fn_name: str
     entry: int
     blocks: dict = field(default_factory=dict)
+    parameters: tuple = ()
+
+
+@dataclass
+class FlowStep:
+    """Part of a statement whose other operands live in different blocks."""
+    kind: str
+    span: A.Span
+    defines: tuple = ()
+    uses: tuple = ()
+
+
+def _operands(expr):
+    """Direct, eagerly evaluated operands in source order. Closures are opaque."""
+    if isinstance(expr, A.Binary):
+        return (expr.left, expr.right)
+    if isinstance(expr, (A.Unary, A.Cast)):
+        return (expr.expr,)
+    if isinstance(expr, A.Call):
+        return (expr.callee, *expr.args)
+    if isinstance(expr, A.MethodCall):
+        return (expr.recv, *expr.args)
+    if isinstance(expr, A.Index):
+        return (expr.recv, expr.index)
+    if isinstance(expr, A.Field):
+        return (expr.recv,)
+    if isinstance(expr, A.Macro):
+        return tuple(expr.args)
+    if isinstance(expr, A.WriteMacro):
+        return (expr.target, *expr.args)
+    if isinstance(expr, A.StructLit):
+        return (*[v for _, v in expr.fields], expr.update)
+    if isinstance(expr, A.Range):
+        return (expr.start, expr.end)
+    if isinstance(expr, (A.ArrayLit, A.TupleLit)):
+        return tuple(expr.items)
+    if isinstance(expr, A.Assign):
+        return (expr.value, expr.place)
+    return ()
+
+
+def _has_flow(expr):
+    if isinstance(expr, (A.IfExpr, A.IfLetExpr, A.MatchExpr, A.BlockExpr, A.Loop,
+                         A.Break, A.Continue, A.Return, A.TryExpr)):
+        return True
+    if isinstance(expr, A.Binary) and expr.op in ("&&", "||"):
+        return True
+    return _is_diverging_expr(expr) or any(_has_flow(v) for v in _operands(expr))
 
 
 def _is_diverging_expr(expr) -> bool:
@@ -50,57 +99,10 @@ def _is_diverging_expr(expr) -> bool:
     return False
 
 
-def _let_pat_names(pat) -> set:
-    if pat is None:
-        return set()
-    out = set()
-    if getattr(pat, "items", None) is not None:
-        for item in pat.items:
-            out |= _let_pat_names(item)
-    elif getattr(pat, "name", None) and pat.name != "_":
-        out.add(pat.name)
-    return out
-
-
-def _pat_names(pat) -> set:
-    if pat is None:
-        return set()
-    out = set()
-    if isinstance(pat, (A.PatIdent, A.PatAt)):
-        if pat.name and pat.name != "_":
-            out.add(pat.name)
-    if dataclasses.is_dataclass(pat) and not isinstance(pat, type):
-        for f in dataclasses.fields(pat):
-            if f.name == "span":
-                continue
-            out |= _pat_names(getattr(pat, f.name))
-    elif isinstance(pat, (list, tuple)):
-        for x in pat:
-            out |= _pat_names(x)
-    return out
-
-
-def _idents_in(node) -> set:
-    """Collect all `A.Ident` names referenced within `node`."""
-    out = set()
-
-    def walk(x):
-        if x is None:
-            return
-        if isinstance(x, A.Ident):
-            out.add(x.name)
-            return
-        if dataclasses.is_dataclass(x) and not isinstance(x, type):
-            for f in dataclasses.fields(x):
-                if f.name == "span":
-                    continue
-                walk(getattr(x, f.name))
-        elif isinstance(x, (list, tuple)):
-            for y in x:
-                walk(y)
-
-    walk(node)
-    return out
+# The structured checker and the inspection graph share capture and
+# binding discovery (including names inside format strings).
+_pat_names = bound_names
+_idents_in = names_in
 
 
 def _moved_idents_in_expr(expr) -> set:
@@ -131,6 +133,8 @@ def _moved_idents_in_expr(expr) -> set:
                     walk(arg)
             return
         if isinstance(x, A.StructLit):
+            if x.update is not None:
+                walk(x.update)
             for _fname, fval in x.fields:
                 if isinstance(fval, A.Ident):
                     out.add(fval.name)
@@ -189,10 +193,12 @@ def _moved_idents_in_expr(expr) -> set:
 
 def _stmt_defs_uses(stmt) -> tuple:
     """Return `(defs, uses)` variable-name sets for a single CFG statement."""
+    if isinstance(stmt, FlowStep):
+        return set(stmt.defines), set(stmt.uses)
     if isinstance(stmt, A.Let):
         uses = _idents_in(stmt.value)
         if stmt.pat is not None:
-            defs = _let_pat_names(stmt.pat)
+            defs = _pat_names(stmt.pat)
         elif stmt.name and stmt.name != "_":
             defs = {stmt.name}
         else:
@@ -213,14 +219,18 @@ def _stmt_defs_uses(stmt) -> tuple:
 
 def _stmt_move_effects(stmt) -> tuple:
     """Return `(uses, moves, kills)` for a single CFG statement."""
+    if isinstance(stmt, FlowStep):
+        return set(stmt.uses), set(), set(stmt.defines)
     if isinstance(stmt, A.Let):
         uses = _idents_in(stmt.value)
+        if stmt.name == "_" or isinstance(stmt.pat, A.PatWild):
+            return uses, set(), set()
         if isinstance(stmt.value, A.Ident):
             moves = {stmt.value.name}
         else:
             moves = _moved_idents_in_expr(stmt.value)
         if stmt.pat is not None:
-            kills = _let_pat_names(stmt.pat)
+            kills = _pat_names(stmt.pat)
         elif stmt.name and stmt.name != "_":
             kills = {stmt.name}
         else:
@@ -273,268 +283,294 @@ class _CfgBuilder:
             self.add_edge(bb, t)
         self.closed = True
 
-    def ensure_open(self, spawn: bool = False):
-        if self.closed and spawn:
-            self.cur = self.new_block()
-            self.closed = False
+    def start(self, block):
+        self.cur = block
+        self.closed = False
 
-    def lower_block(self, block: A.Block, has_more_after: bool = False):
-        items = list(block.stmts)
-        if block.tail is not None:
-            items.append(block.tail)
-        for idx, item in enumerate(items):
-            more = (idx + 1 < len(items)) or has_more_after
+    def join(self, block):
+        if block.preds:
+            self.start(block)
+        else:
+            del self.cfg.blocks[block.id]
+            self.closed = True
+
+    def bind(self, pattern, span, name=None):
+        names = bound_names(pattern)
+        if name and name != "_":
+            names.add(name)
+        if names:
+            self.cur.stmts.append(FlowStep("BindPattern", span, tuple(sorted(names))))
+
+    def lower_block(self, block):
+        for stmt in block.stmts:
             if self.closed:
-                # Start an unreachable block so dead statements remain visible to
-                # `find_unreachable_blocks`.
-                self.cur = self.new_block()
-                self.closed = False
-            if idx == len(block.stmts) and block.tail is not None:
-                self.lower_expr_stmt(item, has_more_after=has_more_after)
-            else:
-                self.lower_stmt(item, has_more_after=more)
+                # Retain dead source in disconnected blocks for inspection.
+                self.start(self.new_block())
+            self.lower_stmt(stmt)
+        if block.tail is not None:
+            if self.closed:
+                self.start(self.new_block())
+            self.lower_expr(block.tail)
 
-    def lower_stmt(self, stmt, has_more_after: bool = False):
+    def lower_stmt(self, stmt):
         if isinstance(stmt, A.Return):
+            if _has_flow(stmt.expr):
+                self.lower_expr(stmt.expr)
+                if self.closed:
+                    return
+                stmt = dataclasses.replace(stmt, expr=None)
             self.cur.stmts.append(stmt)
             self.terminate(self.cur, "return")
-            return
-        if isinstance(stmt, A.Break):
+        elif isinstance(stmt, (A.Break, A.Continue)):
+            if isinstance(stmt, A.Break) and stmt.value is not None:
+                self.lower_expr(stmt.value)
+                if self.closed:
+                    return
+            self.cur.stmts.append(FlowStep(type(stmt).__name__, stmt.span))
             if self.loop_stack:
-                brk_bb, _cont_bb = self.loop_stack[-1]
-                self.terminate(self.cur, "goto", brk_bb)
+                target = self.loop_stack[-1][int(isinstance(stmt, A.Continue))]
+                self.terminate(self.cur, "goto", target)
             else:
                 self.terminate(self.cur, "diverge")
-            return
-        if isinstance(stmt, A.Continue):
-            if self.loop_stack:
-                _brk_bb, cont_bb = self.loop_stack[-1]
-                self.terminate(self.cur, "goto", cont_bb)
-            else:
-                self.terminate(self.cur, "diverge")
-            return
-        if isinstance(stmt, A.UnsafeStmt):
-            self.lower_block(stmt.body, has_more_after=has_more_after)
-            return
-        if isinstance(stmt, A.While):
-            self.lower_while(stmt)
-            return
-        if isinstance(stmt, A.WhileLet):
-            self.lower_while_let(stmt)
-            return
-        if isinstance(stmt, A.Loop):
+        elif isinstance(stmt, A.UnsafeStmt):
+            self.lower_block(stmt.body)
+        elif isinstance(stmt, (A.While, A.WhileLet, A.Loop, A.For)):
             self.lower_loop(stmt)
-            return
-        if isinstance(stmt, A.For):
-            self.lower_for(stmt)
-            return
-        if isinstance(stmt, A.ExprStmt):
-            self.lower_expr_stmt(stmt.expr, has_more_after=has_more_after)
-            return
-        if isinstance(stmt, A.Let):
+        elif isinstance(stmt, A.ExprStmt):
+            self.lower_expr(stmt.expr)
+        elif isinstance(stmt, A.Let):
+            if stmt.else_block is not None or _has_flow(stmt.value):
+                self.lower_expr(stmt.value)
+                if self.closed:
+                    return
+                if stmt.else_block is not None:
+                    success, failure = self.new_block(), self.new_block()
+                    self.terminate(self.cur, "branch", success, failure)
+                    self.start(failure)
+                    self.lower_block(stmt.else_block)
+                    if not self.closed:
+                        self.terminate(self.cur, "diverge")
+                    self.start(success)
+                # The initialization has already been evaluated. Only the
+                # definition belongs in the continuation after the join.
+                stmt = dataclasses.replace(stmt, value=None, else_block=None)
             self.cur.stmts.append(stmt)
-            if _is_diverging_expr(stmt.value):
-                self.terminate(self.cur, "diverge")
-            return
-        self.cur.stmts.append(stmt)
+        else:
+            self.lower_expr(stmt)
 
-    def lower_expr_stmt(self, expr, has_more_after: bool = False):
-        if isinstance(expr, A.Return):
-            self.lower_stmt(expr, has_more_after=has_more_after)
+    def lower_expr(self, expr):
+        if expr is None:
             return
-        if isinstance(expr, A.Break):
-            self.lower_stmt(expr, has_more_after=has_more_after)
-            return
-        if isinstance(expr, A.Continue):
-            self.lower_stmt(expr, has_more_after=has_more_after)
-            return
-        if isinstance(expr, A.BlockExpr):
-            self.lower_block(expr.block, has_more_after=has_more_after)
-            return
-        if isinstance(expr, (A.IfExpr, A.IfLetExpr)):
+        if isinstance(expr, (A.Return, A.Break, A.Continue, A.Loop)):
+            self.lower_stmt(expr)
+        elif isinstance(expr, A.BlockExpr):
+            self.lower_block(expr.block)
+        elif isinstance(expr, (A.IfExpr, A.IfLetExpr)):
             self.lower_if(expr)
-            return
-        if isinstance(expr, A.MatchExpr):
+        elif isinstance(expr, A.MatchExpr):
             self.lower_match(expr)
-            return
-        if _is_diverging_expr(expr):
+        elif isinstance(expr, A.TryExpr):
+            self.lower_expr(expr.expr)
+            if self.closed:
+                return
+            self.cur.stmts.append(FlowStep("TryExpr", expr.span))
+            success, failure = self.new_block(), self.new_block()
+            self.terminate(self.cur, "branch", success, failure)
+            self.terminate(failure, "return")
+            self.start(success)
+        elif isinstance(expr, A.Binary) and expr.op in ("&&", "||"):
+            rhs, join = self.new_block(), self.new_block()
+            yes, no = (rhs, join) if expr.op == "&&" else (join, rhs)
+            self.branch_on(expr.left, yes, no)
+            self.start(rhs)
+            self.lower_expr(expr.right)
+            if not self.closed:
+                self.terminate(self.cur, "goto", join)
+            self.join(join)
+        elif isinstance(expr, A.Assign):
+            if _has_flow(expr.value) or _has_flow(expr.place):
+                self.lower_expr(expr.value)
+                if self.closed:
+                    return
+                if _has_flow(expr.place):
+                    self.lower_expr(expr.place)
+                    if not self.closed:
+                        self.cur.stmts.append(FlowStep("Assign", expr.span))
+                    return
+                expr = dataclasses.replace(expr, value=None)
             self.cur.stmts.append(expr)
-            self.terminate(self.cur, "diverge")
-            return
-        self.cur.stmts.append(expr)
+        else:
+            operands = _operands(expr)
+            if any(_has_flow(v) for v in operands):
+                for child in operands:
+                    self.lower_expr(child)
+                    if self.closed:
+                        return
+                # Parent operation consumes the already-evaluated results.
+                # Keep implicit captures, but never repeat operand reads.
+                extra = names_in(expr) - names_in(operands) if isinstance(expr, (A.Macro, A.WriteMacro)) else ()
+                self.cur.stmts.append(FlowStep(type(expr).__name__, expr.span, uses=tuple(sorted(extra))))
+            else:
+                self.cur.stmts.append(expr)
+            if _is_diverging_expr(expr):
+                self.terminate(self.cur, "diverge")
+
+    def branch_on(self, expr, yes, no):
+        if isinstance(expr, A.Binary) and expr.op in ("&&", "||"):
+            rhs = self.new_block()
+            if expr.op == "&&":
+                self.branch_on(expr.left, rhs, no)
+            else:
+                self.branch_on(expr.left, yes, rhs)
+            self.start(rhs)
+            self.branch_on(expr.right, yes, no)
+        elif isinstance(expr, A.Unary) and expr.op == "!":
+            self.branch_on(expr.expr, no, yes)
+        else:
+            self.lower_expr(expr)
+            if not self.closed:
+                self.terminate(self.cur, "branch", yes, no)
 
     def lower_if(self, expr):
-        cond_expr = expr.cond if isinstance(expr, A.IfExpr) else expr.value
-        self.cur.stmts.append(cond_expr)
-        branch_bb = self.cur
-
-        then_bb = self.new_block()
-        join_bb = self.new_block()
-
-        if expr.els is not None:
-            else_bb = self.new_block()
-            self.terminate(branch_bb, "branch", then_bb, else_bb)
+        then, join = self.new_block(), self.new_block()
+        other = self.new_block() if expr.els is not None else join
+        if isinstance(expr, A.IfLetExpr):
+            self.lower_expr(expr.value)
+            if not self.closed:
+                self.terminate(self.cur, "branch", then, other)
         else:
-            else_bb = None
-            self.terminate(branch_bb, "branch", then_bb, join_bb)
-
-        # Lower then branch
-        self.cur = then_bb
-        self.closed = False
+            self.branch_on(expr.cond, then, other)
+        self.start(then)
+        if isinstance(expr, A.IfLetExpr):
+            self.bind(expr.pattern, expr.pattern.span)
         self.lower_block(expr.then)
-        then_falls = not self.closed
-        if then_falls:
-            self.terminate(self.cur, "goto", join_bb)
-
-        # Lower else branch
-        else_falls = True
-        if else_bb is not None:
-            self.cur = else_bb
-            self.closed = False
+        if not self.closed:
+            self.terminate(self.cur, "goto", join)
+        if expr.els is not None:
+            self.start(other)
             self.lower_block(expr.els)
-            else_falls = not self.closed
-            if else_falls:
-                self.terminate(self.cur, "goto", join_bb)
+            if not self.closed:
+                self.terminate(self.cur, "goto", join)
+        self.join(join)
 
-        if then_falls or else_falls:
-            self.cur = join_bb
-            self.closed = False
-        else:
-            # Both branches diverged/returned; join_bb has no predecessors so drop it.
-            del self.cfg.blocks[join_bb.id]
-            self.closed = True
-
-    def lower_match(self, expr: A.MatchExpr):
-        self.cur.stmts.append(expr.scrut)
-        switch_bb = self.cur
-        arm_bbs = [self.new_block() for _ in expr.arms]
-        join_bb = self.new_block()
-
-        if not arm_bbs:
-            self.terminate(switch_bb, "goto", join_bb)
-            self.cur = join_bb
-            self.closed = False
+    def lower_match(self, expr):
+        self.lower_expr(expr.scrut)
+        if self.closed:
             return
+        if not expr.arms:
+            self.terminate(self.cur, "diverge")
+            return
+        join = self.new_block()
+        # A failed guard resumes matching only the following arms. Split
+        # switches at guards to avoid repeating the scrutinee or adding
+        # quadratic numbers of edges.
+        remaining = self.cur
+        start = 0
+        for i, arm in enumerate(expr.arms):
+            if arm.guard is None and i + 1 < len(expr.arms):
+                continue
+            segment = expr.arms[start:i + 1]
+            entries = [self.new_block() for _ in segment]
+            retry = self.new_block() if arm.guard is not None else None
+            targets = entries + ([retry] if retry is not None and i + 1 < len(expr.arms) else [])
+            self.terminate(remaining, "switch", *targets)
+            for candidate, entry in zip(segment, entries):
+                self.start(entry)
+                self.bind(candidate.pattern, candidate.pattern.span)
+                if candidate.guard is not None:
+                    body = self.new_block()
+                    self.branch_on(candidate.guard, body, retry)
+                    self.start(body)
+                self.lower_block(candidate.body)
+                if not self.closed:
+                    self.terminate(self.cur, "goto", join)
+            remaining = retry
+            start = i + 1
+        if remaining is not None:
+            self.terminate(remaining, "diverge")
+        self.join(join)
 
-        self.terminate(switch_bb, "switch", *arm_bbs)
-        any_falls = False
-        for arm, arm_bb in zip(expr.arms, arm_bbs):
-            self.cur = arm_bb
-            self.closed = False
-            if arm.guard is not None:
-                self.cur.stmts.append(arm.guard)
-            self.lower_block(arm.body)
-            if not self.closed:
-                self.terminate(self.cur, "goto", join_bb)
-                any_falls = True
-
-        if any_falls:
-            self.cur = join_bb
-            self.closed = False
-        else:
-            del self.cfg.blocks[join_bb.id]
-            self.closed = True
-
-    def lower_while(self, stmt: A.While):
-        header_bb = self.new_block()
-        body_bb = self.new_block()
-        exit_bb = self.new_block()
-
-        self.terminate(self.cur, "goto", header_bb)
-
-        header_bb.stmts.append(stmt.cond)
-        self.terminate(header_bb, "branch", body_bb, exit_bb)
-
-        self.loop_stack.append((exit_bb, header_bb))
+    def lower_loop(self, stmt):
+        if isinstance(stmt, A.For):
+            self.lower_expr(stmt.iter)
+            if self.closed:
+                return
+        head, end = self.new_block(), self.new_block()
+        self.terminate(self.cur, "goto", head)
+        self.start(head)
+        self.loop_stack.append((end, head))
         try:
-            self.cur = body_bb
-            self.closed = False
+            if not isinstance(stmt, A.Loop):
+                body = self.new_block()
+                if isinstance(stmt, A.While):
+                    self.branch_on(stmt.cond, body, end)
+                else:
+                    if isinstance(stmt, A.WhileLet):
+                        self.lower_expr(stmt.value)
+                    else:
+                        self.cur.stmts.append(FlowStep("Next", stmt.span))
+                    if not self.closed:
+                        self.terminate(self.cur, "branch", body, end)
+                self.start(body)
+                if isinstance(stmt, A.For):
+                    self.bind(stmt.pat, stmt.span, stmt.var)
+                if isinstance(stmt, A.WhileLet):
+                    self.bind(stmt.pattern, stmt.pattern.span)
             self.lower_block(stmt.body)
             if not self.closed:
-                self.terminate(self.cur, "goto", header_bb)
+                self.terminate(self.cur, "goto", head)
         finally:
             self.loop_stack.pop()
-
-        self.cur = exit_bb
-        self.closed = False
-
-    def lower_while_let(self, stmt: A.WhileLet):
-        header_bb = self.new_block()
-        body_bb = self.new_block()
-        exit_bb = self.new_block()
-
-        self.terminate(self.cur, "goto", header_bb)
-
-        header_bb.stmts.append(stmt.value)
-        self.terminate(header_bb, "branch", body_bb, exit_bb)
-
-        self.loop_stack.append((exit_bb, header_bb))
-        try:
-            self.cur = body_bb
-            self.closed = False
-            self.lower_block(stmt.body)
-            if not self.closed:
-                self.terminate(self.cur, "goto", header_bb)
-        finally:
-            self.loop_stack.pop()
-
-        self.cur = exit_bb
-        self.closed = False
-
-    def lower_loop(self, stmt: A.Loop):
-        body_bb = self.new_block()
-        exit_bb = self.new_block()
-
-        self.terminate(self.cur, "goto", body_bb)
-
-        self.loop_stack.append((exit_bb, body_bb))
-        try:
-            self.cur = body_bb
-            self.closed = False
-            self.lower_block(stmt.body)
-            if not self.closed:
-                self.terminate(self.cur, "goto", body_bb)
-        finally:
-            self.loop_stack.pop()
-
-        if exit_bb.preds:
-            self.cur = exit_bb
-            self.closed = False
-        else:
-            # Infinite loop without any `break`.
-            del self.cfg.blocks[exit_bb.id]
-            self.closed = True
-
-    def lower_for(self, stmt: A.For):
-        self.cur.stmts.append(stmt.iter)
-        header_bb = self.new_block()
-        body_bb = self.new_block()
-        exit_bb = self.new_block()
-
-        self.terminate(self.cur, "goto", header_bb)
-        self.terminate(header_bb, "branch", body_bb, exit_bb)
-
-        self.loop_stack.append((exit_bb, header_bb))
-        try:
-            self.cur = body_bb
-            self.closed = False
-            self.lower_block(stmt.body)
-            if not self.closed:
-                self.terminate(self.cur, "goto", header_bb)
-        finally:
-            self.loop_stack.pop()
-
-        self.cur = exit_bb
-        self.closed = False
+        self.join(end)
 
 
 def build_cfg(fn_decl: A.FnDecl) -> Cfg:
     """Lower an `ast_nodes.FnDecl` into a simplified MIR-style `Cfg`."""
     builder = _CfgBuilder(fn_decl.name)
+    builder.cfg.parameters = tuple(p.name for p in fn_decl.params if p.name)
     builder.lower_block(fn_decl.body)
     if not builder.closed:
-        builder.cur.terminator = "exit"
+        tail = fn_decl.body.tail
+        has_value = (fn_decl.ret not in ("()", None) and tail is not None
+                     and not (isinstance(tail, (A.IfExpr, A.IfLetExpr)) and tail.els is None))
+        builder.cur.terminator = "return" if has_value else "exit"
     return builder.cfg
+
+
+def validate_cfg(cfg):
+    """Check graph integrity independently of the dataflow algorithms."""
+    problems = []
+    if cfg.entry not in cfg.blocks:
+        problems.append("missing entry block")
+    arities = {"goto": 1, "branch": 2, "switch": None, "return": 0, "diverge": 0, "exit": 0}
+    for bid, bb in cfg.blocks.items():
+        if bid != bb.id:
+            problems.append(f"block {bid} has incorrect id {bb.id}")
+        if bb.terminator not in arities:
+            problems.append(f"block {bid} has unknown terminator {bb.terminator!r}")
+        elif not (len(bb.succs) == arities[bb.terminator] or bb.terminator == "switch" and bb.succs):
+            problems.append(f"block {bid} has invalid successors for {bb.terminator}")
+        for succ in bb.succs:
+            if succ not in cfg.blocks or bid not in cfg.blocks[succ].preds:
+                problems.append(f"block {bid} has inconsistent successor {succ}")
+        for pred in bb.preds:
+            if pred not in cfg.blocks or bid not in cfg.blocks[pred].succs:
+                problems.append(f"block {bid} has inconsistent predecessor {pred}")
+    return problems
+
+
+def local_liveness(cfg):
+    """Filter name-based liveness to parameters and variables bound in this function."""
+    local = set(cfg.parameters)
+    for block in cfg.blocks.values():
+        for stmt in block.stmts:
+            local.update(_stmt_defs_uses(stmt)[0])
+    local.discard("_")
+    live_in, live_out = liveness_analysis(cfg)
+    for bid in cfg.blocks:
+        live_in[bid].intersection_update(local)
+        live_out[bid].intersection_update(local)
+    return live_in, live_out
 
 
 def _reachable_set(cfg: Cfg) -> set:

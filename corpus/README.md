@@ -1,10 +1,18 @@
 # Real-world Rust corpus
 
-Programs in this folder are **not written for rustinpeace** and are kept
-**unmodified**. They are the honest test: if the compiler can run code it did
-not author, it is a compiler; if it only runs its own examples, it is a demo.
-Every file is run through the normal CLI and its stdout is compared with
-`rustc 1.98.1` output.
+These 15 third-party Rust programs are kept **unmodified**. The Python suite
+exercises the corpus against expected results. To compile and run both
+implementations on your machine, use the following command from the repository root.
+
+```sh
+python tools/differential.py --count 0 --corpus -v
+```
+
+The reference uses Rust 2021 except for the N-queens program, which calls
+a function named `try` and is compiled in edition 2015. File I/O runs with a
+temporary UTF-8 fixture. For the hash map example, the runner compares the
+parsed entries independently of output order. Other text comparisons normalize
+line endings and check both output streams and the exit status.
 
 ## The Computer Language Benchmarks Game
 
@@ -32,13 +40,9 @@ $ nbody 5000
 `tests/test_rustinpeace.py::CorpusBenchmarksGameTest` runs this file through
 the normal CLI and asserts the exact bytes.
 
-What the compiler had to grow to run it unmodified: `const` / `static` items
-(with const expressions as array lengths), lifetime syntax erased, `usize` /
-`i32` aliased to `i64`, `&[T]` / `&mut [T]` slice references, `&mut &mut T`
-(one-element box with write-back at call sites), `*r = value`, `std::mem::replace`,
-`std::env::args_os()` + `OsString::into_string` + `Option::and_then` + `Result::ok`,
-`split_at_mut`, `iter_mut`, iterator `clone()`, `f64::sqrt`, compound assignment
-`-= +=`, and `break` / `return` as expression-position diverging values.
+This program exercises constant array lengths, distinct `usize` and `i32`
+types, lifetime parameters, mutable slice reborrows, `std::mem::replace`,
+`std::env::args_os`, `split_at_mut`, iterator cloning and floating-point math.
 
 ## Rosetta Code
 
@@ -76,28 +80,10 @@ $ n-queens-problem     # 829 lines; last line
 Found 92 solutions
 ```
 
-`tests/test_rustinpeace.py::CorpusRosettaCodeTest` runs all of these and asserts the
-exact rustc output (line-by-line, or by line count + sha256 for the long ones).
+## Adding a program
 
-What the compiler had to grow for these three:
-
-- `sieve-of-eratosthenes.rs`: iterator `filter_map`, pattern references in closure
-  parameters (`|(pr, &is_pr)|`), `Vec<usize>` collecting through `enumerate`.
-- `100-doors.rs`: pattern references in `for` (`for (i, &is_open) in ...enumerate()`).
-- `n-queens-problem.rs`: method turbofish `collect::<Vec<String>>()`, `Vec<String>::join`,
-  pattern references in closures (`|&x|`), nested array repeat counts from a `const`
-  (`[[false; N]; N]`), mutable scalar references (`&mut i64`) as boxed values with
-  write-back at call sites, `*count += 1`, reborrow `&mut r` without adding a reference
-  layer, nested array index assignment (`board[row][i] = true`), `&mut &mut` reborrow
-  compatibility in calls.
-- `sum-of-squares.rs`: `Iterator::fold` (pull-based, with closure pattern `|&num|`),
-  trailing-dot float literal `0.`, Rust `Display` formatting for `f64` (`0`, not `0.0`).
-- `count-occurrences-of-a-substring.rs`: `str::matches` returning a lazy `Iter<str>`.
-- `read-entire-file.rs`: `std::fs::File`, `std::io::Read`, `File::open` →
-  `Result<File, _>`, `File::read_to_end(&mut Vec<u8>)`, `String::from_utf8`.
-
-## Next targets
-
-The other Benchmarks Game Rust entries (`fannkuch-redux`, `spectral-norm`,
-`binary-trees`) depend on threads, `rayon`, `typed_arena`, or `Box`, so they are not
-single-file guests yet. Continue with self-contained Rosetta Code tasks instead.
+Keep provenance, contributor credit and licensing information alongside
+the file. Record the Rust edition and any input fixture. Add it to the
+offline tests and compare its output using the differential runner. Keep
+source changes in the compiler or harness so the upstream program remains
+a useful independent check.
