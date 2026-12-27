@@ -25,6 +25,11 @@ a **standalone Python program**. The compiler and the generated code use only
 the Python standard library. You can inspect the output, copy it to another
 machine and run it without RustInPeace, Cargo or a Rust installation.
 
+The [2.0 development build](docs/RELEASE-2.0.md) adds block-local items,
+structural patterns, indirect calls, bidirectional generic inference, and
+stateful iterator adapters. See the [independent evaluation](docs/EVALUATION.md)
+for paired results and the limits of package support.
+
 ## Try it
 
 Run these commands from the checkout with Python 3.9 or newer. An optional
@@ -56,6 +61,21 @@ python -m rustinpeace run examples/readings -- 10 -2 5 -4
 python -m rustinpeace test examples/readings -- --include-ignored
 ```
 
+### Find a route
+
+[Maze](examples/maze.rs) reads a rectangular text grid, finds a shortest
+path with a `VecDeque` and traces it back through a table of parents.
+After building, change a wall in [the grid](examples/data/maze.txt).
+Running without arguments uses the embedded copy. Passing a path reads
+the edited grid.
+
+```sh
+python -m rustinpeace build --release examples/maze.rs
+python -I -S target/release/maze.py
+python -I -S target/release/maze.py examples/data/maze.txt
+python -m rustinpeace test examples/maze.rs
+```
+
 ### Take the compiler with you
 
 ```sh
@@ -70,7 +90,7 @@ and license. Supply your own Rust files or copy the examples alongside it.
 To distribute a **compiled** program, just take the emitted `.py` file.
 
 Use `python tools/bundle.py --demo` to create `target/rustinpeace-demo.zip`
-with the compiler, four Rust projects, five standalone programs and
+with the compiler, five Rust projects, six standalone programs and
 [offline instructions](docs/PORTABLE.md).
 
 ### A package with two binaries
@@ -114,9 +134,28 @@ the [timetable](examples/railboard/schedule/src/departures.txt). At noon it prin
 8:55 pm Harbour
 ```
 
-Local dependencies use `path` in `Cargo.toml`. Package renames, optional
-libraries, default features and forwarding such as `screen/clock12` are
-supported. Compilation does not contact a registry or execute build scripts.
+The [bounded readings workspace](examples/bounded-readings) combines a
+`no_std` library using `alloc`, a generic trait with an associated output,
+and a macro imported through a renamed dependency. The client forwards a
+feature to allow negative readings.
+
+```sh
+python -m rustinpeace run examples/bounded-readings/client -- -99 -5 2 40
+python -m rustinpeace run examples/bounded-readings/client --features signed -- -99 -5 2 40
+```
+
+The two runs print `[0, 0, 2, 10]` and `[-10, -5, 2, 10]`.
+
+Dependencies can use local paths, [local patches or a locked Cargo
+directory source](docs/LIBRARIES.md). The [seven-package text
+client](docs/GENERIC_WORKSPACE.md) exercises generic code across five
+published Rust libraries and two local crates.
+RustInPeace never contacts a registry or runs build scripts. The [library
+evaluation](docs/LIBRARIES.md#external-measurements) separates empty output,
+exported macros and executable consumers.
+The [Python-related Rust comparisons](docs/PYTHON_PORTS.md) run real
+tokenizer crates and selected RustPython, Ruff, textwrap and difflib code
+against native Rust in both build profiles.
 
 ## Command line
 
@@ -138,6 +177,7 @@ directory**. Use `--` to pass the remaining arguments to the generated program.
 | `--emit hir`, `--emit cfg` | Inspect a checked target's types, source locations or control flow as JSON |
 | `--emit deps` | Inspect active crates, features, import aliases, manifests, source files and embedded assets as JSON |
 | `--emit python` | Write a standalone program to stdout without a build artifact |
+| `--error-format short` | One line per diagnostic with a jump target and any suggested fix |
 | `--error-format json` | Emit machine-readable diagnostics on stderr |
 | `explain E0382` | Read the local explanation for a diagnostic code |
 
@@ -193,7 +233,7 @@ without running it. Use `require_main=False` for library snippets.
 | Ownership | Partial moves, delayed initialization, shared and mutable loans, lifetime relationships, closure captures and explicit `Drop` cleanup |
 | Control flow | Expression-valued blocks, loops with break values, nested patterns and guards, `let ... else`, `?` and fallible entry points |
 | Evaluation | Fixed-width arithmetic, casts, bounded `const fn` evaluation, arrays with constant lengths and UTF-8 byte indexing for string ranges |
-| Library | `Option`, `Result`, `Box`, vectors, borrowed slices, maps, sets, iterator adapters, ordering, formatting and a subset of file and buffered I/O |
+| Library | `Option`, `Result`, `Box`, vectors, borrowed slices, deques, maps, sets, iterator adapters, ordering, formatting and UTF-8 paths and a subset of file and buffered I/O |
 | Source trees | Inline and external modules, visibility and re-exports, selected `cfg` predicates, declarative macros and compile-time assets |
 
 The supported surface is deliberately finite. The checker can reject valid
@@ -216,7 +256,7 @@ python tools/parity.py --rp-only
 python tools/stress.py --seed 387162 --count 2000
 ```
 
-The [parity directory](tests/parity) holds 400 small programs with recorded
+The [parity directory](tests/parity) holds 467 small programs with recorded
 results from `rustc 1.98.1`. The suite checks successful output, failures and
 panics. If Rust is installed, compare both compilers directly.
 
@@ -225,14 +265,23 @@ python tools/parity.py --require-rustc
 python tools/differential.py --count 32 --examples --corpus
 ```
 
-The [external corpus](corpus/README.md) contains 15 unmodified programs,
-including N-body and N-queens. The differential runner also generates
+The [external corpus](corpus/README.md) contains 100 unmodified programs.
+These include N-body, 14 Rosetta Code tasks and 85 runnable programs
+from Rust By Example. Most were selected after trying the compiler.
+Use them for regression testing only. The [survey protocol](docs/BLIND.md)
+freezes compiler bundles before selecting unseen inputs and retains failures.
+
+The differential runner also generates
 reproducible programs from independent seeds. When Cargo is available,
 the Python suite compares both Word Index binaries against offline Cargo
 builds with default features enabled and disabled. It also compares Railboard
 in four feature configurations, including malformed times and ties.
 
 ## Benchmarks
+
+Run `python benchmarks/bench_compile.py --functions 4200` to time checking
+and emission separately. It includes a synthetic program that calls every
+generated function and verifies the sum.
 
 Run `python benchmarks/bench.py` for the median of five fresh processes per
 case. Use `--json` for the timing range and size of each generated script.
@@ -245,10 +294,11 @@ startup and host load. These numbers describe this machine.
 
 | Case | Native | Python | Slowdown | Script size |
 | --- | ---: | ---: | ---: | ---: |
-| fib(32) | 0.02540 s | 1.41624 s | 55.8× | 992 B |
-| hello world | 0.01770 s | 0.04484 s | 2.5× | 595 B |
-| loop 2M | 0.02007 s | 0.51504 s | 25.7× | 985 B |
-| string 20k | 0.02066 s | 0.08634 s | 4.2× | 9,086 B |
+| fib(32) | 0.02301 s | 1.12523 s | 48.9× | 992 B |
+| hello world | 0.01713 s | 0.04437 s | 2.6× | 595 B |
+| loop 2M | 0.01615 s | 0.42878 s | 26.6× | 985 B |
+| string 20k | 0.01666 s | 0.10795 s | 6.5× | 9,895 B |
+| wrapping 1M | 0.01990 s | 0.22918 s | 11.5× | 966 B |
 
 ## Contributing
 

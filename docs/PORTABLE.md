@@ -1,6 +1,6 @@
 # RustInPeace portable examples
 
-This archive includes the portable compiler, four Rust projects and five
+This archive includes the portable compiler, five Rust projects and six
 ready-to-run Python programs. Extract it to a new directory. Run the following
 commands from that directory with Python 3.9 or newer. No installer, Rust
 toolchain or network access is required.
@@ -9,11 +9,16 @@ toolchain or network access is required.
 
 ```sh
 python -I -S release/leaderboard.py
+python -I -S release/maze.py examples/data/maze.txt
 python -I -S release/readings.py 10 -2 5 -4
 python -I -S release/word-index.py examples/word-index/sample.txt
 python -I -S release/summary.py examples/word-index/sample.txt
 python -I -S release/railboard.py 08:15
 ```
+
+Maze finds a shortest path through a text grid. Try editing the input file.
+Place one `S` and one `E`, use `#` for walls and `.` for open cells and keep
+all rows the same width. Omit the file argument to use the embedded maze.
 
 The leaderboard embeds the scores. Railboard embeds the timetable and
 displays the next three departures on a single service day. Word Index and
@@ -40,6 +45,7 @@ New builds go into `target/`. The supplied programs in `release/` stay intact.
 
 ```sh
 python -I -S rustinpeace.pyz test examples/leaderboard.rs
+python -I -S rustinpeace.pyz test examples/maze.rs
 python -I -S rustinpeace.pyz test examples/readings -- --include-ignored
 python -I -S rustinpeace.pyz test examples/word-index --all-features
 python -I -S rustinpeace.pyz test examples/railboard

@@ -82,8 +82,11 @@ imports it as `rail_time`. Both names resolve to the same checked type.
 The binary sees its own imports `schedule` and `screen`, including explicit
 public re-exports from those crates. It cannot import `rail_time` directly.
 
-1. Resolve library paths relative to each declaring manifest. The canonical
-   manifest path identifies a node. Import names belong to each parent.
+1. Resolve library paths relative to each declaring manifest, using the
+   workspace owner for inherited paths. [Directory sources](LIBRARIES.md)
+   select a locked dependency edge before joining the same graph.
+   The canonical manifest path identifies a node. Import names belong to
+   each parent.
 2. Expand features with a worklist. A second parent can enable defaults or
    introduce a new optional dependency on a node already visited. Requests
    only grow. `dep:name` activates an optional dependency without exposing an
@@ -242,9 +245,13 @@ Panic headers, stack traces and absolute paths vary by compiler and host.
 
 ```sh
 python tools/parity.py --require-rustc 389_sort_multikey
+python tools/parity.py --require-rustc -j 3
 python tools/parity.py --record 389_sort_multikey
 python tools/parity.py --rp-only
 ```
+
+Use `-j N` to compile independent native references concurrently. Each case
+uses fresh directories and reports in filename order. The default is one worker.
 
 Record only after verifying the expected outcome. Review the diff in
 `tests/parity/golden.json`. A full `--record` regenerates the whole file.
@@ -289,6 +296,14 @@ uses sorted source names, fixed metadata and normalized line endings. The
 bundle test rebuilds it twice and compares the bytes on the same toolchain.
 Use `importlib.resources` for runtime resources so the same code works
 from a checkout, an installed package and a zip application.
+
+For a local release, run `python tools/release.py` with pip 22.3 or newer
+and a locally installed setuptools wheel builder. It uses no package index.
+The command stages a wheel, portable compiler and demo archive, installs the
+wheel into a temporary environment and runs the installed CLI and portable
+compiler from outside the checkout. It checks a standalone build with
+`python -I -S` before writing the artifacts and `SHA256SUMS` under
+`target/v<version>/`. There is no publishing or tagging step.
 
 For a release, keep `__version__` and `pyproject.toml` in sync and verify
 the intended branch, changes and release notes before tagging.
