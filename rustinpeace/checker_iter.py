@@ -1,7 +1,7 @@
 """Method typing and ownership for the built-in Iterator subset."""
 from . import ast_nodes as A
 from .checker_types import (
-    base, compat, fn_type_parts, is_fn_type, is_int, is_numeric,
+    base, compat, is_int, is_numeric,
     is_tuple, tuple_elems, type_head, unknown,
 )
 from .diagnostics import CompileError, Label
@@ -85,39 +85,7 @@ class IteratorMixin:
     def _adapter_closure_arg(self, e, elem, what):
         self._arity(1, e.args, e, f"method `{what}`")
         cl = e.args[0]
-        if not isinstance(cl, A.Closure):
-            t = self.check_expr(cl, hint=f"fn({elem})->?")
-            if is_fn_type(t):
-                ptys, ret = fn_type_parts(t)
-                if len(ptys) != 1:
-                    raise CompileError(
-                        f"the method `{what}` expects a 1-argument function, found `{t}`",
-                        code="E0593", span=cl.span)
-                self._check_iterator_input(ptys[0], elem, cl.span)
-                cl.ty = self.resolve_ty(t)
-                return cl, self.resolve_ty(ret)
-            bt = base(t)
-            raise CompileError(
-                f"the method `{what}` expects a closure here, found `{bt}`",
-                code="E0277", span=cl.span,
-                labels=[Label(cl.span, f"`{bt}` is not a closure", True)],
-                help="write a closure like `|x| x * 2`")
-        t = self._check_closure(cl, params=[elem])
-        cl.ty = t
-        params, ret = fn_type_parts(t)
-        self._check_iterator_input(params[0], elem, cl.span)
-        return cl, ret
-
-    def _check_iterator_input(self, param, elem, span):
-        # FnMut receives the precise item (or &Item for a predicate).
-        # General call-site auto-deref would accept an incompatible callback.
-        expected = self.norm_type(param)
-        if self.unify_ty(expected, elem):
-            return
-        # String literals in inferred containers use the short type str.
-        if (expected, elem) in (("&str", "str"), ("&&str", "&str")):
-            return
-        self.type_mismatch(elem, expected, span)
+        return cl, self._check_callback(cl, [elem])
 
     def _adapter_map(self, e, elem, it_t, hint):
         _cl, ret = self._adapter_closure_arg(e, elem, "map")
@@ -144,19 +112,7 @@ class IteratorMixin:
         args = e.args
         self._arity(2, args, e, "method `fold`")
         acc_ty = base(self.check_expr(args[0]))
-        cl = args[1]
-        if not isinstance(cl, A.Closure):
-            t = base(self.check_expr(cl))
-            raise CompileError(
-                f"the method `fold` expects a closure here, found `{t}`",
-                code="E0277", span=cl.span,
-                labels=[Label(cl.span, f"`{t}` is not a closure", True)],
-                help="write a closure like `|acc, x| acc + x`")
-        t = self._check_closure(cl, params=[acc_ty, elem])
-        cl.ty = t
-        ret = fn_type_parts(t)[1]
-        if not compat(acc_ty, ret):
-            self.type_mismatch(acc_ty, base(ret), cl.span)
+        self._check_callback(args[1], [acc_ty, elem], acc_ty)
         self.move_if_needed(args[0])
         e.call_kind = "builtin"
         return acc_ty
@@ -166,16 +122,7 @@ class IteratorMixin:
         self._arity(2, args, e, "method `scan`")
         init_t = base(self.check_expr(args[0]))
         cl = args[1]
-        if not isinstance(cl, A.Closure):
-            t = base(self.check_expr(cl))
-            raise CompileError(
-                f"the method `scan` expects a closure here, found `{t}`",
-                code="E0277", span=cl.span,
-                labels=[Label(cl.span, f"`{t}` is not a closure", True)],
-                help="write a closure like `|state, x| Some(x)`")
-        t = self._check_closure(cl, params=[f"&mut {init_t}", elem])
-        cl.ty = t
-        ret = fn_type_parts(t)[1]
+        ret = self._check_callback(cl, [f"&mut {init_t}", elem])
         inner_opt = unwrap_generic(ret, "Option")
         if inner_opt is None:
             self.type_mismatch("Option<_>", base(ret), cl.span)
@@ -345,13 +292,7 @@ class IteratorMixin:
 
     def _adapter_reduce(self, e, elem, it_t, hint):
         self._arity(1, e.args, e, "method `reduce`")
-        f = e.args[0]
-        f.ty = self.check_expr(f, hint=f"fn({elem},{elem})->{elem}")
-        if not is_fn_type(f.ty):
-            self.type_mismatch(f"fn({elem},{elem})->{elem}", f.ty, f.span)
-        params, ret = fn_type_parts(f.ty)
-        if len(params) != 2 or not all(compat(elem, t) for t in (*params, ret)):
-            self.type_mismatch(f"fn({elem},{elem})->{elem}", f.ty, f.span)
+        self._check_callback(e.args[0], [elem, elem], elem)
         e.call_kind = "builtin"
         return f"Option<{elem}>"
 

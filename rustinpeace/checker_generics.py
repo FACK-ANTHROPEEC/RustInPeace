@@ -6,7 +6,7 @@ and argument checking, even though the generated Python uses one definition.
 """
 from . import ast_nodes as A
 from . import types as _ir
-from .call_constraints import ArgumentHints, applied_type, function_type
+from .call_constraints import ArgumentHints, applied_type, function_type, instantiate_projections
 from .checker_types import (
     _format_compact, _parsed, base, compat, fn_bound_type, is_fn_bound, is_fn_type,
     is_infer_var, mentions_typevar, subst_assoc, subst_type, type_head, unknown,
@@ -105,24 +105,26 @@ class GenericMixin:
         tmap.update(self._type_bindings(fn.name, fn.tparams[n:], target.turbofish, e.span))
         if len(args) != len(fn.params):
             self._arity(len(fn.params), args, e, f"function `{fn.name}`")
-        ret_raw = subst_type(fn.ret, selfmap)
         # One slot per parameter, shared by all occurrences in this call.
         for key in tnames:
             if key not in tmap:
                 tmap[key] = self.fresh_infer()
+        params, signature, goals = instantiate_projections(
+            self, fn.tparams, tmap, e.span, [fn.ret, *(p.ty for p in fn.params)])
+        # Impl parameters already have entries in tmap. Keep them symbolic
+        # until the same step as ordinary function parameters.
+        extra = {k: v for k, v in selfmap.items() if k not in tmap}
+        ret_raw, *patterns = [subst_type(ty, extra) for ty in signature]
         if hint and mentions_typevar(ret_raw, tnames):
             self.unify(ret_raw, hint, tmap, tnames, e.span, contextual=True)
-        callbacks = {tp.name: fn_bound_type(b) for tp in fn.tparams
-                     for b in tp.bounds if is_fn_bound(b)}
-        patterns = [subst_type(p.ty, selfmap) for p in fn.params]
+        call_bounds = {tp.name: b for tp in params for b in tp.bounds if is_fn_bound(b)}
+        callbacks = {name: fn_bound_type(b) for name, b in call_bounds.items()}
         formal = [subst_type(callbacks.get(p, p), tmap) for p in patterns]
         hints = ArgumentHints(self, formal, args)
+        hints.project(goals)
         literals = []
-        for pattern, a in zip(patterns, self._operands(args)):
-            # An associated type is determined by its owner, even when the
-            # owner is a later argument. Do not infer an owner from its item.
-            owners = {k: hints.resolve(t) for k, t in tmap.items()} if "::" in pattern else tmap
-            pat = self._project_type(pattern, fn.tparams, owners)
+        for pat, a in zip(patterns, self._operands(args)):
+            self._solve_projections()
             concrete = self.resolve_ty(subst_type(pat, tmap))
             signature = callbacks.get(pat)
             hint_p = hints.resolve(subst_type(signature, tmap) if signature else concrete)
@@ -131,7 +133,7 @@ class GenericMixin:
             # Into<Option<U>> has two disjoint builtin input forms when U
             # is non-optional. Give literals their width before defaulting.
             if hint_p is None and pat in tnames:
-                tp = fn.tparams[tnames.index(pat)]
+                tp = params[tnames.index(pat)]
                 options = [type_head(self._subst_bound(b, tmap))[1][0] for b in tp.bounds
                            if b.startswith("Into<Option<") and "Into" not in self.traits]
                 if len(options) == 1 and not unknown(options[0]):
@@ -144,10 +146,12 @@ class GenericMixin:
             t = self.check_expr(a, hint=hint_p, access="borrow" if borrowed else "read")
             if borrowed or hint_p:
                 self._check_ref_shape(concrete, t, a)
-            if signature and is_fn_type(t):
-                # Fn(T) -> U contributes constraints in both directions, e.g.
-                # an input argument fixes T and the closure body fixes U.
-                self.unify(signature, t, tmap, tnames, a.span)
+            if signature:
+                required = call_bounds[pat].split("(", 1)[0]
+                inputs, output = self._callback_signature(a, t, required)
+                # An argument fixes T and a closure body can fix U. A forwarded
+                # callback keeps its own generic type in the actual binding.
+                self.unify(signature, function_type(inputs, output), tmap, tnames, a.span)
             if is_infer_var(concrete) and (self._is_unsuffixed_int_lit(a)
                                            or isinstance(a, A.FloatLit) and not a.suffix):
                 # A later argument can select a different width for this slot.
@@ -158,20 +162,63 @@ class GenericMixin:
                 self._reborrow_argument(a, concrete)
             else:
                 self.move_if_needed(a)
+        self._solve_projections()
         for slot, arg, default in literals:
             if is_infer_var(self.resolve_ty(slot)):
                 self.unify_ty(slot, default)
             self._set_inferred_literal(arg, self.resolve_ty(slot), default)
-        self._check_bindings(e, fn.tparams, tmap)
+        self._check_bindings(e, params, tmap)
         self._instantiate_outlives(fn, e)
-        result = self._project_type(ret_raw, fn.tparams, e.type_bindings)
-        return subst_type(result, e.type_bindings)
+        return self.resolve_ty(subst_type(ret_raw, e.type_bindings))
 
-    def _check_bindings(self, expr, params, env):
+    def _solve_projections(self, *, final=False):
+        """Resolve ready outputs until the remaining goals depend on new evidence.
+
+        Each successful step removes a goal. The value may contain inference
+        slots, e.g. the input Cell<Option<?3>> establishes an Option result
+        even before its element is known.
+        """
+        queue = self.infer.projections
+        while queue:
+            pending = []
+            for goal in queue:
+                owner = self.resolve_ty(goal.owner)
+                trait = self.resolve_ty(goal.trait)
+                if is_infer_var(owner) or owner in ("?", "_") or unknown(trait):
+                    pending.append(goal)
+                    continue
+                value = self._associated_value(owner, trait, goal.name, goal.span)
+                if value is None:
+                    if unknown(owner):
+                        pending.append(goal)
+                        continue
+                    raise CompileError(f"the trait bound `{owner}: {trait}` is not satisfied",
+                                       code="E0277", span=goal.span)
+                if not self._same_item(value, goal.output):
+                    self.type_mismatch(value, self.resolve_ty(goal.output), goal.span)
+            if len(pending) == len(queue):
+                if final:
+                    raise CompileError("type annotations needed", code="E0282", span=pending[0].span,
+                                       note="an associated type cannot determine its owner")
+                break
+            queue[:] = pending
+
+    def _propagate_bounds(self, expr, params, env):
+        """Learn from the inputs of a bound even if its output is still unknown."""
         # Item equalities constrain both an inferred collection element
         # and otherwise unconstrained parameters appearing only in a bound.
         for param in params:
             for bound in param.bounds:
+                if is_fn_bound(bound):
+                    owner = self.resolve_ty(env.get(param.name, "?"))
+                    forwarded = self._fn_bound_of(owner)
+                    if forwarded:
+                        owner = function_type(*forwarded[:2])
+                    if is_fn_type(owner):
+                        expected = fn_bound_type(self._subst_bound(bound, env))
+                        if not self.infer.unify(expected, owner, coerce_never=False):
+                            self.type_mismatch(expected, owner, expr.span)
+                    continue
                 if bound.startswith("Into<Option<") and "Into" not in self.traits:
                     owner = self.resolve_ty(env.get(param.name, "?"))
                     if owner.startswith("Option<") and unknown(owner):
@@ -192,15 +239,29 @@ class GenericMixin:
                 actual = self._required_item(owner, trait, expr.span)
                 if not self._same_item(actual, args[0]):
                     self.type_mismatch(args[0], actual, expr.span)
-        # Associated outputs may feed another trait's input in either order.
-        pending = [tp for tp in params if tp.equalities or tp.predicates]
-        for _ in range(len(pending)):
-            before = tuple(self.resolve_ty(value) for value in env.values())
-            for tp in pending:
-                self._check_equalities(tp, env, expr.span)
-                self._check_predicates(tp, params, env, expr.span)
-            if before == tuple(self.resolve_ty(value) for value in env.values()):
+        for tp in params:
+            self._check_equalities(tp, env, expr.span)
+            self._check_predicates(tp, params, env, expr.span)
+
+    def _solve_bounds(self, calls):
+        """A delayed output can become another call's input in either order.
+        Stop when a full pass adds no inference bindings.
+        """
+        self._solve_projections()
+        while calls:
+            before = self.infer.binding_count
+            for expr, params, env in calls:
+                self._propagate_bounds(expr, params, env)
+            self._solve_projections()
+            if self.infer.binding_count == before:
                 break
+
+    def _solve_pending_calls(self):
+        self._solve_bounds([(expr, params, expr.type_bindings)
+                            for expr, params in self.infer.pending_calls])
+
+    def _check_bindings(self, expr, params, env):
+        self._solve_bounds([(expr, params, env)])
         expr.type_bindings = {key: self.resolve_ty(value) for key, value in env.items()}
         self.check_tp_bounds(params, expr.type_bindings, expr.span)
         if any(unknown(value) for value in expr.type_bindings.values()):
@@ -218,10 +279,11 @@ class GenericMixin:
         for key in names:
             if key not in env:
                 env[key] = self.fresh_infer()
+        params, (signature,), _ = instantiate_projections(self, params, env, expr.span, [signature])
         if hint and is_fn_type(hint):
             self.unify(signature, hint, env, names, expr.span, contextual=True)
         self._check_bindings(expr, params, env)
-        return subst_type(signature, expr.type_bindings)
+        return self.resolve_ty(subst_type(signature, expr.type_bindings))
 
     def _function_item_type(self, expr, fn, hint):
         return self._callable_item(expr, expr.name, fn.tparams, expr.turbofish,
@@ -287,16 +349,94 @@ class GenericMixin:
                     raise CompileError(f"the trait bound `{actual}: {needed}` is not satisfied",
                                        code="E0277", span=span, note=f"required by `{subject}: {bound}`")
 
-    def _associated_value(self, owner, trait, key):
+    def _associated_value(self, owner, trait, key, span=None):
         if type_head(trait)[0] in ("Iterator", "IntoIterator"):
             trait = type_head(trait)[0]
         if owner in self.cur_tbounds:
             if trait in ("Iterator", "IntoIterator") and key == "Item":
                 return self._bound_item(owner, iterator=trait == "Iterator")
-            return getattr(self, "cur_equalities", {}).get((owner, trait, key))
+            known = getattr(self, "cur_equalities", {}).get((owner, trait, key))
+            if known is not None:
+                return known
+            if trait in self.cur_tbounds[owner]:
+                return self._abstract_projection(owner, trait, key)
+            return None
         if trait in ("Iterator", "IntoIterator") and key == "Item":
-            return self._required_item(owner, trait, None)
+            return self._required_item(owner, trait, span)
         return self._trait_resolver().resolve_assoc(trait, owner, key)
+
+    def _body_projections(self, params):
+        """Install abstract bounds and canonical associated types for a generic body."""
+        self.cur_tbounds = {tp.name: list(self._expanded_bounds(tp.bounds, tp.name))
+                            for tp in params}
+        self.cur_equalities = {(tp.name, trait, key): rhs for tp in params
+                               for trait, key, rhs in tp.equalities}
+        projections = {}
+        for tp in params:
+            for bound in tp.bounds:
+                name, args = type_head(bound)
+                if name in ("Iterator", "IntoIterator") and args:
+                    self.cur_equalities[tp.name, name, "Item"] = args[0]
+        # Canonicalize qualified and short paths in the body, including
+        # callback bounds. Distinct traits can declare the same item name.
+        for tp in params:
+            owner = tp.name
+            for bound in tuple(self.cur_tbounds[owner]):
+                trait, args = type_head(bound)
+                for key in self.trait_assoc.get(trait, ()):
+                    short = f"{owner}::{key}"
+                    abstract = self._abstract_projection(owner, bound, key)
+                    rhs = self.cur_equalities.get(
+                        (owner, bound, key), self.cur_equalities.get((owner, trait, key), abstract))
+                    projections[f"<{owner} as {trait}>::{key}"] = rhs
+                    if short == abstract:
+                        projections[short] = rhs
+                    implied = self.trait_assoc_bounds.get(trait, {}).get(key, ())
+                    if implied and (rhs == abstract or rhs in self.cur_tbounds):
+                        mapping = self._trait_bindings(trait, args or (), tp.span)
+                        mapping["Self"] = owner
+                        self.cur_tbounds.setdefault(rhs, []).extend(
+                            self._subst_bound(b, mapping) for b in implied)
+
+        # Normalize transitive equations once, in dependency order. Never
+        # expand a recursive equation by repeated string substitution.
+        pending = {name: rhs for name, rhs in projections.items() if name != rhs}
+        known = {}
+        while pending:
+            ready = [name for name, rhs in pending.items()
+                     if not any(str(node) in pending for node, _ in self._projections(rhs, params))]
+            if not ready:
+                raise CompileError("cycle detected in associated type constraints",
+                                   code="E0391", span=params[0].span)
+            for name in ready:
+                rhs = subst_assoc(pending.pop(name), known)
+                if len(rhs) > 65536:
+                    raise CompileError("associated type expansion exceeds the compiler limit",
+                                       span=params[0].span)
+                known[name] = rhs
+        projections = known
+        self.cur_equalities = {k: subst_assoc(rhs, projections)
+                               for k, rhs in self.cur_equalities.items()}
+
+        def normalize(bound):
+            if is_fn_bound(bound):
+                return bound[:bound.index("(")] + subst_assoc(fn_bound_type(bound), projections)[2:]
+            return subst_assoc(bound, projections)
+
+        for owner, bounds in self.cur_tbounds.items():
+            self.cur_tbounds[owner] = [normalize(b) for b in bounds]
+        for tp in params:
+            for subject, bounds in tp.predicates.items():
+                key = subst_assoc(subject, projections)
+                self.cur_tbounds.setdefault(key, []).extend(normalize(b) for b in bounds)
+        return projections
+
+    def _abstract_projection(self, owner, trait, key):
+        sources = {b for b in self.cur_tbounds[owner]
+                   if key in self.trait_assoc.get(type_head(b)[0], ())}
+        if len(sources) > 1:
+            return f"<{owner} as {trait}>::{key}"
+        return f"{owner}::{key}"
 
     def _check_equalities(self, tp, env, span):
         for bound, key, rhs in tp.equalities:
@@ -325,7 +465,7 @@ class GenericMixin:
                 continue
             matches = set()
             for bound in self._expanded_bounds(bounds[node.base.name], node.base.name):
-                if node.trait is not None and node.trait != bound:
+                if node.trait is not None and node.trait != type_head(bound)[0]:
                     continue
                 if node.name in self.trait_assoc.get(type_head(bound)[0], ()):
                     matches.add(bound)
@@ -333,6 +473,10 @@ class GenericMixin:
 
     def _check_projections(self, fn, params):
         positions = [(p.ty, p.span) for p in fn.params]
+        for tp in params:
+            bounds = [*tp.bounds, *(b for bs in tp.predicates.values() for b in bs)]
+            positions.extend((fn_bound_type(b) if is_fn_bound(b) else b, tp.span) for b in bounds)
+            positions.extend((rhs, tp.span) for _, _, rhs in tp.equalities)
         for text, span in [*positions, (fn.ret, fn.span)]:
             for node, matches in self._projections(text, params):
                 if not matches:
@@ -372,6 +516,10 @@ class GenericMixin:
         while pending:
             p, a = pending.pop()
             if isinstance(a, (_ir.UnknownType, _ir.WildcardType, _ir.NeverType)):
+                continue
+            if isinstance(p, _ir.InferVar):
+                if not self.unify_ty(_format_compact(p), _format_compact(a)):
+                    self.type_mismatch(self.resolve_ty(_format_compact(p)), _format_compact(a), span)
                 continue
             if isinstance(p, _ir.ParamType):
                 ty = _format_compact(a)

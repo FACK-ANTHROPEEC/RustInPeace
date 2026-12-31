@@ -110,6 +110,7 @@ class CallMixin:
                 self.unify(pt, t, {}, (), a.span)
             if not self._reborrow_argument(a, pt):
                 self.move_if_needed(a)
+        self._solve_pending_calls()
         result = self.resolve_ty(rty)
         if (hint and not unknown(hint) and not compat(hint, result)
                 and any(variable == rty for variable, *_ in self.closure_ops)):
@@ -136,7 +137,12 @@ class CallMixin:
                         code="E0596", span=callee.span,
                         labels=[Label(callee.span, f"cannot borrow `{name}` as mutable", True)],
                         help=f"consider changing this to be mutable: `let mut {name} = ...`")
-                return self._check_closure_var_call(cvar, name, callee, args, e, ptys, rty)
+                if cvar.moved and not self.unsafe_depth:
+                    self.moved_use_error(name, cvar, callee.span)
+                if bkind == "once":
+                    callee.ty = cvar.type
+                    self.move_if_needed(callee)
+                return self._check_closure_var_call(cvar, name, callee, args, e, ptys, rty, hint=hint)
         if cvar is not None and is_fn_type(strip_all_refs(cvar.type)):
             ptys, rty = fn_type_parts(strip_all_refs(cvar.type))
             return self._check_closure_var_call(
@@ -1010,7 +1016,8 @@ class CallMixin:
             e.by_value = fn.self_kind == "value"
             if e.by_value and self.type_is_copy(rt):
                 e.recv_copy = True
-            if len(fn.tparams or ()) > fn.impl_param_count:
+            projected = "::" in fn.ret or any("::" in p.ty for p in fn.params)
+            if fn.tparams and (len(fn.tparams) > fn.impl_param_count or projected):
                 return self._check_generic_call(fn, args, e, selfmap=subst, hint=hint)
             self._type_arguments(name, e.turbofish, 0, e.span)
             self._check_call_args(fn, args, e, subst=subst)
@@ -1116,9 +1123,9 @@ class CallMixin:
             if len(tm.tparams or ()) > tm.impl_param_count:
                 return self._check_generic_call(tm, args, e, selfmap=subst, hint=hint)
             self._type_arguments(name, e.turbofish, 0, e.span)
-            assoc = {f"{head}::{key}": self.cur_equalities[head, bound, key]
-                     for key in self.trait_assoc.get(trait_name, ())
-                     if (head, bound, key) in self.cur_equalities}
+            assoc = {f"{head}::{key}": self.cur_equalities.get(
+                        (head, bound, key), self._abstract_projection(head, bound, key))
+                     for key in self.trait_assoc.get(trait_name, ())}
 
             def project(text):
                 return subst_assoc(subst_type(text, subst), assoc)

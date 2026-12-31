@@ -698,6 +698,14 @@ A trait method requires a different associated type. For example, copied()
 needs an iterator yielding shared references. An owning iterator over a
 Vec already yields values, so it does not need copied().
 """,
+    "E0525": """\
+error[E0525]: a closure does not implement the required call trait
+
+Fn allows shared calls. FnMut can also modify captured variables. FnOnce
+allows consuming a captured value and may only be callable once. Choose a
+bound that permits the capture mode and the number of calls, or change
+the closure to borrow the value instead of consuming it.
+""",
     "E0277": """\
 error[E0277]: the trait bound / `?` usage is not satisfied
 

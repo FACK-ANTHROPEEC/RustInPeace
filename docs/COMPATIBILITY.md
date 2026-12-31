@@ -36,8 +36,10 @@ switch on an edition-specific Rust parser. The differential runner selects
   aliasing through generic containers remain outside this model.
 - [Closures](../tests/parity/160_move_closure.rs) support captured places,
   `move`, shared and mutable access, consuming calls, return annotations
-  and contextual parameter inference. Generic function bounds and closure
-  lifetime inference cover a subset of Rust.
+  and contextual parameter inference. Generic calls and common iterator,
+  Option and Result adapters distinguish `Fn`, `FnMut` and `FnOnce`.
+  Passing a non-Copy closure by value moves the local. Capture tracking
+  through aggregate fields and closure lifetime inference remain limited.
 - [Pattern matching](../examples/match_enhance.rs) handles nested tuple,
   tuple-struct, record, enum, reference and or-patterns in common positions.
   Exhaustiveness uses finite constructors with guards excluded from coverage.
@@ -55,6 +57,13 @@ switch on an edition-specific Rust parser. The differential runner selects
   Dynamic dispatch, coherence, overlapping implementations and const generics
   remain limited. Inference descends through arrays, nested containers and function
   signatures and checks deferred bounds when later uses determine a type.
+  [Associated outputs](../tests/test_associated_calls.py) can remain open
+  when a generic function is assigned to a variable. For example, after
+  `let read = unpack;`, a later `read(packet)` can determine the type of
+  `P::Value` in `fn unpack<P: Read>(p: P) -> P::Value`. Each binding
+  has one instantiation shared across its calls. Input and output types
+  can also flow through `FnMut(I::Item) -> U` and chains of associated
+  equalities. Knowing the output alone cannot select the receiver type.
   [Generic contracts](../tests/test_generic_contracts.py) cover selected
   argument-position `impl Trait`, `T: 'a`, trait-associated equalities,
   `where I::Item: Copy` and `where &'a I: IntoIterator<Item=T>`. Shared

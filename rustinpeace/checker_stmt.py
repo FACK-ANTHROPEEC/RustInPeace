@@ -26,23 +26,7 @@ class StmtMixin:
         self.borrow_target_depth = None
         self.live_after = set()
         self.closure_outer = []
-        self.cur_tbounds = {tp.name: list(self._expanded_bounds(tp.bounds, tp.name))
-                            for tp in (fn.tparams or [])}
-        self.cur_equalities = {(tp.name, trait, key): rhs for tp in fn.tparams or ()
-                               for trait, key, rhs in tp.equalities}
-        projections = {}
-        for tp in fn.tparams or ():
-            for bound in tp.bounds:
-                name, args = type_head(bound)
-                if name in ("Iterator", "IntoIterator") and args:
-                    self.cur_equalities[tp.name, name, "Item"] = args[0]
-        for (owner, trait, key), rhs in self.cur_equalities.items():
-            projections[f"{owner}::{key}"] = rhs
-            projections[f"<{owner} as {trait}>::{key}"] = rhs
-        for tp in fn.tparams or ():
-            for subject, bounds in tp.predicates.items():
-                key = subst_assoc(subject, projections)
-                self.cur_tbounds.setdefault(key, []).extend(bounds)
+        projections = self._body_projections(fn.tparams or ())
         td = getattr(fn, "trait_default_of", None)
         if td:
             params = self.trait_params.get(td, ())
@@ -471,6 +455,7 @@ class StmtMixin:
             ckind = getattr(self.lookup(s.value.name), "closure_kind", ckind)
         if ckind is not None:
             var.closure_kind = ckind
+            var.closure_copy = getattr(s.value, "closure_copy", True)
             var.has_captures = getattr(s.value, "has_captures", False)
         iv = getattr(self, "int_lit_vars", None)
         if hint is None and is_int(t) and isinstance(s.value, A.Ident) and iv:

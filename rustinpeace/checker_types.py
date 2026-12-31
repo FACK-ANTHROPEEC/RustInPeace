@@ -409,6 +409,11 @@ class InferCtx:
     def __init__(self, *, coerce_never: bool = True):
         self._inner = _ir.InferCtx(coerce_never=coerce_never)
         self.pending_calls = []  # (call node, bounds) awaiting later constraints
+        self.projections = []  # associated outputs waiting for a receiver type
+
+    @property
+    def binding_count(self):
+        return self._inner.binding_count
 
     def fresh(self) -> str:
         return _format_compact(self._inner.fresh())

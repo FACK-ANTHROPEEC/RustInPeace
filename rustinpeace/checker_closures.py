@@ -32,6 +32,51 @@ class CaptureFrame:
 
 
 class ClosureMixin:
+    def _callback_signature(self, arg, ty, required):
+        """Check call capability separately from the argument and result types."""
+        bound = self._fn_bound_of(ty)
+        if bound:
+            params, result, kind = bound
+        else:
+            parts = fn_type_parts(ty)
+            if not parts:
+                raise CompileError(f"expected a closure, found `{ty}`",
+                                   code="E0277", span=arg.span)
+            params, result = parts
+            kind = getattr(arg, "closure_kind", "fn")
+        kinds = {"fn": "Fn", "mut": "FnMut", "once": "FnOnce"}
+        if ((kind == "once" and required != "FnOnce")
+                or (kind == "mut" and required == "Fn")):
+            raise CompileError(f"expected a `{required}` closure, found `{kinds[kind]}`",
+                               code="E0525", span=arg.span)
+        return params, result
+
+    def _check_callback(self, arg, inputs, output=None, *, required="FnMut"):
+        """Combinators take a callback by value. Check the exact parameter
+        shapes even when a normal call would allow borrowing or autoderef.
+        """
+        if isinstance(arg, A.Closure):
+            arg.ty = self._check_closure(arg, params=inputs)
+        else:
+            hint = f"fn({','.join(inputs)})->{output or '?'}"
+            arg.ty = self.check_expr(arg, hint=hint)
+            self.move_if_needed(arg)
+        params, result = self._callback_signature(arg, arg.ty, required)
+        if len(params) != len(inputs):
+            raise CompileError(f"expected a closure taking {len(inputs)} arguments",
+                               code="E0593", span=arg.span)
+        for param, expected in zip(params, inputs):
+            param = self.norm_type(param)
+            # Literal strings in inferred containers use the short type str.
+            if (param, expected) in (("&str", "str"), ("&&str", "&str")):
+                continue
+            if not self.unify_ty(param, expected):
+                self.type_mismatch(expected, param, arg.span)
+        if output and not self.unify_ty(output, result) and not compat(output, result):
+            self.type_mismatch(output, result, arg.span)
+        self._solve_pending_calls()
+        return self.resolve_ty(result)
+
     def _check_pointer_target(self, expected, expr):
         if expected and is_fn_type(expected) and getattr(expr, "has_captures", False):
             raise CompileError("capturing closure cannot be coerced to a function pointer",
@@ -41,6 +86,7 @@ class ClosureMixin:
     def _finish_captures(self, e, frame):
         loans = []
         e.has_captures = bool(frame.uses)
+        e.closure_copy = True
         e.owned_captures = {}
         e.closure_kind = "fn"
         for place, (access, node) in frame.uses.items():
@@ -52,6 +98,10 @@ class ClosureMixin:
                 e.closure_kind = "once"
             elif access == "mut" and e.closure_kind == "fn":
                 e.closure_kind = "mut"
+            if (e.move or access == "move") and not self.type_is_copy(var.type):
+                e.closure_copy = False
+            if not e.move and access == "mut":
+                e.closure_copy = False
             if e.move or access == "move":
                 if name not in e.owned_captures:
                     e.owned_captures[name] = var.type
@@ -185,6 +235,7 @@ class ClosureMixin:
 
     def _finish_inference(self, fn):
         """Resolve locals by binding identity, including shadowed names and tail blocks."""
+        self._solve_pending_calls()
         for var, arg, default in self.literal_defaults:
             if unknown(self.resolve_ty(var)):
                 self.unify_ty(var, default)
@@ -198,6 +249,8 @@ class ClosureMixin:
                 self._set_inferred_literal(arg, ty, default, op=expr.op)
             elif not is_numeric(ty) and ty not in ("String", "str", "bool"):
                 raise CompileError(f"cannot apply `{expr.op}` to `{ty}`", code="E0369", span=expr.span)
+        self._solve_pending_calls()
+        self._solve_projections(final=True)
         self._finish_generic_calls()
         for name, var, span in self.fn_vars.values():
             decl = getattr(var, "declaration", None)

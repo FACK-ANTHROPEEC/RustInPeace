@@ -1,14 +1,17 @@
-"""Collect type evidence from all operands before checking a call.
+"""Instantiate associated outputs and collect type evidence before checking a call.
 
-The equations here are *hints*. They may influence an unsuffixed literal or
-an unannotated closure, but may never certify a coercion or change the order
-of a move, loan, or diagnostic. In particular, looking at a later operand
-must not mark a binding as read. Unknown expressions supply no evidence.
+Projection equations belong to the function's real inference context.
+ArgumentHints uses a separate speculative table. Hints can guide a literal
+or closure, but cannot certify a coercion or change move or loan order.
 """
+from dataclasses import dataclass, replace
+
 from . import ast_nodes as A
 from . import types as ir
+from .diagnostics import CompileError
 from .checker_types import (
-    InferCtx, fn_type_parts, is_infer_var, is_fn_type, subst_type, unknown,
+    InferCtx, fn_bound_type, fn_type_parts, is_fn_bound, is_infer_var, is_fn_type,
+    subst_assoc, subst_type, type_head, unknown,
 )
 
 
@@ -29,6 +32,60 @@ def variant_signature(name):
         return "Option", params, ["T"]
     params.append(A.TypeParam("E"))
     return "Result", params, ["E" if name == "Err" else "T"]
+
+
+@dataclass(frozen=True)
+class Projection:
+    """A one-way equation: the output alone cannot identify an implementation."""
+    owner: str
+    trait: str
+    name: str
+    output: str
+    span: A.Span
+
+
+def instantiate_projections(checker, params, env, span, signature):
+    """Give each associated output one slot throughout a single instantiation.
+
+    Lower before substituting type variables. A still unknown receiver cannot
+    be used as a path segment, and an associated result can itself contain
+    types from the caller's namespace. Never substitute those a second time.
+    """
+    slots = {}
+
+    def lower(text):
+        if "::" not in text:
+            return text
+        replacements = {}
+        for node, matches in checker._projections(text, params):
+            if len(matches) != 1:
+                continue  # declaration diagnostics own missing or ambiguous bounds
+            trait = matches[0]
+            if type_head(trait)[0] in ("Iterator", "IntoIterator"):
+                trait = type_head(trait)[0]
+            key = node.base.name, trait, node.name
+            if key not in slots:
+                slots[key] = checker.fresh_infer()
+            replacements[str(node)] = slots[key]
+        return subst_assoc(text, replacements)
+
+    def bound(text):
+        if is_fn_bound(text):
+            return text[:text.index("(")] + lower(fn_bound_type(text))[2:]
+        return lower(text)
+
+    signature = [lower(t) for t in signature]
+    lowered = []
+    for tp in params:
+        if any("::" in b for b in tp.bounds) or tp.equalities or tp.predicates:
+            tp = replace(tp, bounds=[bound(b) for b in tp.bounds],
+                         equalities=[(bound(b), k, lower(t)) for b, k, t in tp.equalities],
+                         predicates={s: [bound(b) for b in bs] for s, bs in tp.predicates.items()})
+        lowered.append(tp)
+    goals = [Projection(env[owner], checker._subst_bound(trait, env), name, output, span)
+             for (owner, trait, name), output in slots.items()]
+    checker.infer.projections.extend(goals)
+    return lowered, signature, goals
 
 
 class ArgumentHints:
@@ -55,6 +112,19 @@ class ArgumentHints:
         # Actual constraints gathered during checking always take precedence.
         ty = self.checker.resolve_ty(ty)
         return self.checker.resolve_ty(self.table.resolve(ty))
+
+    def project(self, goals):
+        """Use later arguments as hints without committing receiver types."""
+        for goal in goals:
+            owner, trait = self.resolve(goal.owner), self.resolve(goal.trait)
+            if unknown(owner) or unknown(trait):
+                continue
+            try:
+                value = self.checker._associated_value(owner, trait, goal.name)
+            except CompileError:
+                continue  # speculative evidence never owns diagnostics
+            if value:
+                self.table.unify(goal.output, value)
 
     def _constrain(self, ty, expr):
         actual = self._shape(expr)

@@ -732,6 +732,11 @@ class InferCtx:
         self._bindings: dict[int, Type] = {}
         self.coerce_never: bool = coerce_never
 
+    @property
+    def binding_count(self) -> int:
+        """Successful unifications only add bindings. Failed ones roll back."""
+        return len(self._bindings)
+
     def fresh(self) -> InferVar:
         """Allocate and return a fresh inference variable."""
         var = InferVar(self._next)

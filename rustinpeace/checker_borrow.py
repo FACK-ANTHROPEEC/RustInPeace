@@ -211,7 +211,12 @@ class BorrowMixin(LoanMixin):
         if place is None:
             return
         var = self.lookup(place.root)
-        if var is None or self.type_is_copy(getattr(e, "ty", None) or var.type):
+        if var is None:
+            return
+        # A closure stored in a local has the same signature spelling as a
+        # function pointer. Its capture mode still determines whether it moves.
+        if self.type_is_copy(getattr(e, "ty", None) or var.type) and (
+                place.path or getattr(var, "closure_copy", True)):
             return
         if var.moved:
             self.moved_use_error(place.root, var, e.span)

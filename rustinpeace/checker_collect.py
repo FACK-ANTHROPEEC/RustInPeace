@@ -973,6 +973,16 @@ class CollectMixin:
                 return False
         if ty in self.cur_tbounds:
             bs = self.cur_tbounds[ty]
+            if is_fn_bound(bound):
+                # Fn implies FnMut, and FnMut implies FnOnce, with the
+                # same signature. Never strengthen a forwarded callback.
+                allowed = {"Fn": ("Fn",), "FnMut": ("Fn", "FnMut"),
+                           "FnOnce": ("Fn", "FnMut", "FnOnce")}
+                kinds = allowed[bound.split("(", 1)[0]]
+                want = fn_bound_type(bound)
+                return any(is_fn_bound(b) and b.split("(", 1)[0] in kinds
+                           and self.infer.unify(want, fn_bound_type(b), coerce_never=False)
+                           for b in bs)
             if bound in bs:
                 return True
             return bound in self._expanded_bounds(bs, ty)
@@ -1063,7 +1073,7 @@ class CollectMixin:
             self._check_equalities(tp, tmap, span)
             self._check_predicates(tp, tparams, tmap, span)
             for b in tp.bounds:
-                b = self._subst_bound(b, tmap)
+                b = self.resolve_ty(self._subst_bound(b, tmap))
                 if unknown(b):
                     continue  # rechecked after inference in _finish_generic_calls
                 if not self.satisfies_bound(ty, b):
@@ -1078,8 +1088,8 @@ class CollectMixin:
             parts = fn_type_parts(fn_bound_type(b))
             if parts is not None:
                 args, ret = parts
-                args = [subst_type(x, tmap) for x in args]
-                ret = subst_type(ret, tmap)
+                args = [self.resolve_ty(subst_type(x, tmap)) for x in args]
+                ret = self.resolve_ty(subst_type(ret, tmap))
                 head = b[:b.index("(")]
                 return head + "(" + ",".join(args) + ")->" + ret
         return subst_type(b, tmap) if "<" in b else b

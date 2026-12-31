@@ -1,7 +1,7 @@
 """Type-check Option and Result methods, including ownership of the receiver."""
 from . import ast_nodes as A
 from .defaults import default_for
-from .checker_types import base, compat, fn_type_parts, is_fn_type, type_head, unknown
+from .checker_types import base, compat, type_head, unknown
 from .diagnostics import CompileError
 from .places import place_of
 from .types import is_ref, unwrap_generic, unwrap_generic_args
@@ -35,27 +35,7 @@ class ValueMixin:
         return ty
 
     def _value_callback(self, arg, inputs, output=None):
-        """Supply contextual parameter types to a closure or function item."""
-        if isinstance(arg, A.Closure):
-            arg.ty = self._check_closure(arg, params=inputs)
-        else:
-            hint = f"fn({','.join(inputs)})->{output or '?'}"
-            arg.ty = self.check_expr(arg, hint=hint)
-            self.move_if_needed(arg)
-        if not is_fn_type(arg.ty):
-            raise CompileError(f"expected a closure, found `{arg.ty}`",
-                               code="E0277", span=arg.span)
-        params, result = fn_type_parts(arg.ty)
-        if len(params) != len(inputs):
-            raise CompileError(f"expected a closure taking {len(inputs)} arguments",
-                               code="E0593", span=arg.span)
-        for p, expected in zip(params, inputs):
-            if not compat(expected, p):
-                self.type_mismatch(expected, p, arg.span)
-        if output:
-            if not self.unify_ty(output, result) and not compat(output, result):
-                self.type_mismatch(output, result, arg.span)
-        return self.resolve_ty(result)
+        return self._check_callback(arg, inputs, output, required="FnOnce")
 
     def _value_argument(self, arg, expected):
         other = self.check_expr(arg, hint=expected)

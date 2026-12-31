@@ -201,6 +201,9 @@ class ExprMixin:
     def _check_ident(self, e, hint=None):
         var = None if e.resolved_item else self.lookup(e.name)
         if var is not None:
+            if hasattr(var, "closure_kind"):
+                e.closure_kind = var.closure_kind
+                e.closure_copy = getattr(var, "closure_copy", True)
             if getattr(var, "has_captures", False):
                 e.has_captures = True
             if e.turbofish:
