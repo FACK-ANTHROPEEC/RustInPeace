@@ -1,14 +1,23 @@
-# RustInPeace 2.0 development build
+# RustInPeace 1.1.0
 
-The 2.0 acceptance targets remain open. See the [evaluation](EVALUATION.md)
-for results on external programs and library packages. The version string
-alone does not identify a tested build. Use the recorded archive digests.
-The [library follow-up](LIBRARIES.md) covers workspace inheritance, locked
-directory sources, distinct crate preludes and real downstream consumers.
+RustInPeace 1.1 brings associated type inference to stored functions and
+callbacks. The compiler can now follow a generic function through a binding
+such as `let read = unpack;` and infer its result from a later `read(packet)`.
+Iterator adapters check whether a callback can be called repeatedly.
 
 RustInPeace turns a subset of Rust into standalone Python 3.9+ programs.
 Compiling, testing and running a program needs only the Python standard
 library. The optional reference tools use a real Rust compiler.
+
+## Downloads
+
+Choose a file from the [GitHub release](https://github.com/FACK-ANTHROPEEC/RustInPeace/releases/tag/v1.1.0).
+
+- Run `python rustinpeace.pyz --version` with the portable compiler.
+- Extract `rustinpeace-demo.zip` for the compiler, five Rust projects and
+  six standalone Python programs. Start with the included README.
+- Install the wheel with `python -m pip install rustinpeace-1.1.0-py3-none-any.whl`.
+- Use `SHA256SUMS` to check the three downloads.
 
 ## Try the new features
 
@@ -27,6 +36,14 @@ intentionally reports an ownership error on a single line.
 
 ## Compiler changes
 
+- [Generic callbacks](../tests/test_associated_calls.py) share associated
+  output constraints across function parameters, results and trait bounds.
+  The checker distinguishes `Fn`, `FnMut` and `FnOnce` and detects cycles in
+  associated type equalities.
+- [Local dependency resolution](LIBRARIES.md) covers workspace inheritance,
+  locked directory sources, distinct crate preludes and local path patches.
+  The [seven-package example](GENERIC_WORKSPACE.md) combines five published
+  libraries with a generic trait and a command-line application.
 - [Block scopes](../tests/test_block_scopes.py) resolve local items, forward
   references, imports, aliases and nested definitions. Qualified item names
   keep their identity when a local binding has the same spelling.
@@ -69,6 +86,9 @@ The current [benchmark table](../README.md#benchmarks) reports a separate
 five-run comparison with native Rust.
 
 ## Verification and distribution
+
+The [independent evaluation](EVALUATION.md) records earlier development
+snapshots by digest. The broader 2.0 acceptance targets remain open.
 
 The reference suite includes 467 focused cases, with expected failures
 and panics as well as successful runs. The [external corpus](../corpus/README.md)

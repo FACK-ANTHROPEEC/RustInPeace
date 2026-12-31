@@ -25,10 +25,11 @@ a **standalone Python program**. The compiler and the generated code use only
 the Python standard library. You can inspect the output, copy it to another
 machine and run it without RustInPeace, Cargo or a Rust installation.
 
-The [2.0 development build](docs/RELEASE-2.0.md) adds block-local items,
-structural patterns, indirect calls, bidirectional generic inference, and
-stateful iterator adapters. See the [independent evaluation](docs/EVALUATION.md)
-for paired results and the limits of package support.
+[RustInPeace 1.1](docs/RELEASE-1.1.md) improves generic inference across
+crate boundaries, tracks associated types through callbacks and adds
+structural patterns, block-local items and stateful iterator adapters.
+Download the [portable compiler and examples](https://github.com/FACK-ANTHROPEEC/RustInPeace/releases/tag/v1.1.0)
+or see the [compatibility notes](docs/COMPATIBILITY.md) for current limits.
 
 ## Try it
 

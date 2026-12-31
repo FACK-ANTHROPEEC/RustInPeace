@@ -11,14 +11,14 @@ known limitations and post-inspection replays.
 ## Freeze both compilers first
 
 Keep the previous bundle intact. The example assumes that bundle already
-exists at `target/v2.0.0/rustinpeace.pyz`. Use a fresh output directory for each
+exists at `target/v1.1.0/rustinpeace.pyz`. Use a fresh output directory for each
 round under the same parent. Retain these directories to exclude earlier
 rounds. The tools use only local files and Python's standard library.
 
 ```sh
 python tools/bundle.py -o target/next.pyz
-python tools/blind.py prepare --baseline target/v2.0.0/rustinpeace.pyz --candidate target/next.pyz --out target/blind/round-1
-python tools/blind.py prepare --crates --baseline target/v2.0.0/rustinpeace.pyz --candidate target/next.pyz --out target/blind/packages-1
+python tools/blind.py prepare --baseline target/v1.1.0/rustinpeace.pyz --candidate target/next.pyz --out target/blind/round-1
+python tools/blind.py prepare --crates --baseline target/v1.1.0/rustinpeace.pyz --candidate target/next.pyz --out target/blind/packages-1
 ```
 
 Preparation never invokes either compiler bundle. Each directory gets copies
@@ -141,7 +141,7 @@ iterator adapters, vectors, ordered maps, generics, references and Unicode.
 Calls in a group share a program and a potential build failure.
 
 ```sh
-python tools/batch_diff.py --seed 810000 --count 10000 --width 50 --baseline target/v2.0.0/rustinpeace.pyz --candidate target/next.pyz --out target/batch-diff -j 3
+python tools/batch_diff.py --seed 810000 --count 10000 --width 50 --baseline target/v1.1.0/rustinpeace.pyz --candidate target/next.pyz --out target/batch-diff -j 3
 python tools/batch_diff.py --show 810007
 ```
 
